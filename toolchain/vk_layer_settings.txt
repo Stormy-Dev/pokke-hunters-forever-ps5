@@ -1,0 +1,6 @@
+# For b.sh vk-validate. Without the second line the layer says nothing about a missing barrier before a shader reads.
+khronos_validation.validate_sync = true
+khronos_validation.syncval_shader_accesses_heuristic = true
+khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG
+khronos_validation.report_flags = error,warn
+khronos_validation.log_filename = stdout

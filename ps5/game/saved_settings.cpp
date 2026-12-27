@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "saved_settings.hpp"
+
+#include <algorithm>
+#include <map>
+#include <string_view>
+
+namespace mhf::ps5 {
+namespace {
+
+bool is_number(std::string_view text) {
+    return !text.empty() && text.size() <= 4 && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
+} // namespace
+
+std::vector<std::string> saved_settings_args(std::istream &in) {
+    std::map<std::string, std::string> saved; // the last line of each name counts
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::size_t equals = line.find('=');
+        if (equals != std::string::npos) saved[line.substr(0, equals)] = line.substr(equals + 1);
+    }
+    std::vector<std::string> args;
+    auto value = [&](const std::string &name) -> const std::string * {
+        const auto it = saved.find(name);
+        return it == saved.end() ? nullptr : &it->second;
+    };
+    auto on = [&](const std::string &name) {
+        const std::string *v = value(name);
+        return v != nullptr && *v == "true";
+    };
+    // A number, passed on unless it is the game's default.
+    auto number = [&](const std::string &name, const char *flag, std::string_view default_value) {
+        const std::string *v = value(name);
+        if (v != nullptr && is_number(*v) && *v != default_value) args.insert(args.end(), {flag, *v});
+    };
+
+    // The controller bindings (the console has no keyboard). A line break or a space would end the argument early.
+    if (const std::string *pad = value("padmap"); pad != nullptr && !pad->empty() && pad->find_first_of(" \n") == std::string::npos) {
+        args.insert(args.end(), {"--padmap", *pad});
+    }
+    number("music-volume", "--music-volume", "");
+    number("sfx-volume", "--sfx-volume", "");
+    if (on("horn-songs")) args.push_back("--horn-songs");
+    if (const std::string *place = value("horn-songs-place"); place != nullptr && !place->empty() &&
+                                                            place->find_first_of(" \n") == std::string::npos) {
+        args.insert(args.end(), {"--horn-songs-place", *place});
+    }
+    // Online play, chosen in the menu's Online tab (--online-menu): a server, and in it a private room or the public halls.
+    auto plain = [](const std::string &v, std::size_t most) {
+        return !v.empty() && v.size() <= most && std::all_of(v.begin(), v.end(), [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':' || c == '_';
+        });
+    };
+    if (const std::string *server = value("server"); server != nullptr && plain(*server, 253)) {
+        args.insert(args.end(), {"--adhoc-server", *server});
+        if (const std::string *room = value("room"); room != nullptr && plain(*room, 32)) args.insert(args.end(), {"--adhoc-room", *room});
+    }
+    if (const std::string *hud = value("hud-size"); hud != nullptr && is_number(*hud) && std::stoi(*hud) < 100) {
+        args.insert(args.end(), {"--hud-size", *hud});
+    }
+
+    if (on("option.widescreen")) args.push_back("--widescreen");
+    if (on("option.smaa")) args.push_back("--smaa");
+    if (const std::string *filter = value("option.textureFilter"); filter != nullptr && (*filter == "linear" || *filter == "nearest")) {
+        args.insert(args.end(), {"--texture-filter", *filter});
+    }
+    // A texture pack's filtering (the pack itself comes from game_title.cpp's textures/<disc> folder).
+    // Its mipmaps are on unless turned off: without them a detailed pack shimmers far away (the guild hall from the village's
+    // start, measured on the console 2026-12-16).
+    if (const std::string *mips = value("option.packMipmaps"); mips == nullptr || *mips != "false") args.push_back("--pack-mipmaps");
+    number("option.anisotropy", "--anisotropy", "16");
+    // The shadows' settings travel even while they are off, so that turning them on in the menu finds them.
+    if (on("option.projectedShadows")) args.push_back("--projected-shadows");
+    if (const std::string *whole = value("option.wholeMapShadows"); whole != nullptr && *whole == "false") {
+        args.push_back("--no-whole-map-shadows");
+    }
+    if (const std::string *ao = value("option.ambientOcclusion"); ao != nullptr && *ao == "false") {
+        args.push_back("--no-ambient-occlusion");
+    }
+    number("option.shadowQuality", "--shadow-quality", "0");
+    number("option.shadowDarkness", "--shadow-darkness", "50");
+
+    // The game's enhancements (games/mhfu/host/main.cpp add_game_option).
+    if (on("option.gatheringAssistance")) args.insert(args.end(), {"--gathering-indicators", "--auto-gathering-tools"});
+    if (on("option.skipIntro")) args.push_back("--skip-intro");
+    if (on("option.holdToGather")) args.push_back("--hold-to-gather");
+    if (on("option.trueWeaponValues")) args.push_back("--true-weapon-values");
+    if (on("option.fastSupplyBox")) args.push_back("--fast-supply-box");
+    number("option.villageDrawDistance", "--village-draw-distance", "100");
+    if (on("option.sharpnessGauge")) args.push_back("--sharpness-gauge");
+    if (on("option.fpsCounter")) args.push_back("--fps-counter");
+    if (const std::string *tree = value("option.weaponTree"); tree != nullptr && (*tree == "1" || *tree == "2")) {
+        args.push_back(*tree == "1" ? "--weapon-tree" : "--weapon-tree-all"); // discovered weapons only, or every one
+    }
+    if (on("option.loadouts")) args.push_back("--loadouts");
+    if (on("option.fastTransitions")) args.push_back("--fast-transitions");
+    if (on("option.questReturn")) args.push_back("--quest-return");
+    if (on("option.keyQuests")) args.push_back("--key-quests");
+    if (on("option.hallChat")) args.push_back("--hall-chat");
+    if (on("option.damageNumbers")) args.push_back("--damage-numbers");
+    // How the numbers look, kept even while they are off: the menu can turn them on while playing.
+    if (on("option.damageOnlyMine")) args.push_back("--damage-only-mine");
+    number("option.damageStyle", "--damage-style", "");
+    number("option.damageSize", "--damage-size", "");
+    number("option.damageDuration", "--damage-duration", "");
+    number("option.damageSpread", "--damage-spread", "");
+    if (on("option.monsterHealth")) args.push_back("--monster-health");
+    if (on("option.monsterHealthNumbers")) args.push_back("--monster-health-numbers"); // shown only with the health on
+    if (on("option.analogCamera")) args.push_back("--analog-camera");
+    // The speeds even with the camera off: the menu can turn it on while playing.
+    number("option.analogCameraTurnSpeed", "--analog-camera-turn-speed", "100");
+    number("option.analogCameraTiltSpeed", "--analog-camera-tilt-speed", "100");
+    return args;
+}
+
+} // namespace mhf::ps5

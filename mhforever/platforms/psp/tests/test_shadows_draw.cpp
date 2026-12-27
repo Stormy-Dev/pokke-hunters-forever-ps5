@@ -1,0 +1,867 @@
+// Projected shadows as both GPU renderers draw them (docs/05-runtime-hle.md §6): built as test_shadows_gl (OpenGL) and
+// test_shadows_vk (Vulkan, issue #216), the same checks. A made-up 3D scene goes through the GE as a game's would: a
+// ground of many triangles and a box standing on it, seen from above at an angle, then a small 2D square (where the
+// shadows are worked out). With the shadows on, the ground on the side of the box away from the sun is darker and the
+// ground elsewhere keeps its colour; at every quality; darker with more darkness and gone at none; gone with whole map
+// shadows off (the box is scenery, not a character) and with the shadows off. With Vulkan, the in-between pictures
+// of frame interpolation keep the shadow too, also while the camera zooms. The targets are read back into VRAM (MHF_GL_READBACK, MHF_VK_READBACK).
+// No game data. Runs off screen in CI (SDL's offscreen video driver, Mesa's llvmpipe and lavapipe); exits with code 77
+// (CTest SKIP_RETURN_CODE) only when there is no OpenGL 3.3 or no Vulkan.
+
+#include "check.hpp"
+#include "ge.hpp"
+#if defined(MHF_TEST_OPENGL)
+#include "gl_backend.hpp"
+
+#include <SDL3/SDL.h>
+#else
+#include "host/sdl_host.hpp"
+#include "vk_backend.hpp"
+#include "vk_view.hpp"
+#endif
+
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr int kSkipCode = 77;
+#if defined(MHF_TEST_OPENGL)
+constexpr const char *kSuite = "projected shadows OpenGL";
+#else
+constexpr const char *kSuite = "projected shadows Vulkan";
+#endif
+constexpr std::uint32_t kList = 0x08100000u;     // the display list
+constexpr std::uint32_t kVertices = 0x08200000u; // its vertices
+constexpr std::uint32_t kGround = 0xFFA0A0A0u, kBox = 0xFF3050D0u, kMarker = 0xFF00FF00u, kSheet = 0x80FFFFFFu;
+
+using Matrix43 = std::array<float, 12>; // column-major, as the GE holds it
+using Matrix44 = std::array<float, 16>;
+
+std::uint32_t float_command(std::uint32_t cmd, float value) { return (cmd << 24u) | (std::bit_cast<std::uint32_t>(value) >> 8u); }
+
+// The camera: at 0, 1500, 2500 looking at the world's origin; a perspective of 60 degrees.
+Matrix43 view_matrix() {
+    const float eye[3] = {0.0f, 1500.0f, 2500.0f};
+    float f[3] = {-eye[0], -eye[1], -eye[2]};
+    const float lf = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    for (float &v : f) v /= lf;
+    float s[3] = {f[1] * 0.0f - f[2] * 1.0f, f[2] * 0.0f - f[0] * 0.0f, f[0] * 1.0f - f[1] * 0.0f}; // f x up
+    const float ls = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+    for (float &v : s) v /= ls;
+    const float u[3] = {s[1] * f[2] - s[2] * f[1], s[2] * f[0] - s[0] * f[2], s[0] * f[1] - s[1] * f[0]};
+    Matrix43 m{};
+    for (int i = 0; i < 3; ++i) {
+        m[static_cast<std::size_t>(3 * i)] = s[i];
+        m[static_cast<std::size_t>(3 * i + 1)] = u[i];
+        m[static_cast<std::size_t>(3 * i + 2)] = -f[i];
+    }
+    m[9] = -(s[0] * eye[0] + s[1] * eye[1] + s[2] * eye[2]);
+    m[10] = -(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]);
+    m[11] = f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2];
+    return m;
+}
+
+// The lens: 1 / tan of half the field of view (60 degrees unless a test zooms).
+const float kLens = 1.0f / std::tan(30.0f * 3.14159265f / 180.0f);
+
+Matrix44 projection_matrix(float f = kLens) {
+    const float n = 50.0f, far = 20000.0f, aspect = 480.0f / 272.0f;
+    Matrix44 m{};
+    m[0] = f / aspect;
+    m[5] = f;
+    m[10] = (far + n) / (n - far);
+    m[11] = -1.0f;
+    m[14] = 2.0f * far * n / (n - far);
+    return m;
+}
+
+// Where a point of the world lands on the screen, as the GE places it.
+void screen_of(const float world[3], float &x, float &y) {
+    const Matrix43 v = view_matrix();
+    const Matrix44 p = projection_matrix();
+    float eye[3];
+    for (int i = 0; i < 3; ++i) {
+        eye[i] = v[static_cast<std::size_t>(i)] * world[0] + v[static_cast<std::size_t>(3 + i)] * world[1] +
+                 v[static_cast<std::size_t>(6 + i)] * world[2] + v[static_cast<std::size_t>(9 + i)];
+    }
+    const float cx = p[0] * eye[0], cy = p[5] * eye[1], cw = -eye[2];
+    x = cx / cw * 240.0f + 240.0f;
+    y = cy / cw * -136.0f + 136.0f;
+}
+
+class Scene {
+public:
+    Scene(psprecomp::GuestMemory &memory, mhf::psp::gpu::Backend &backend) : memory_(memory), ge_(memory) { ge_.set_backend(&backend); }
+
+    // The ground (16 x 16 squares of 200, grey) and the box on it (300 wide, 400 tall, at the origin), each with a world
+    // matrix of its own, after a clear of the colour and the depth; then a small 2D square at `marker_x`, 4 high.
+    void picture(float marker_x = 470.0f) {
+        list_.clear();
+        vertices_.clear();
+        put(0x9Cu << 24u);                          // framebuffer at VRAM 0
+        put((0x9Du << 24u) | 512u);                 // a row of 512
+        put((0xD2u << 24u) | 3u);                   // 8888
+        put(0xD4u << 24u);                          // scissor from 0,0
+        put((0xD5u << 24u) | 479u | (271u << 10u)); // to 479,271
+        put(0x1Eu << 24u);                          // untextured
+        put(0x21u << 24u);                          // not blended
+        put(0x22u << 24u);                          // no alpha test
+        // The clear: colour black and depth the farthest, a 2D sprite over the whole screen.
+        put((0xD3u << 24u) | 1u | 0x100u | 0x200u | 0x400u);
+        put((0x12u << 24u) | (1u << 23u) | (7u << 2u) | (2u << 7u)); // through, 8888 colour, 16-bit position
+        {
+            const std::uint32_t at = vertex_bytes();
+            for (const std::array<std::int16_t, 2> corner : {std::array<std::int16_t, 2>{0, 0}, std::array<std::int16_t, 2>{480, 272}}) {
+                put_vertex16(0xFF000000u, corner[0], corner[1], -1);
+            }
+            draw(at, 6u, 2u); // sprites
+        }
+        put(0xD3u << 24u);
+        // The 3D.
+        put((0x12u << 24u) | (7u << 2u) | (3u << 7u)); // 8888 colour, float position
+        put(float_command(0x42u, 240.0f));
+        put(float_command(0x43u, -136.0f));
+        put(float_command(0x44u, 32767.5f));
+        put(float_command(0x45u, 2048.0f));
+        put(float_command(0x46u, 2048.0f));
+        put(float_command(0x47u, 32767.5f));
+        put((0x4Cu << 24u) | ((2048u - 240u) * 16u));
+        put((0x4Du << 24u) | ((2048u - 136u) * 16u));
+        put((0xD6u << 24u) | 0u);      // min z
+        put((0xD7u << 24u) | 0xFFFFu); // max z
+        put((0x23u << 24u) | 1u);      // depth test
+        put((0xDEu << 24u) | 5u);      // less or equal
+        put(0xE7u << 24u);             // depth written
+        put(0x3Eu << 24u);
+        for (const float v : projection_matrix(lens_)) put(float_command(0x3Fu, v));
+        put(0x3Cu << 24u);
+        for (const float v : view_matrix()) put(float_command(0x3Du, v));
+        world({1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0});
+        {
+            const std::uint32_t at = vertex_bytes();
+            for (int gz = 0; gz < 16; ++gz) {
+                for (int gx = 0; gx < 16; ++gx) {
+                    const float x0 = -1600.0f + 200.0f * static_cast<float>(gx), z0 = -1600.0f + 200.0f * static_cast<float>(gz);
+                    const float x1 = x0 + 200.0f, z1 = z0 + 200.0f;
+                    quad(kGround, {x0, 0, z1}, {x1, 0, z1}, {x1, 0, z0}, {x0, 0, z0});
+                }
+            }
+            draw(at, 3u, 16u * 16u * 6u);
+        }
+        world({1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.5f, 0});
+        {
+            const std::uint32_t at = vertex_bytes();
+            const float a = 150.0f, h = 400.0f;
+            quad(kBox, {-a, 0, a}, {a, 0, a}, {a, h, a}, {-a, h, a});     // front
+            quad(kBox, {a, 0, -a}, {-a, 0, -a}, {-a, h, -a}, {a, h, -a}); // back
+            quad(kBox, {a, 0, a}, {a, 0, -a}, {a, h, -a}, {a, h, a});     // right
+            quad(kBox, {-a, 0, -a}, {-a, 0, a}, {-a, h, a}, {-a, h, -a}); // left
+            quad(kBox, {-a, h, a}, {a, h, a}, {a, h, -a}, {-a, h, -a});   // top
+            quad(kBox, {-a, 0, -a}, {a, 0, -a}, {a, 0, a}, {-a, 0, a});   // bottom
+            draw(at, 3u, 36u);
+        }
+        if (effect_) {
+            // A see-through sheet (white, half its alpha) hanging 60 over the ground, between the camera and the box's shadow,
+            // blended without writing the depth: the shadows' mask keeps the shade of the ground behind it from showing through.
+            world({1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0});
+            put((0x21u << 24u) | 1u);      // blended
+            put((0xDFu << 24u) | 0x32u);   // source alpha, one minus source alpha
+            put((0xE7u << 24u) | 1u);      // depth not written
+            const std::uint32_t at = vertex_bytes();
+            quad(kSheet, {-400.0f, 60.0f, 200.0f}, {-180.0f, 60.0f, 200.0f}, {-180.0f, 60.0f, 0.0f}, {-400.0f, 60.0f, 0.0f});
+            draw(at, 3u, 6u);
+            put(0x21u << 24u);
+            put(0xE7u << 24u);
+        }
+        // The 2D over it.
+        put(0x23u << 24u);
+        put((0x12u << 24u) | (1u << 23u) | (7u << 2u) | (2u << 7u));
+        {
+            const std::uint32_t at = vertex_bytes();
+            put_vertex16(kMarker, static_cast<std::int16_t>(marker_x), 2, 0);
+            put_vertex16(kMarker, static_cast<std::int16_t>(marker_x + 8.0f), 6, 0);
+            draw(at, 6u, 2u);
+        }
+        put(0x0Cu << 24u); // END
+        std::memcpy(memory_.raw_pointer(kVertices, vertices_.size()), vertices_.data(), vertices_.size());
+        std::memcpy(memory_.raw_pointer(kList, list_.size() * 4u), list_.data(), list_.size() * 4u);
+        ge_.run(kList, 0, {});
+    }
+    void set_effect(bool on) { effect_ = on; }
+    void set_lens(float lens) { lens_ = lens; }
+    [[nodiscard]] std::uint32_t vram(std::uint32_t x, std::uint32_t y) const {
+        std::uint32_t c = 0;
+        std::memcpy(&c, memory_.raw_pointer(psprecomp::GuestMemory::kVramPhysicalBase + (y * 512u + x) * 4u, 4), 4);
+        return c;
+    }
+    // Writes what was read back as a picture (MHF_TEST_SHADOW_DUMP=<folder>, for looking at it).
+    void dump(const std::string &name) const {
+        const char *folder = std::getenv("MHF_TEST_SHADOW_DUMP");
+        if (folder == nullptr) return;
+        const std::string path = std::string(folder) + "/" + name + ".ppm";
+        if (std::FILE *f = std::fopen(path.c_str(), "wb")) {
+            std::fprintf(f, "P6\n480 272\n255\n");
+            for (std::uint32_t y = 0; y < 272; ++y) {
+                for (std::uint32_t x = 0; x < 480; ++x) {
+                    const std::uint32_t c = vram(x, y);
+                    const unsigned char rgb[3] = {static_cast<unsigned char>(c), static_cast<unsigned char>(c >> 8u),
+                                                  static_cast<unsigned char>(c >> 16u)};
+                    std::fwrite(rgb, 1, 3, f);
+                }
+            }
+            std::fclose(f);
+        }
+    }
+
+private:
+    void put(std::uint32_t word) { list_.push_back(word); }
+    [[nodiscard]] std::uint32_t vertex_bytes() const { return static_cast<std::uint32_t>(vertices_.size()); }
+    void bytes(const void *p, std::size_t n) {
+        const auto *b = static_cast<const std::uint8_t *>(p);
+        vertices_.insert(vertices_.end(), b, b + n);
+    }
+    void put_vertex16(std::uint32_t colour, std::int16_t x, std::int16_t y, std::int16_t z) {
+        bytes(&colour, 4);
+        const std::uint16_t z16 = static_cast<std::uint16_t>(z);
+        bytes(&x, 2);
+        bytes(&y, 2);
+        bytes(&z16, 2);
+        const std::uint16_t pad = 0;
+        bytes(&pad, 2);
+    }
+    void put_vertex(std::uint32_t colour, const std::array<float, 3> &p) {
+        bytes(&colour, 4);
+        bytes(p.data(), 12);
+    }
+    void quad(std::uint32_t colour, const std::array<float, 3> &a, const std::array<float, 3> &b, const std::array<float, 3> &c,
+              const std::array<float, 3> &d) {
+        for (const auto *p : {&a, &b, &c, &a, &c, &d}) put_vertex(colour, *p);
+    }
+    void world(const Matrix43 &m) {
+        put(0x3Au << 24u);
+        for (const float v : m) put(float_command(0x3Bu, v));
+    }
+    void draw(std::uint32_t at, std::uint32_t type, std::uint32_t count) {
+        const std::uint32_t address = kVertices + at;
+        put((0x10u << 24u) | ((address >> 8u) & 0x0F0000u)); // BASE
+        put((0x01u << 24u) | (address & 0xFFFFFFu));         // VADDR
+        put((0x04u << 24u) | (type << 16u) | count);         // PRIM
+    }
+
+    psprecomp::GuestMemory &memory_;
+    mhf::psp::gpu::Ge ge_;
+    bool effect_{};
+    float lens_ = kLens;
+    std::vector<std::uint32_t> list_;
+    std::vector<std::uint8_t> vertices_;
+};
+
+int grey(std::uint32_t c) { return static_cast<int>(c & 0xFFu); }
+
+// Points on the ground: in the box's shadow (the sun stands over the right of the picture), and in the sun.
+struct Probes {
+    std::uint32_t shade[2]{}, sun[2]{}, far_side[2]{};
+};
+Probes probes() {
+    Probes p;
+    float x = 0, y = 0;
+    const float shade[3] = {-300.0f, 0.0f, 0.0f}, sun[3] = {450.0f, 0.0f, 0.0f}, far_side[3] = {-300.0f, 0.0f, 700.0f};
+    screen_of(shade, x, y);
+    p.shade[0] = static_cast<std::uint32_t>(x);
+    p.shade[1] = static_cast<std::uint32_t>(y);
+    screen_of(sun, x, y);
+    p.sun[0] = static_cast<std::uint32_t>(x);
+    p.sun[1] = static_cast<std::uint32_t>(y);
+    screen_of(far_side, x, y);
+    p.far_side[0] = static_cast<std::uint32_t>(x);
+    p.far_side[1] = static_cast<std::uint32_t>(y);
+    return p;
+}
+
+using MakeBackend = std::function<std::unique_ptr<mhf::psp::gpu::Backend>(psprecomp::GuestMemory &, mhf::psp::LiveSettings &)>;
+
+void exercise(const MakeBackend &make_backend) {
+    using namespace mhf::psp;
+    psprecomp::GuestMemory memory(32u * 1024u * 1024u);
+    LiveSettings live;
+    auto backend = make_backend(memory, live);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    const Probes at = probes();
+    const auto flip = [&] { backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3); };
+    // The ground's grey at a probe once the picture was drawn (and read back at the end of the list).
+    const auto draw = [&](const char *name) {
+        scene.picture();
+        backend->flush();
+        scene.dump(name);
+        const int shade = grey(scene.vram(at.shade[0], at.shade[1])), sun = grey(scene.vram(at.sun[0], at.sun[1]));
+        const int far_side = grey(scene.vram(at.far_side[0], at.far_side[1]));
+        std::printf("%s: shade %d, sun %d, far side %d\n", name, shade, sun, far_side);
+        flip();
+        return std::array<int, 3>{shade, sun, far_side};
+    };
+
+    // Off: the ground has its own grey everywhere.
+    auto off = draw("off");
+    MHF_CHECK(off[0] == grey(kGround) && off[1] == grey(kGround) && off[2] == grey(kGround));
+
+    // Turned on under a see-through effect: the first shadow of the run comes from the effect's mask, which makes the maps
+    // (outside the scene's render pass: Vulkan may not clear inside one).
+    scene.set_effect(true);
+    live.shadow = true;
+    auto first = draw("effect_first");
+    first = draw("effect_first");
+    first = draw("effect_first");
+    MHF_CHECK(first[0] >= 150 && first[0] <= 185);
+    scene.set_effect(false);
+
+    // On: the box's shadow on the ground behind it, away from the sun; the rest of the ground as it was. At each quality.
+    for (int quality = 0; quality <= 2; ++quality) {
+        live.shadow_quality = quality;
+        const std::string name = "on_quality_" + std::to_string(quality);
+        // From the third picture at a new quality on (the maps are made again at the first, the scenery's own map at the next).
+        auto on = draw(name.c_str());
+        on = draw(name.c_str());
+        on = draw(name.c_str());
+        MHF_CHECK(on[0] < grey(kGround) - 30);
+        MHF_CHECK(on[1] >= grey(kGround) - 2 && on[2] >= grey(kGround) - 2);
+    }
+    // Four pictures in the window: the maps one size smaller, the shade where it was. And back.
+    for (const int views : {4, 1}) {
+        live.views = views;
+        const std::string name = "on_views_" + std::to_string(views);
+        auto on = draw(name.c_str());
+        on = draw(name.c_str());
+        on = draw(name.c_str());
+        MHF_CHECK(on[0] < grey(kGround) - 30);
+        MHF_CHECK(on[1] >= grey(kGround) - 2 && on[2] >= grey(kGround) - 2);
+    }
+    live.shadow_quality = 0;
+    const auto usual = draw("darkness_50");
+
+    // Darker with more darkness, none at all with none.
+    live.shadow_strength = 1.0f;
+    auto darkest = draw("darkness_100");
+    MHF_CHECK(darkest[0] < usual[0] - 10);
+    live.shadow_strength = 0.0f;
+    auto none = draw("darkness_0");
+    MHF_CHECK(none[0] == grey(kGround));
+    live.shadow_strength = 0.5f;
+
+    // Whole map shadows off: only characters cast, and the box is not one.
+    live.shadow_whole_map = false;
+    auto characters = draw("whole_map_off");
+    characters = draw("whole_map_off");
+    MHF_CHECK(characters[0] == grey(kGround) && characters[1] == grey(kGround));
+    live.shadow_whole_map = true;
+    auto again = draw("whole_map_on");
+    MHF_CHECK(again[0] < grey(kGround) - 30);
+
+    // A see-through effect over the shadow: it keeps its own colour (the ground under it is shaded, the sheet is not), as far as
+    // it covers. Without the mask the shade would show through it: the sheet over the ground is 207 there, 124 shaded through.
+    scene.set_effect(true);
+    auto veiled = draw("effect");
+    veiled = draw("effect");
+    MHF_CHECK(veiled[0] >= 150 && veiled[0] <= 185);
+    live.shadow = false;
+    const auto sheet = draw("effect_off");
+    MHF_CHECK(sheet[0] >= 200 && sheet[0] <= 215);
+    live.shadow = true;
+    scene.set_effect(false);
+
+    // At twice the PSP's resolution the shade is worked out at half of it each way, and brought up by depth.
+    live.scale = 2;
+    auto sharp = draw("scale_2");
+    sharp = draw("scale_2");
+    sharp = draw("scale_2");
+    MHF_CHECK(sharp[0] < grey(kGround) - 30);
+    MHF_CHECK(sharp[1] >= grey(kGround) - 2 && sharp[2] >= grey(kGround) - 2);
+
+    // Off again: gone.
+    live.shadow = false;
+    off = draw("off_again");
+    MHF_CHECK(off[0] == grey(kGround) && off[1] == grey(kGround) && off[2] == grey(kGround));
+}
+
+} // namespace
+
+#if defined(MHF_TEST_OPENGL)
+
+int main() {
+    // The targets go back into VRAM after every list.
+#if defined(_WIN32)
+    _putenv_s("MHF_GL_READBACK", "1");
+    _putenv_s("MHF_SHADOW_PAUSE_MS", "60000"); // a slow picture is no load
+#else
+    setenv("MHF_GL_READBACK", "1", 1);
+    setenv("MHF_SHADOW_PAUSE_MS", "60000", 1); // a slow picture is no load
+#endif
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::printf("SDL video unavailable: %s\n", SDL_GetError());
+        return kSkipCode;
+    }
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_Window *window = SDL_CreateWindow("test_shadows_gl", 480, 272, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+    if (window == nullptr) {
+        std::printf("OpenGL window unavailable: %s\n", SDL_GetError());
+        SDL_Quit();
+        return kSkipCode;
+    }
+    bool started = true;
+    exercise([&](psprecomp::GuestMemory &memory, mhf::psp::LiveSettings &live) {
+        auto backend = mhf::psp::make_gl_backend(window, 1, memory, mhf::psp::TextureFilter::Auto, nullptr, 30, &live);
+        started = backend != nullptr;
+        return backend;
+    });
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    if (!started) {
+        std::printf("no OpenGL 3.3: skipped\n");
+        return kSkipCode;
+    }
+    return mhf::test::finish(kSuite);
+}
+
+#else
+
+namespace {
+
+// Frame interpolation at 60 fps into a view of the PSP's size: the 2D square moves 10 pixels to and fro from flip to
+// flip, so a picture with it halfway (its left edge at 465) is one made in between. Those keep the shadow.
+void check_between(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) {
+    using namespace mhf::psp;
+    auto view = vk::ViewTarget::create(context, 480, 272);
+    MHF_CHECK(view != nullptr);
+    if (!view) return;
+    LiveSettings live;
+    live.shadow = true;
+    auto backend = make_vulkan_backend(context, view.get(), 1, memory, TextureFilter::Auto, nullptr, &live, 60);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    const Probes at = probes();
+    int between = 0, shaded = 0;
+    std::vector<std::uint32_t> picture;
+    std::uint32_t w = 0, h = 0;
+    for (int i = 0; i < 10; ++i) {
+        scene.picture(i % 2 == 0 ? 460.0f : 470.0f);
+        backend->flush();
+        backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+        bool looked = false;
+        while (backend->next_wakeup()) {
+            backend->tick();
+            if (!looked && view->read(picture, w, h) && w == 480u && h == 272u) {
+                looked = true;
+                const auto pixel = [&](std::uint32_t x, std::uint32_t y) { return picture[y * w + x] | 0xFF000000u; };
+                if (pixel(464, 4) == 0xFF000000u && pixel(466, 4) == kMarker) {
+                    ++between;
+                    const int shade = grey(pixel(at.shade[0], at.shade[1])), sun = grey(pixel(at.sun[0], at.sun[1]));
+                    if (shade < grey(kGround) - 30 && sun >= grey(kGround) - 2) ++shaded;
+                    else std::printf("an in-between picture: shade %d, sun %d\n", shade, sun);
+                }
+            }
+        }
+    }
+    std::printf("in-between pictures looked at: %d, with the shadow: %d\n", between, shaded);
+    MHF_CHECK(between > 0);
+    MHF_CHECK(shaded == between);
+}
+
+// A camera that zooms (talking to someone, the game narrows its lens from flip to flip): the in-between pictures blend
+// the lens, and their shadows must lie where a picture drawn with that lens has them. Each in-between picture caught is
+// compared with one drawn at once with its lens (found from the 2D square, which moves with the same blend), pixel by
+// pixel of the ground: shaded or not.
+void check_zoom(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) {
+    using namespace mhf::psp;
+    auto view = vk::ViewTarget::create(context, 480, 272);
+    MHF_CHECK(view != nullptr);
+    if (!view) return;
+    LiveSettings live;
+    live.shadow = true;
+    auto backend = make_vulkan_backend(context, view.get(), 1, memory, TextureFilter::Auto, nullptr, &live, 60);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    const float wide = kLens, narrow = kLens * 1.6f;
+    struct Caught {
+        std::vector<std::uint32_t> picture;
+        float lens;
+    };
+    std::vector<Caught> caught;
+    {
+        Scene scene(memory, *backend);
+        std::vector<std::uint32_t> picture;
+        std::uint32_t w = 0, h = 0;
+        for (int i = 0; i < 12; ++i) {
+            const bool even = i % 2 == 0;
+            scene.set_lens(even ? wide : narrow);
+            scene.picture(even ? 460.0f : 470.0f);
+            backend->flush();
+            backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+            bool looked = false;
+            while (backend->next_wakeup()) {
+                backend->tick();
+                if (i >= 2 && !looked && view->read(picture, w, h) && w == 480u && h == 272u) {
+                    looked = true;
+                    int edge = -1;
+                    for (int x = 455; x < 480 && edge < 0; ++x) {
+                        if ((picture[4u * w + static_cast<std::uint32_t>(x)] | 0xFF000000u) == kMarker) edge = x;
+                    }
+                    const float from = even ? 470.0f : 460.0f, to = even ? 460.0f : 470.0f;
+                    const float t = (static_cast<float>(edge) - from) / (to - from);
+                    if (edge >= 0 && t > 0.2f && t < 0.8f) {
+                        const float lens_from = even ? narrow : wide, lens_to = even ? wide : narrow;
+                        caught.push_back({picture, lens_from + (lens_to - lens_from) * t});
+                    }
+                }
+            }
+        }
+    }
+    std::printf("zoom: in-between pictures caught: %zu\n", caught.size());
+    MHF_CHECK(!caught.empty());
+    // The same scene drawn at once with each one's lens, without in-between pictures.
+    LiveSettings live_flat;
+    live_flat.shadow = true;
+    auto flat = make_vulkan_backend(context, nullptr, 1, memory, TextureFilter::Auto, nullptr, &live_flat);
+    MHF_CHECK(flat != nullptr);
+    if (!flat) return;
+    Scene scene(memory, *flat);
+    const int ground = grey(kGround);
+    const auto is_ground = [](std::uint32_t c) {
+        const std::uint32_t r = c & 0xFFu, g = (c >> 8u) & 0xFFu, b = (c >> 16u) & 0xFFu;
+        return r == g && g == b && r > 0u; // grey: not the box, the marker or the black around the ground
+    };
+    for (const Caught &c : caught) {
+        scene.set_lens(c.lens);
+        for (int k = 0; k < 2; ++k) { // the second time with the first's shadow maps settled
+            scene.picture();
+            flat->flush();
+            flat->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+        }
+        int compared = 0, differ = 0;
+        for (std::uint32_t y = 20; y < 272; ++y) {
+            for (std::uint32_t x = 0; x < 480; ++x) {
+                const std::uint32_t a = c.picture[y * 480u + x] | 0xFF000000u, b = scene.vram(x, y) | 0xFF000000u;
+                if (!is_ground(a) || !is_ground(b)) continue;
+                ++compared;
+                if ((grey(a) < ground - 30) != (grey(b) < ground - 30)) ++differ;
+            }
+        }
+        std::printf("zoom: lens %.3f, ground pixels %d, shaded differently %d\n", c.lens, compared, differ);
+        MHF_CHECK(compared > 10000);
+        MHF_CHECK(differ * 100 < compared); // under 1 %: the shadow's edges only
+    }
+}
+
+// The internal resolution changed while in-between pictures with everything on (shadows, occlusion, smoothing) are shown and
+// the menu is open over them, step by step down to the PSP's own and in leaps: the pictures stay right at each. (The game went
+// away on the PS5 seconds after 8x to 1x, 2026-12-24.) Under the validation layer nothing may be told either.
+void check_scale(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) {
+    using namespace mhf::psp;
+    auto view = vk::ViewTarget::create(context, 480, 272);
+    MHF_CHECK(view != nullptr);
+    if (!view) return;
+    LiveSettings live;
+    live.shadow = true;
+    live.smaa = true;
+    OverlayImage overlay;
+    auto backend = make_vulkan_backend(context, view.get(), 4, memory, TextureFilter::Auto, &overlay, &live, 120);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    const Probes at = probes();
+    std::vector<std::uint32_t> picture;
+    std::uint32_t w = 0, h = 0;
+    const auto flips = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            scene.picture(i % 2 == 0 ? 460.0f : 470.0f);
+            backend->flush();
+            backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+            // The three in-between pictures; with the menu open there is always one more to come, the menu drawn again.
+            for (int ticks = 0; ticks < 6 && backend->next_wakeup(); ++ticks) backend->tick();
+        }
+    };
+    const auto menu = [&](bool open) {
+        std::lock_guard lock(overlay.mutex);
+        overlay.continuous = open;
+    };
+    flips(4);
+    for (const int scale : {3, 2, 1, 4, 1, 2, 1}) {
+        menu(true);
+        live.scale = scale;
+        flips(1); // the next change may come at once: held down, a choice runs through its values
+        if (scale == 3) continue;
+        flips(6);
+        menu(false);
+        flips(6);
+        MHF_CHECK(view->read(picture, w, h) && w == 480u && h == 272u);
+        if (picture.size() != 480u * 272u) return;
+        const auto pixel = [&](const std::uint32_t *p) { return grey(picture[p[1] * w + p[0]]); };
+        std::printf("scale %d: shade %d, sun %d\n", scale, pixel(at.shade), pixel(at.sun));
+        MHF_CHECK(pixel(at.shade) < grey(kGround) - 30);
+        MHF_CHECK(pixel(at.sun) >= grey(kGround) - 3);
+    }
+}
+
+// No memory: images over a size are refused, as on a console whose memory is full.
+VkDeviceSize most_memory = ~VkDeviceSize{0};
+VkDeviceSize largest_memory = 0; // asked for and given
+int refused = 0; // so many are refused whatever their size
+PFN_vkAllocateMemory real_allocate = nullptr;
+VKAPI_ATTR VkResult VKAPI_CALL allocate_up_to(VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *callbacks,
+                                              VkDeviceMemory *memory) {
+    if (info->allocationSize > most_memory || refused > 0) {
+        if (refused > 0) --refused;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    largest_memory = std::max(largest_memory, info->allocationSize);
+    return real_allocate(device, info, callbacks, memory);
+}
+
+// The shadows' quality changed while the game runs: no picture without them, the in-between ones neither.
+void check_quality(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) {
+    using namespace mhf::psp;
+    auto view = vk::ViewTarget::create(context, 480, 272);
+    MHF_CHECK(view != nullptr);
+    if (!view) return;
+    LiveSettings live;
+    live.shadow = true;
+    live.shadow_quality = 0;
+    OverlayImage overlay;
+    auto backend = make_vulkan_backend(context, view.get(), 1, memory, TextureFilter::Auto, &overlay, &live, 120);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    const Probes at = probes();
+    std::vector<std::uint32_t> picture;
+    std::uint32_t w = 0, h = 0;
+    int shown = 0, lit = 0;
+    const auto look = [&] {
+        MHF_CHECK(view->read(picture, w, h));
+        ++shown;
+        if (picture.size() == 480u * 272u && grey(picture[at.shade[1] * w + at.shade[0]]) >= grey(kGround) - 30) ++lit;
+    };
+    const auto flips = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            scene.picture();
+            backend->flush();
+            if (backend->next_wakeup()) { // the game is faster than the display, as on the console: the last ones come during the next flip
+                backend->tick();
+                look();
+            }
+            backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+            for (int k = 0; k < 2 && backend->next_wakeup(); ++k) {
+                backend->tick();
+                look();
+            }
+        }
+    };
+    flips(8);
+    shown = lit = 0;
+    for (const int quality : {2, 1, 0, 1}) {
+        live.shadow_quality = quality;
+        flips(6);
+        std::printf("quality %d: %d of %d pictures without the shadow\n", quality, lit, shown);
+    }
+    MHF_CHECK(shown > 40);
+    MHF_CHECK(lit == 0);
+    // Memory for the small maps only: the smaller ones it is. Asked again with room: the big ones.
+    real_allocate = std::exchange(context.api.vkAllocateMemory, &allocate_up_to);
+    most_memory = 24u << 20u; // (a map of 2048 takes 16)
+    live.shadow_quality = 2;
+    flips(6);
+    MHF_CHECK(lit == 0);
+    // Not even for those: none, until the player chooses again.
+    most_memory = 8u << 20u;
+    live.shadow_quality = 1;
+    flips(6);
+    most_memory = ~VkDeviceSize{0};
+    live.shadow_quality = 0;
+    flips(6);
+    lit = 0;
+    largest_memory = 0;
+    live.shadow_quality = 2;
+    flips(6);
+    MHF_CHECK(largest_memory >= 8192u * 8192u);
+    MHF_CHECK(lit == 0);
+    backend.reset();
+    context.api.vkAllocateMemory = real_allocate;
+}
+
+// An internal resolution there is no memory for is not taken, and the pictures go on (they stood still for good). Nor is
+// harm done when only an in-between picture's target finds none: the flip's own picture shows.
+void check_no_memory(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) {
+    using namespace mhf::psp;
+    auto view = vk::ViewTarget::create(context, 480, 272);
+    MHF_CHECK(view != nullptr);
+    if (!view) return;
+    LiveSettings live;
+    live.smaa = true;
+    OverlayImage overlay;
+    auto backend = make_vulkan_backend(context, view.get(), 1, memory, TextureFilter::Auto, &overlay, &live, 120);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    std::uint32_t w = 0, h = 0;
+    constexpr VkDeviceSize kAll = ~VkDeviceSize{0};
+    VkDeviceSize in_between = kAll; // the most memory while the in-between pictures are drawn
+    const auto flip = [&](float marker) {
+        scene.picture(marker);
+        backend->flush();
+        backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+        const VkDeviceSize before = std::exchange(most_memory, std::min(most_memory, in_between));
+        while (backend->next_wakeup()) backend->tick();
+        most_memory = before;
+        std::vector<std::uint32_t> picture;
+        MHF_CHECK(view->read(picture, w, h));
+        return picture;
+    };
+    const auto moves = [&] { // the marker is seen to move: the pictures shown are new ones
+        for (int i = 0; i < 6; ++i) flip(i % 2 == 0 ? 440.0f : 470.0f);
+        return flip(440.0f) != flip(470.0f);
+    };
+    const auto pictures = [&] { // shown after a flip, once things have settled: the flip's own and the in-between ones
+        for (int i = 0; i < 12; ++i) flip(i % 2 == 0 ? 440.0f : 470.0f);
+        scene.picture(440.0f);
+        backend->flush();
+        backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+        int n = 0;
+        for (; backend->next_wakeup(); ++n) backend->tick();
+        return n;
+    };
+    real_allocate = std::exchange(context.api.vkAllocateMemory, &allocate_up_to);
+    MHF_CHECK(moves());
+    most_memory = 4u << 20u; // a target at 4x takes 8.5 MB
+    live.scale = 4;
+    MHF_CHECK(moves());
+    MHF_CHECK(live.scale_taken.exchange(0) == 1); // refused, and the menu hears of it
+    most_memory = kAll;
+    live.scale = 2;
+    MHF_CHECK(moves());
+    in_between = 4u << 20u;
+    live.scale = 4;
+    MHF_CHECK(moves());
+    MHF_CHECK(pictures() == 4); // it went back by itself: the in-between pictures are there again
+    in_between = kAll;
+    MHF_CHECK(moves());
+    // The memory goes after the change was made, before the targets are: a lower resolution, not an end to the pictures.
+    live.scale = 4;
+    flip(440.0f);
+    most_memory = 4u << 20u;
+    for (int i = 0; i < 20; ++i) flip(440.0f);
+    MHF_CHECK(moves());
+    MHF_CHECK(live.scale_taken.exchange(0) == 2); // one step, not down to 1
+    most_memory = kAll;
+    // None at all for a few flips, even at 1x: the pictures come back with the memory.
+    live.scale = 1;
+    MHF_CHECK(moves());
+    live.scale = 2;
+    flip(440.0f);
+    refused = 5; // the change makes the targets again
+    live.scale = 1;
+    flip(440.0f);
+    for (int i = 0; i < 20; ++i) flip(440.0f);
+    MHF_CHECK(refused == 0);
+    MHF_CHECK(moves());
+    backend.reset();
+    context.api.vkAllocateMemory = real_allocate;
+}
+
+// The frame rate changed while the in-between pictures of the flip before are still to come (the Video tab's row): they drew
+// from batches the change had let go of, and the game went away (PS5, 2026-12-24).
+void check_rate(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) {
+    using namespace mhf::psp;
+    auto view = vk::ViewTarget::create(context, 480, 272);
+    MHF_CHECK(view != nullptr);
+    if (!view) return;
+    LiveSettings live;
+    live.shadow = true;
+    live.smaa = true;
+    OverlayImage overlay;
+    auto backend = make_vulkan_backend(context, view.get(), 1, memory, TextureFilter::Auto, &overlay, &live, 120);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    const Probes at = probes();
+    std::vector<std::uint32_t> picture;
+    std::uint32_t w = 0, h = 0;
+    const auto flips = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            scene.picture(i % 2 == 0 ? 460.0f : 470.0f);
+            backend->flush();
+            backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+            while (backend->next_wakeup()) backend->tick();
+        }
+    };
+    flips(4);
+    for (const int fps : {180, 150, 120, 90, 60, 30, 180, 30, 120}) {
+        live.fps = fps;
+        flips(5);
+        MHF_CHECK(view->read(picture, w, h) && w == 480u && h == 272u);
+        if (picture.size() != 480u * 272u) return;
+        const auto pixel = [&](const std::uint32_t *p) { return grey(picture[p[1] * w + p[0]]); };
+        std::printf("rate %d: shade %d, sun %d\n", fps, pixel(at.shade), pixel(at.sun));
+        MHF_CHECK(pixel(at.shade) < grey(kGround) - 30);
+        MHF_CHECK(pixel(at.sun) >= grey(kGround) - 3);
+    }
+}
+
+} // namespace
+
+int main() {
+    // The targets go back into VRAM after every list (read once, when the renderer first needs it).
+#if defined(_WIN32)
+    _putenv_s("MHF_VK_READBACK", "1");
+    _putenv_s("MHF_VK_DUMP_EVEN", "1"); // every in-between picture, however busy the machine
+    _putenv_s("MHF_SHADOW_PAUSE_MS", "60000"); // a slow picture is no load
+#else
+    setenv("MHF_VK_READBACK", "1", 1);
+    setenv("MHF_VK_DUMP_EVEN", "1", 1); // every in-between picture, however busy the machine
+    setenv("MHF_SHADOW_PAUSE_MS", "60000", 1); // a slow picture is no load
+#endif
+    mhf::host::SdlHost host;
+    mhf::host::HostOptions options;
+    options.title = "test_shadows_vk";
+    options.hidden = true;
+    options.vulkan = true;
+    mhf::host::VulkanWindow window;
+    if (!host.open(options) || !host.vulkan_window(window)) {
+        std::printf("no Vulkan loader: skipped\n");
+        return kSkipCode;
+    }
+    mhf::psp::vk::WindowHooks hooks; // no surface: the renderer draws off screen
+    hooks.get_instance_proc_addr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(window.get_instance_proc_addr);
+    auto context = mhf::psp::vk::Context::create(hooks);
+    if (!context) {
+        std::printf("no Vulkan 1.1 device: skipped\n");
+        return kSkipCode;
+    }
+    exercise([&](psprecomp::GuestMemory &memory, mhf::psp::LiveSettings &live) {
+        return mhf::psp::make_vulkan_backend(*context, nullptr, 1, memory, mhf::psp::TextureFilter::Auto, nullptr, &live);
+    });
+    psprecomp::GuestMemory memory(32u * 1024u * 1024u);
+    check_between(*context, memory);
+    check_zoom(*context, memory);
+    check_scale(*context, memory);
+    check_rate(*context, memory);
+    check_no_memory(*context, memory);
+    check_quality(*context, memory);
+    return mhf::test::finish(kSuite);
+}
+
+#endif

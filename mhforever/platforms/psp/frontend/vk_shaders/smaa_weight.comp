@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SMAA pass 2: how much each pixel of an edge takes of its neighbours. What is left in the image elsewhere is not looked at
+// (smaa_blend.frag asks the edges first).
+#define SMAA_INCLUDE_VS 0
+#define SMAA_INCLUDE_PS 1
+#define discard return vec2(0.0) // SMAA.hlsl's edge detection, not used here: no such thing in a compute shader
+#include "smaa.glsl"
+#undef SMAASample
+#define SMAASample(image, at) textureLod(image, at, 0.0)
+#include "smaa_list.glsl"
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 3) uniform sampler2D u_edges;
+layout(set = 0, binding = 4) uniform sampler2D u_area;
+layout(set = 0, binding = 5) uniform sampler2D u_search;
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D u_weights;
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= min(list.count, uint(list.at.length()))) return;
+    uvec2 at = uvec2(list.at[k] & 0xFFFFu, list.at[k] >> 16);
+    vec2 pixel = vec2(at) + 0.5, uv = pixel * p.metrics.xy;
+    vec4 m = p.metrics.xyxy, offset[3]; // as SMAABlendingWeightCalculationVS
+    offset[0] = uv.xyxy + m * vec4(-0.25, -0.125, 1.25, -0.125);
+    offset[1] = uv.xyxy + m * vec4(-0.125, -0.25, -0.125, 1.25);
+    offset[2] = vec4(offset[0].xz, offset[1].yw) + m.xxyy * vec4(-2.0, 2.0, -2.0, 2.0) * float(SMAA_MAX_SEARCH_STEPS);
+    imageStore(u_weights, ivec2(at), SMAABlendingWeightCalculationPS(uv, pixel, offset, u_edges, u_area, u_search, vec4(0.0)));
+}

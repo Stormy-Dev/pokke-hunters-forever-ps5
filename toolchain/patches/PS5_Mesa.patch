@@ -1,0 +1,521 @@
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 6319a3398d8..e0cd6b4df36 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -84,18 +84,39 @@ radv_ps5_queue_poll(struct radv_ps5_queue *queue)
+  * means the GPU is not running it: the device is lost (ps5vk gives up after 2 s;
+  * a conformance run's heaviest cases need more). */
+ #define RADV_PS5_STALL_NS (UINT64_C(10) * 1000000000)
+-/* Before sleeping, the marker is checked in a loop for this long: most waits
+- * end well inside a millisecond (PS5_Vulkan R36). */
+-#define RADV_PS5_SPIN_NS UINT64_C(1500000)
++/* Before sleeping, the marker is checked in a loop for this long, then in
++ * short sleeps. A present waits for every frame this way (the VideoOut flip
++ * thread): spinning 1.5 ms and then sleeping whole milliseconds kept a core
++ * busy at 120 frames a second. RADV_PS5_SPIN_US and RADV_PS5_SLEEP_US
++ * change them (for measuring). */
++#define RADV_PS5_SPIN_US_DEFAULT 200u
++#define RADV_PS5_SLEEP_US_DEFAULT 100u
++
++static unsigned
++radv_ps5_env_us(const char *name, unsigned fallback)
++{
++   const char *value = getenv(name);
++   if (value == NULL || *value == '\0')
++      return fallback;
++   const long parsed = strtol(value, NULL, 10);
++   return parsed >= 0 && parsed <= 100000 ? (unsigned)parsed : fallback;
++}
+ 
+ bool
+ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns)
+ {
++   static unsigned spin_us = ~0u, sleep_us = ~0u;
++   if (spin_us == ~0u) {
++      spin_us = radv_ps5_env_us("RADV_PS5_SPIN_US", RADV_PS5_SPIN_US_DEFAULT);
++      sleep_us = radv_ps5_env_us("RADV_PS5_SLEEP_US", RADV_PS5_SLEEP_US_DEFAULT);
++      if (sleep_us == 0)
++         sleep_us = 1;
++   }
+    uint64_t completed = radv_ps5_queue_poll(queue);
+    if (completed >= seq)
+       return true;
+    uint64_t now = os_time_get_nano();
+-   const uint64_t spin_until = now + RADV_PS5_SPIN_NS;
++   const uint64_t spin_until = now + (uint64_t)spin_us * 1000u;
+    uint64_t progress_at = now;
+    uint64_t last = completed;
+    for (;;) {
+@@ -113,10 +134,13 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
+                  completed, (unsigned)(RADV_PS5_STALL_NS / 1000000000));
+          return false;
+       }
+-      if (now < spin_until)
+-         __builtin_ia32_pause();
+-      else
+-         radv_ps5_sleep_us(1000);
++      if (now < spin_until) {
++         /* A few pauses between looks: each look evicts the marker's line. */
++         for (int i = 0; i < 32; i++)
++            __builtin_ia32_pause();
++      } else {
++         radv_ps5_sleep_us(sleep_us);
++      }
+    }
+ }
+ 
+diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
+index 018d12ebb67..6591baef271 100644
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -46,6 +46,7 @@
+ 
+ #include <assert.h>
+ #include <inttypes.h>
++#include <stdatomic.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -186,8 +187,39 @@ sceVideoOutConfigureOutput(int32_t handle, uint32_t mode, const void *a, const v
+ {
+    return -1;
+ }
++
++static int
++sceVideoOutGetResolutionStatus(int32_t handle, void *status)
++{
++   return -1;
++}
++#else
++/* What the output sends (as on the PS4: full width and height, pane width and
++ * height, a refresh rate code, ...). Not in the SDK's header; the stub is. */
++int sceVideoOutGetResolutionStatus(int32_t handle, void *status);
+ #endif
+ 
++/* Logs the output's resolution status, raw, to learn what the display gets
++ * (a 4K 60 Hz link takes the 119.88 Hz mode at 1080p). */
++#define VIDEOOUT_STATUS_REFRESH_119_88HZ 13u
++
++struct videoout_resolution {
++   bool known;
++   uint32_t width, height, refresh;
++};
++
++static struct videoout_resolution
++videoout_log_resolution(int32_t handle, const char *when)
++{
++   uint32_t words[16];
++   memset(words, 0, sizeof(words));
++   const int r = sceVideoOutGetResolutionStatus(handle, words);
++   const struct videoout_resolution res = {r == 0 && words[0] != 0, words[0], words[1], words[4]};
++   fprintf(stderr, "wsi/videoout: resolution status %s: %d, %u %u %u %u | %08x %08x %08x %08x %08x %08x\n", when, r,
++           words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[8], words[9]);
++   return res;
++}
++
+ /* The display and its modes: one each per process, as VideoOut is. */
+ struct wsi_videoout_mode {
+    uint32_t refresh_millihertz;
+@@ -232,6 +264,8 @@ struct wsi_videoout_present {
+    struct wsi_videoout_swapchain *chain;
+    uint32_t buffer;
+    VkFence fence;
++   /* When the application meant it to show. */
++   uint64_t meant_ns, presented_ns;
+ };
+ 
+ /* VideoOut, its framebuffers and what each holds, under lock. */
+@@ -378,6 +412,7 @@ videoout_open_locked(void)
+       fprintf(stderr, "wsi/videoout: sceVideoOutOpen failed: 0x%08x\n", (unsigned)out->handle);
+       return false;
+    }
++   videoout_log_resolution(out->handle, "at open");
+    if (videoout_title_declares_high_frame_rate()) {
+       const int supported =
+          sceVideoOutIsOutputSupported(out->handle, PS5_VIDEO_OUT_MODE_HIGH_FRAME_RATE, NULL, NULL, NULL);
+@@ -386,8 +421,41 @@ videoout_open_locked(void)
+             ? sceVideoOutConfigureOutput(out->handle, PS5_VIDEO_OUT_MODE_HIGH_FRAME_RATE, NULL, NULL, NULL)
+             : supported;
+       out->high_frame_rate = configured == 0;
+-      if (out->high_frame_rate) {
+-         const uint64_t period = videoout_vblank_period_ns(out->handle);
++      const struct videoout_resolution high = videoout_log_resolution(out->handle, "after 119.88 Hz");
++      if (out->high_frame_rate && high.known && high.refresh == VIDEOOUT_STATUS_REFRESH_119_88HZ) {
++         /* The output says 119.88 Hz: no timing needed (with VRR the vblanks
++          * of an idle display come at its lowest rate, 48 Hz, and fooled it).
++          * A display that does 120 Hz only at a lower resolution (a 4K TV on
++          * an HDMI 2.0 input: 1080p) gets 59.94 Hz at its full resolution
++          * instead, unless MESA_VK_VIDEOOUT_PREFER_120HZ=1. */
++         const char *prefer = getenv("MESA_VK_VIDEOOUT_PREFER_120HZ");
++         if (high.height < 2160 && !(prefer && prefer[0] == '1')) {
++            sceVideoOutConfigureOutput(out->handle, PS5_VIDEO_OUT_MODE_RESTORE, NULL, NULL, NULL);
++            const struct videoout_resolution low = videoout_log_resolution(out->handle, "after 59.94 Hz");
++            if (low.known && low.height > high.height) {
++               out->high_frame_rate = false;
++               fprintf(stderr, "wsi/videoout: 120 Hz only at %ux%u: %ux%u at 59.94 Hz instead\n", high.width, high.height,
++                       low.width, low.height);
++            } else {
++               sceVideoOutConfigureOutput(out->handle, PS5_VIDEO_OUT_MODE_HIGH_FRAME_RATE, NULL, NULL, NULL);
++               fprintf(stderr, "wsi/videoout: 59.94 Hz is no sharper: 119.88 Hz at %ux%u\n", high.width, high.height);
++            }
++         } else {
++            fprintf(stderr, "wsi/videoout: 119.88 Hz at %ux%u (the output says so)\n", high.width, high.height);
++         }
++      } else if (out->high_frame_rate) {
++         /* Right after the change the display may still be taking the new
++          * signal (a TV's link training): vblanks come slowly for a moment.
++          * Measure again for up to 3 s before giving the mode up. */
++         const uint64_t start = os_time_get_nano();
++         uint64_t period = videoout_vblank_period_ns(out->handle);
++         unsigned tries = 1;
++         while (period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS && os_time_get_nano() - start < UINT64_C(3000000000)) {
++            period = videoout_vblank_period_ns(out->handle);
++            tries++;
++         }
++         fprintf(stderr, "wsi/videoout: 119.88 Hz: a vblank every %.3f ms (measurement %u, %.2f s after the change)\n",
++                 (double)period / 1e6, tries, (double)(os_time_get_nano() - start) / 1e9);
+          if (period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS) {
+             sceVideoOutConfigureOutput(out->handle, PS5_VIDEO_OUT_MODE_RESTORE, NULL, NULL, NULL);
+             out->high_frame_rate = false;
+@@ -529,12 +597,254 @@ videoout_shown_argument_locked(void)
+    return (int64_t)status[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT];
+ }
+ 
+-/* The flip thread: each present's flip once its frame is done, in order. */
++/* Pacing. Flipped as soon as each is done, frames that take the GPU unequal
++ * times, or that the application could only draw late, show for unequal times:
++ * pictures meant 16.7 ms apart showed for 8 and 25 ms in turn, and all that
++ * moved shook. So a frame shows as many vblanks after the one before as it was
++ * meant after it (wsi_videoout_present_late, else its present), rounded, which
++ * needs the frames a little ahead: by what the slowest of late took.
++ * MESA_VK_VIDEOOUT_PACE=0 flips each when it is done, as before;
++ * MESA_VK_VIDEOOUT_PACE_LOG=1 prints how long frames stayed on the screen. */
++struct videoout_pace {
++   bool on, log;
++   uint64_t period_ns;
++   uint64_t meant_ns;   /* when the last frame was meant to show, */
++   uint64_t shown_ns;   /* and the vblank it showed at */
++   uint64_t slowest_ns; /* from that moment to a frame done, of late */
++   uint32_t frames, stayed[6], meant[6], dropped;
++   uint64_t behind_ns;
++   uint64_t done_ns, target_ns; /* of the last frame, for the log */
++   /* A display with a variable refresh rate shows a flip at once, where a fixed
++    * one does at its next vblank: told by flips submitted well before it. */
++   int variable;        /* counts up to 8 where they show at once, down to 0 */
++   uint64_t even_ns;    /* with one: when the last frame was to show */
++   uint32_t apart[5];   /* frames less than 10/14/19/24 ms after the last, or more */
++   uint64_t uneven_ns;  /* the sum of how far those gaps were from the meant ones */
++   uint64_t gap_ns;     /* the meant gap of the last frame */
++   /* Frames in a row whose next was done as well when they were flipped: all of
++    * them show a whole period later than they could. */
++   uint32_t early, early_enough;
++   uint64_t caught_up_ns; /* when one was left out for that */
++   uint32_t caught_up;    /* and how often, for the log */
++};
++
++/* Whether to leave this frame out for the next, which is done already and then
++ * shows in its place: after a delay (an application's start, a hitch) each frame
++ * waited behind the one before for good, and all that was pressed showed a period
++ * later, though the GPU had long been in time again. Only once that held for two
++ * seconds without a break, and longer where it did not go well the last time. */
++static bool
++videoout_pace_catch_up(struct videoout_pace *p, bool next_done)
++{
++   const bool own_rate = p->on && p->variable < 4 && p->target_ns != 0 && p->gap_ns < p->period_ns * 3 / 2;
++   p->early = own_rate && next_done ? p->early + 1 : 0;
++   if (p->early < MAX2(p->early_enough, 240))
++      return false;
++   p->early = 0;
++   p->early_enough = MAX2(p->early_enough, 240);
++   p->caught_up_ns = os_time_get_nano();
++   p->caught_up++;
++   return true;
++}
++
++/* When the application meant its next presents to show, oldest first: kept as
++ * moments, as a present comes here some milliseconds after it was called. */
++static struct {
++   _Atomic uint32_t put, taken;
++   _Atomic uint64_t ns[16];
++} videoout_meant;
++
++/* How long the display shows each picture at the mode it is in, in ns: for an
++ * application that makes its pictures at that pace. */
++PUBLIC uint64_t wsi_videoout_period(void);
++uint64_t
++wsi_videoout_period(void)
++{
++   mtx_lock(&videoout_output.lock);
++   const bool high = videoout_output.high_frame_rate;
++   mtx_unlock(&videoout_output.lock);
++   return UINT64_C(1000000000000) / (high ? VIDEOOUT_HIGH_REFRESH_MILLIHERTZ : VIDEOOUT_REFRESH_MILLIHERTZ);
++}
++
++PUBLIC void wsi_videoout_present_late(uint64_t ns);
++/* Before a present: how long ago it was meant to show, in ns. */
++void
++wsi_videoout_present_late(uint64_t ns)
++{
++   const uint32_t at = videoout_meant.put;
++   videoout_meant.ns[at % ARRAY_SIZE(videoout_meant.ns)] = os_time_get_nano() - MIN2(ns, UINT64_C(50000000));
++   videoout_meant.put = at + 1;
++}
++
++/* The moment for the present that came at `now`. */
++static uint64_t
++videoout_take_meant(uint64_t now)
++{
++   uint32_t at = videoout_meant.taken;
++   const uint32_t put = videoout_meant.put;
++   if (at == put)
++      return now;
++   /* Presents that never came here left theirs behind. */
++   if (put - at > VIDEOOUT_BUFFERS)
++      at = put - 1;
++   videoout_meant.taken = at + 1;
++   const uint64_t ns = videoout_meant.ns[at % ARRAY_SIZE(videoout_meant.ns)];
++   return MIN2(ns, now);
++}
++
++/* Waits until it is time for the flip of a frame that is done; `waited`: it was
++ * not yet when this thread came to it, so its time is the frame's own. False: too
++ * many frames wait, and this one is left out. */
++static bool
++videoout_pace_wait(struct videoout_pace *p, uint64_t meant_ns, bool waited)
++{
++   const uint64_t done = os_time_get_nano();
++   p->done_ns = done;
++   p->target_ns = 0;
++   p->slowest_ns -= p->slowest_ns / 256;
++   if (waited && done > meant_ns && done - meant_ns < UINT64_C(50000000))
++      p->slowest_ns = MAX2(p->slowest_ns, done - meant_ns);
++   /* No further ahead than the buffers reach: one is on the screen and one is
++    * drawn into, and with all the others waiting here the next acquire waited
++    * too. That frame was late for it, so the next were held back longer still:
++    * after one hitch an application stayed slow that had time to spare. */
++   p->slowest_ns = MIN2(p->slowest_ns, (VIDEOOUT_BUFFERS - 3) * p->period_ns);
++   const uint64_t gap = meant_ns > p->meant_ns ? meant_ns - p->meant_ns : 0;
++   p->meant_ns = MAX2(meant_ns, p->meant_ns);
++   if (p->shown_ns == 0 || gap > UINT64_C(100000000))
++      return true;
++   const uint64_t vblanks = MAX2((gap + p->period_ns / 2) / p->period_ns, 1);
++   if (p->log)
++      p->meant[MIN2(vblanks, ARRAY_SIZE(p->meant) - 1)]++;
++   p->gap_ns = gap;
++   if (!p->on)
++      return true;
++   if (p->variable >= 4) {
++      /* The meant gap after the last, drawn softly to where the slowest frames
++       * are still done in time. */
++      const int64_t wish = (int64_t)(meant_ns + p->slowest_ns + UINT64_C(2000000));
++      int64_t even = (int64_t)(p->even_ns + gap);
++      const int64_t off = wish - even;
++      even = p->even_ns == 0 || off > INT64_C(30000000) || off < -INT64_C(30000000) ? wish : even + off / 16;
++      /* A little before the period is over: shown_ns is when this thread saw
++       * the flip, some tenths of a millisecond after it, and with a whole period
++       * from there 120 frames a second became 114. A flip that comes early waits
++       * in VideoOut for the display. */
++      const int64_t soonest = (int64_t)(p->shown_ns + p->period_ns * 9 / 10);
++      /* At the display's own rate a delay is never caught up: each frame can
++       * show a period after the last at the soonest, which is when it is due
++       * anyway. The buffers then all wait here, and the application waits for
++       * one at every acquire. So one frame is left out, as at a fixed rate. */
++      if (gap < p->period_ns * 3 / 2 && soonest > wish + (int64_t)p->period_ns) {
++         p->dropped++;
++         return false;
++      }
++      even = MAX2(even, soonest);
++      p->even_ns = p->target_ns = (uint64_t)even;
++      if (p->even_ns > done && p->even_ns - done < UINT64_C(60000000))
++         os_time_sleep((int64_t)((p->even_ns - done) / 1000));
++      return true;
++   }
++   p->even_ns = 0;
++   uint64_t show = p->shown_ns + vblanks * p->period_ns;
++   /* Further behind than the slowest frame needs: caught up, a vblank at a
++    * time, or by a frame where each has only one. */
++   const uint64_t enough = MIN2(p->slowest_ns + p->period_ns * 7 / 4, p->period_ns * 5);
++   if (show > meant_ns + enough) {
++      if (vblanks > 1) {
++         show -= p->period_ns;
++      } else if (show > meant_ns + enough + p->period_ns) {
++         p->dropped++;
++         return false;
++      }
++   }
++   p->target_ns = show;
++   const uint64_t submit = show - p->period_ns * 6 / 10;
++   if (submit > done && submit - done < UINT64_C(60000000))
++      os_time_sleep((int64_t)((submit - done) / 1000));
++   return true;
++}
++
++/* After a flip: when it shows. */
++static void
++videoout_pace_shown(struct videoout_pace *p, int handle, int64_t argument, uint64_t meant_ns)
++{
++   if (!p->on && !p->log)
++      return;
++   /* Until VideoOut says this flip is the one on the screen: a wait for the
++    * vblank often returns at once where the flip before was two vblanks ago. */
++   const uint64_t flipped = os_time_get_nano();
++   uint64_t now;
++   for (;;) {
++      uint64_t status[PS5_VIDEO_OUT_FLIP_STATUS_WORDS] = {0};
++      const int result = sceVideoOutGetFlipStatus(handle, status);
++      now = os_time_get_nano();
++      if (result == 0 && (int64_t)status[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT] >= argument)
++         break;
++      if (result != 0 || now - flipped > UINT64_C(50000000)) {
++         p->shown_ns = 0;
++         return;
++      }
++      os_time_sleep(200);
++   }
++   /* Only a flip with more than a third of a period to go tells them apart. */
++   if (p->variable < 4 && p->target_ns > flipped + p->period_ns / 3)
++      p->variable = now - flipped < p->period_ns / 8 ? MIN2(p->variable + 1, 8) : 0;
++   /* Two vblanks for a frame meant for one, soon after one was left out to catch
++    * up: there was no time to spare after all. */
++   if (p->caught_up_ns != 0 && p->shown_ns != 0 && p->gap_ns < p->period_ns * 3 / 2 && now - p->shown_ns > p->period_ns * 3 / 2) {
++      if (now - p->caught_up_ns < UINT64_C(10000000000))
++         p->early_enough = MIN2(p->early_enough * 4, 120 * 120);
++      p->caught_up_ns = 0;
++   }
++   if (p->log && p->shown_ns != 0) {
++      const uint32_t stay = (uint32_t)MIN2((now - p->shown_ns + p->period_ns / 2) / p->period_ns,
++                                           ARRAY_SIZE(p->stayed) - 1);
++      p->stayed[stay]++;
++      const uint64_t apart = now - p->shown_ns;
++      p->apart[apart < 10000000 ? 0 : apart < 14000000 ? 1 : apart < 19000000 ? 2 : apart < 24000000 ? 3 : 4]++;
++      p->uneven_ns += apart > p->gap_ns ? apart - p->gap_ns : p->gap_ns - apart;
++      p->behind_ns += now > meant_ns ? now - meant_ns : 0;
++      if (++p->frames == 600) {
++         fprintf(stderr, "wsi/videoout: pace %s: 600 frames on screen for 1/2/3/4/5+ vblanks %u %u %u %u %u "
++                 "(meant %u %u %u %u %u), %u left out, %u to catch up, shown %.1f ms after meant, slowest %.1f ms\n",
++                 p->on ? "on" : "off", p->stayed[0] + p->stayed[1], p->stayed[2], p->stayed[3], p->stayed[4], p->stayed[5],
++                 p->meant[1], p->meant[2], p->meant[3], p->meant[4], p->meant[5], p->dropped, p->caught_up,
++                 (double)p->behind_ns / 600.0 / 1e6, (double)p->slowest_ns / 1e6);
++         fprintf(stderr, "wsi/videoout: pace of these, refresh %s: gaps under 10/14/19/24 ms and over: %u %u %u %u %u, "
++                 "%.2f ms from the meant ones\n", p->variable >= 4 ? "variable" : "fixed", p->apart[0], p->apart[1],
++                 p->apart[2], p->apart[3], p->apart[4], (double)p->uneven_ns / 600.0 / 1e6);
++         memset(p->apart, 0, sizeof(p->apart));
++         p->uneven_ns = 0;
++         memset(p->stayed, 0, sizeof(p->stayed));
++         memset(p->meant, 0, sizeof(p->meant));
++         p->frames = p->dropped = p->caught_up = 0;
++         p->behind_ns = 0;
++      }
++   }
++   p->shown_ns = now;
++}
++
++static bool
++videoout_pace_on(void)
++{
++   const char *pace = getenv("MESA_VK_VIDEOOUT_PACE");
++   return pace == NULL || strcmp(pace, "0") != 0;
++}
++
++/* The flip thread: each present's flip once its frame is done and it is time
++ * for it, in order. */
+ static int
+ videoout_flip_thread(void *data)
+ {
+    struct wsi_videoout_output *out = &videoout_output;
+    mtx_lock(&out->lock);
++   struct videoout_pace pace = {
++      .on = videoout_pace_on(),
++      .log = getenv("MESA_VK_VIDEOOUT_PACE_LOG") != NULL,
++      .period_ns = UINT64_C(1000000000000) /
++                   (out->high_frame_rate ? VIDEOOUT_HIGH_REFRESH_MILLIHERTZ : VIDEOOUT_REFRESH_MILLIHERTZ),
++   };
+    for (;;) {
+       while (out->queue_count == 0)
+          cnd_wait(&out->changed, &out->lock);
+@@ -543,13 +853,23 @@ videoout_flip_thread(void *data)
+ 
+       struct wsi_videoout_swapchain *chain = present.chain;
+       const struct wsi_device *wsi = chain->base.wsi;
+-      wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, UINT64_MAX);
++      const bool waited = wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, 0) != VK_SUCCESS;
++      if (waited)
++         wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, UINT64_MAX);
++      bool show = videoout_pace_wait(&pace, present.meant_ns, waited);
+ 
+       mtx_lock(&out->lock);
++      if (show) {
++         const struct wsi_videoout_present *next = out->queue_count > 1 ? &out->queue[(out->queue_head + 1) % ARRAY_SIZE(out->queue)] : NULL;
++         show = !videoout_pace_catch_up(&pace, next != NULL && next->chain == chain &&
++                                                  wsi->WaitForFences(chain->base.device, 1, &next->fence, VK_TRUE, 0) == VK_SUCCESS);
++      }
+       const int64_t argument = out->flip_argument + 1;
+-      const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer, PS5_VIDEO_OUT_FLIP_VSYNC,
+-                                               argument);
+-      if (result == 0) {
++      const int result = !show ? 0 : sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer,
++                                                           PS5_VIDEO_OUT_FLIP_VSYNC, argument);
++      if (!show) {
++         /* Its buffer is free again as it is. */
++      } else if (result == 0) {
+          out->flip_argument = argument;
+          out->buffer[present.buffer].argument = argument;
+          out->swapchain_flip_ns = os_time_get_nano();
+@@ -562,6 +882,29 @@ videoout_flip_thread(void *data)
+       out->queue_count--;
+       chain->in_flight--;
+       cnd_broadcast(&out->changed);
++      if (show && result == 0) {
++         const int handle = out->handle;
++         mtx_unlock(&out->lock);
++         const uint64_t flipped = os_time_get_nano();
++         videoout_pace_shown(&pace, handle, argument, present.meant_ns);
++         /* MESA_VK_VIDEOOUT_PACE_LOG=2: 24 frames in a row, each 400th. */
++         static uint64_t number, first;
++         static bool each = false;
++         if (number == 0)
++            each = pace.log && atoi(getenv("MESA_VK_VIDEOOUT_PACE_LOG")) == 2;
++         if (each && number % 400 < 24) {
++            if (number % 400 == 0)
++               first = present.meant_ns;
++            fprintf(stderr, "wsi/videoout: frame %2u buffer %u: meant %7.2f presented %7.2f done %7.2f target %7.2f flipped %7.2f shown %7.2f%s\n",
++                    (unsigned)(number % 400), present.buffer, (double)(int64_t)(present.meant_ns - first) / 1e6,
++                    (double)(int64_t)(present.presented_ns - first) / 1e6, (double)(int64_t)(pace.done_ns - first) / 1e6,
++                    pace.target_ns != 0 ? (double)(int64_t)(pace.target_ns - first) / 1e6 : -1.0,
++                    (double)(int64_t)(flipped - first) / 1e6,
++                    (double)(int64_t)(os_time_get_nano() - first) / 1e6, waited ? " waited for the GPU" : "");
++         }
++         number++;
++         mtx_lock(&out->lock);
++      }
+    }
+    return 0;
+ }
+@@ -1384,6 +1727,8 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
+    struct wsi_videoout_output *out = &videoout_output;
+ 
+    const uint32_t buffer = chain->first + image_index;
++   const uint64_t now = os_time_get_nano();
++   const uint64_t meant = videoout_take_meant(now);
+    mtx_lock(&out->lock);
+    out->buffer[buffer].held = false;
+    if (chain->retired) {
+@@ -1403,6 +1748,8 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
+       .chain = chain,
+       .buffer = buffer,
+       .fence = chain->base.fences[image_index],
++      .presented_ns = now,
++      .meant_ns = meant,
+    };
+    out->queue_count++;
+    out->buffer[buffer].pending = true;
+@@ -1492,7 +1839,8 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   const uint32_t num_images = MAX2(pCreateInfo->minImageCount, 3);
++   /* Paced, finished frames wait for their vblank while the next are drawn. */
++   const uint32_t num_images = videoout_pace_on() ? VIDEOOUT_BUFFERS : MAX2(pCreateInfo->minImageCount, 3);
+    const size_t size = sizeof(struct wsi_videoout_swapchain) + num_images * sizeof(struct wsi_image);
+    struct wsi_videoout_swapchain *chain = vk_zalloc(pAllocator, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (chain == NULL)

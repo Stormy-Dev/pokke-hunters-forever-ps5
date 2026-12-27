@@ -1,0 +1,80 @@
+# Monster Hunter Portable 3rd HD Ver., Japan (NPJB40001 v1.00). Canonical names, addresses in this release.
+#
+# Found 2026-12-24 from the PSP release's map (ULJM05800): each function's first 64 instructions, with their addresses
+# masked, are in this executable exactly once.
+
+[functions]
+mh_main             = 0x0882170C # entry point (the ELF's)
+mh_overlay_prepare  = 0x0891857C # (image, size): an overlay is in memory, its static initializers about to run
+mh_static_init_run  = 0x089184A8 # runs a module's static initializers
+mh_draw_wait        = 0x08876618 # (): returns once mh_draw_done is set
+mh_intro_title_screen = 0x0A05F44C # (Screen*): the title screen, once per frame (demo_task.ovl)
+mh_supply_box_update  = 0x088F2BD4 # (SupplyBox*): the supply box menu, once per frame while it is open
+
+[data]
+mh_draw_done        = 0x08AB3664 # u8: set when the game's drawing for the frame is done (mh_draw_wait waits for it)
+
+# What the advanced controls read, as in the PSP release: found 2026-12-24 by the code that reads each one, the same in
+# both.
+mh_game_sys         = 0x08AB3640 # GameSys*: which player this machine plays, a menu being open
+mh_player_manager   = 0x09FBE794 # PlayerManager*: the Player* of each player slot
+mh_quest_menu       = 0x09FF53B0 # the quest's menu and supply box
+mh_village_control  = 0x0A25DD28 # u32 in lobby_task's data: the village's control state
+mh_player_weapon_type = 0x489 # offset in Player, not an address: the kind of weapon worn (u8)
+
+# The analog camera (found 2026-12-24 by reading the camera's d-pad code).
+mh_camera_presets      = 0x089F1C6C # the tilt presets Portable 3rd adds to Freedom Unite's table, 0x20 bytes each
+mh_camera_pad_register = 16 # not an address: the register with the camera's button copy at mh_camera_buttons_copied
+mh_camera_second_stick = 0x180 # offset in the camera, not an address: the HD Ver.'s right stick as buttons held, then pressed (u32 each)
+
+# What the enhancements shared with Freedom Unite read (games/mhp3/host/enhancements.cpp; found 2026-12-25 by the code that
+# reads each one, the same as the PSP release's).
+mh_pad_pressed         = 0x09FBE768 # u32: the buttons pressed this frame (held, and not the frame before)
+mh_player_gather_spot  = 0x1544 # offset in Player, not an address: GatherSpot*, the one Circle last chose
+mh_player_supply_wait  = 0x526 # offset in Player, not an address: u8, frames until the supply box takes the next button
+mh_weapon_record       = 0x0885D09C # function (unused, weapon) -> the weapon's record: its sharpness bar is the u8 at +8
+mh_sharpness_bars      = 0x08983060 # 12 bytes per bar: where each colour but the last ends (s16 each; the last ends at 400)
+mh_frame_started       = 0x08AB3665 # u8: the vblank handler has started the frame; 0 while the main thread waits for one
+mh_frame_vblanks       = 0x08AB3660 # u32: vblanks since the last frame started; the handler starts one at 2
+mh_fade_task           = 0x08A39C24 # FadeTask*: the fade over the whole screen
+mh_file_system         = 0x08A3A03C # FileSys*: holds the loading screen's switch
+mh_loading_screen_on   = 0x298CC # offset in FileSys of the u8 set while the loading screen is drawn
+mh_intro_title         = 0x0A05F44C # demo_task.ovl: mh_intro_title_screen, as the screens name the next one
+mh_intro_sound_sets    = 0x0A001970 # demo_sub.ovl: (Sub*) -> done; loads the next set of sound effects, one a call
+mh_intro_sound_banks   = 0x0A001A6C # demo_sub.ovl: (Sub*) -> done; loads the next sound bank, one a call
+mh_intro_sub           = 0x0A008C80 # u32 in demo_sub's data: the Sub* both functions take
+
+# Damage numbers: see docs/20-mhp3-module.md. Both languages use this program.
+mh_damage_view           = 0x09F4F120 # projection follows at +0x80
+mh_damage_area           = 0x08B2B139
+mh_damage_monsters       = 0x0A1B0AE0
+mh_damage_dispatch_limit = 0x08B00000
+mh_damage_return_pc      = 0x0A025764 # game_sub caller, verified at preparation
+mh_damage_observe        = 0x0A07BA7C
+mh_damage_notify         = 0x0A09BD60
+mh_damage_parent_words   = 6530 # verified relative displacement of the impact caller
+mh_damage_ready          = 1 # disabled by prepare.py on an unrecognised layout
+
+[patches]
+# Hold to gather and the sharpness gauge: the game has just read the pad.
+mh_pad_updated = "executable 0x088E87B0 call"
+# As in the PSP release: the number (t0) of the piece of armour (a1) whose defence is worked out; 0 means no piece.
+mh_armour_defence = "executable 0x0885F410 call"
+# Skip intro: the memory stick has been looked at, and v0 is the screen that comes next, the logos.
+mh_intro_next_screen = "demo_task.ovl 0x0A05EB74 call"
+# As in the PSP release: a0 is the camera and f0 the aspect ratio about to be stored at camera + 8.
+mh_camera_aspect_made  = "executable 0x0882D5D4 call" # a camera is made
+mh_camera_aspect_reset = "executable 0x0882D704 call" # a camera is set up again, as when a zone loads
+# Call patches registered by --analog-camera (found 2026-12-24): the camera's d-pad code, as Freedom Unite's.
+mh_camera_takes_pad          = "executable 0x088E4A8C call" # the camera has taken all the buttons of the pad
+mh_camera_buttons_copied     = "executable 0x088E4A34 call" # the camera has its buttons, all of them or not
+mh_camera_low_views          = "executable 0x088E774C call" # the tilt level picks among the lower views
+mh_camera_tilt_preset_chosen = "executable 0x088E6168 call" # the tilt level has picked the preset the camera moves to
+mh_camera_turn_buttons_test  = "executable 0x088E77DC call" # the camera tests whether Left or Right is held (a1, a2)
+mh_camera_turn_amount_chosen = "executable 0x088E7830 call" # v1 holds this frame's turn amount, about to be added for Left
+mh_camera_turn_amount_right  = "executable 0x088E7840 call" # and here before it is subtracted for Right
+mh_player_aims               = "game_task.ovl 0x0A0FDF80 call" # a hunter (s1) aims a bow or a bowgun this frame
+
+# Both calls are read-only. The recompiler keeps the original instructions.
+mh_p3_begin  = "game_task.ovl 0x0A07BA2C call"
+mh_p3_number = "game_task.ovl 0x0A07BA7C call"

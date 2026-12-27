@@ -1,0 +1,485 @@
+# Canonical symbol map for ULUS10391 (US, DISC_VERSION 1.01). See docs/06-mhfu-module.md section 5.
+# Addresses only; no game code or data. Found on 2026-10-25 by matching the European functions (ULES01213/symbols.toml)
+# byte for byte in the US executable (SHA-1 540fa53711ccd3a500a2ff01a71946406085a627), ignoring the immediates that hold
+# addresses: each function has exactly one match. The code up to mh_overlay_is_active sits where it does in the EU
+# executable; from there on everything, code and data, is 0x120 bytes higher. The region table was checked by reading
+# it: it holds the EU values plus 0x100 for the overlay groups, as the program headers of the US executable say.
+# The language screen counter is not in the image but in the game's own allocation, so it is 0x140 above the EU one.
+# It was found on 2026-10-30 by diffing whole-RAM dumps paired with the dumped display.
+
+[functions]
+mh_main                 = 0x08906A54 # module entry point (the ELF's own entry)
+
+# Overlay manager (docs/04-recompiler.md section 4.4). Groups: 0 eboot, 1 task, 2 sub, 3 em, 4 stage, 5 debug.
+mh_overlay_request      = 0x08890144 # (System*, file_id, group): starts an async read of DATA.BIN file `file_id` into the group's region
+mh_overlay_finish       = 0x088901F8 # (System*, file_id, group): completes the load, calls mh_overlay_prepare, records the active id
+mh_overlay_is_active    = 0x08890284 # (System*, group, file_id) -> bool
+mh_overlay_prepare      = 0x0890DEBC # (image*, size): cache maintenance, clears .bss after the image, runs its static initializers
+mh_static_init_run      = 0x0890C41C # (begin, end, ...): runs a static-initializer table (used for overlays and the executable)
+
+# Supply box (--fast-supply-box; found 2026-11-05 by matching the EU function; same address as in EU). Taking an item
+# out sets a u8 cooldown in the Player to 30 frames; this function counts it down once per frame and ignores the buttons
+# until it reaches 0.
+mh_supply_box_update    = 0x088476F4 # (?, Player*): the supply box menu, once per frame while it is open
+
+# The game's wait for its draw-done flag (found 2026-11-12 profiling the village): a loop that reads the flag until
+# an interrupt (a finished display list) sets it. Hooked: the host sleeps until the next interrupt instead of spinning.
+mh_draw_wait            = 0x088597BC # (): returns once mh_draw_done is set
+
+# The title screen of demo_task.ovl (--skip-intro, 2026-11-27): hooked to load the sounds the skipped screens load.
+mh_intro_title_screen   = 0x09A60290 # (Screen*): the title screen, once per frame
+
+# Smithy lists in lobby_task.ovl (--smithy-browse; found 2026-11-05 by matching the EU code; 0x100 higher, like the
+# overlay). The list a function gets holds the cursor (s16 at +0x3C), the Info level (u8 at +0x22: 0 the list, 1 Info)
+# and flags (u32 at +0x4C, 0x20: the R panel).
+mh_smithy_create_list_update  = 0x09AA2EE0 # (List*): the create lists (weapons, armor), once per frame
+mh_smithy_improve_list_update = 0x09AA4A60 # (List*): the improve list, once per frame
+mh_smithy_panel_draw          = 0x09A83CD8 # (List*): the panel the list shows (details, materials or Info)
+mh_smithy_model_update        = 0x09AB71C8 # (Model*): the smithy's weapon model; the left stick turns it
+
+# Found on 2026-12-19 by aligning the European code with the code in the US disc: the 48 instructions around each
+# place are the same but for the addresses they hold, and every reference to a data address agrees.
+
+[data]
+# Quest camera and return site of the specific combat call in game_sub.ovl.
+mh_damage_camera     = 0x09998E70
+mh_damage_hit_return = 0x09C44EA8
+# Original icon atlases in DATA.BIN: first Western language has the same icon layout as the other languages.
+mh_gathering_hud_file = 30 # HUD atlas is image 1
+mh_gathering_items_file = 5355 # item atlas is image 0
+
+# Gathering assistance: matched against EU functions in this release's executable and game_task overlay.
+# Only relocated address operands differ; target layout, tool IDs and action codes are unchanged.
+mh_gathering_probe = 0x09A6F490 # (Player*, u16* type, float* position) -> static node index
+mh_gathering_interact = 0x09AA6E70 # stock validated interaction (mode 2 for tools)
+mh_gathering_dynamic_nodes = 0x09A4F1A0 # pointer; 20 nodes at +4, stride32
+mh_stage_manager = 0x08A62D9C # StageManager*
+mh_stage_gathering_nodes = 0x08869570 # (StageManager*, stage id) -> static nodes, stride24
+mh_inventory_slot = 0x08856884 # (GameSys*, slot) -> {u16 item, u16 count}
+
+mh_overlay_region_bases = 0x089CBB90 # u32[6], region base address per group
+mh_language_screen_stage = 0x08B21844 # u32, boot scene counter: 7 while the language screen waits (docs/06-mhfu-module.md section 8)
+
+# Menu display of weapon values (--true-weapon-values; verified 2026-11-02, all five languages). Damage never reads
+# these. Every address is the EU one plus 0x120.
+mh_attack_display_multipliers = 0x0893ACDC # u32[11], per weapon class: menus show attack * value / 100
+# The "0" the element value format prints after the value, and the same "0" in the dual-element total format. The game
+# loads the chosen language's menu text at run time, each language at its own place.
+mh_element_value_format_zero_en = 0x089CF142 # u8
+mh_dual_element_value_zero_en   = 0x089CF159 # u8
+mh_element_value_format_zero_fr = 0x089CF2F0 # u8
+mh_dual_element_value_zero_fr   = 0x089CF306 # u8
+mh_element_value_format_zero_de = 0x089CF2CB # u8
+mh_dual_element_value_zero_de   = 0x089CF2E3 # u8
+mh_element_value_format_zero_es = 0x089CF282 # u8
+mh_dual_element_value_zero_es   = 0x089CF299 # u8
+mh_element_value_format_zero_it = 0x089CF235 # u8
+mh_dual_element_value_zero_it   = 0x089CF24D # u8
+# The hunting horn's songs (games/mhfu/host/horn_songs.cpp; found 2026-11-02 from the code that plays a note, and checked
+# in a quest). Struct offsets used with these are the same in the three releases (see horn_songs.cpp).
+mh_game_sys             = 0x089CC558 # GameSys*: the hunter's equipment, which player this machine plays
+mh_player_manager       = 0x09A4F204 # PlayerManager*: the Player* of each player slot
+mh_blademaster_weapons  = 0x0895A0EC # 24 bytes per blademaster weapon id: model id u16 at +0x00, a horn's note set u8 at +0x13
+mh_weapon_model_classes = 0x089785A8 # u8 per weapon model id: its weapon class (8 = hunting horn)
+mh_horn_note_colors     = 0x089B7F38 # u8[20][3]: the colour of notes 1-3 for each of the horns' 20 note sets
+mh_horn_songs           = 0x09C0BD38 # u8[47][4] in game_task.ovl: each song's notes, newest first (see horn_songs.cpp)
+mh_resource_manager     = 0x09A0B680 # ResourceManager*: the loaded resources by id (the quest text is resource 4)
+mh_quest_message_texts  = 0x089B56C4 # u16 per quest message (the songs' effects first): its text id in the quest text
+mh_cockpit              = 0x089CBD0C # Cockpit*: the quest HUD and its menus (Cockpit_menu_chk: a game menu is open)
+# The large monsters' health (games/mhfu/host/monster_health.cpp; found 2026-12-13, the address CWCheat's "HP Display"
+# for ULUS10391 reads, checked in quests). Monster offsets used with it are in monster_health.cpp.
+mh_large_monsters       = 0x09C12240 # Monster*[3] in game_task.ovl's data: the quest's monsters (some small ones too)
+
+# Smithy Info panels (--smithy-browse): functions in lobby_task.ovl the game program calls, (List*): build the
+# Info panel for the item under the list's cursor.
+mh_smithy_create_info_setup  = 0x09AA3650
+mh_smithy_improve_info_setup = 0x09AA4F38
+# Smithy layout (--smithy-layout): tables in lobby_task.ovl the smithy screens draw from, (s16 x, s16 y) pairs. The
+# game program changes some entries while Info is open and puts them back when it closes.
+mh_smithy_panel_layout   = 0x09B04538 # 19 pairs, copied every frame by mh_smithy_panel_draw (10 Info, 11-15 materials)
+mh_smithy_side_layout    = 0x09B04658 # 5 pairs: the weapon model's box (0, 1) and the bottom help bar (3, 4)
+mh_smithy_question_box   = 0x09B042C8 # the question box: position, size, then its text's position at +0xC
+mh_smithy_skill_info_hint = 0x09B04338 # 1 pair: where the Skill Info hint ends (it is right-aligned)
+mh_smithy_model_scissor  = 0x09B086D0 # first entry: the screen rectangle the weapon model is drawn in
+mh_smithy_panel_draw_entry = 0x09A83CD8 # mh_smithy_panel_draw, which the game program also calls (both panels at once)
+mh_pad_input             = 0x08A62D84 # Pad*: this frame's buttons and sticks as the game reads them (s8 stick x at +2, y at +4)
+mh_draw_done             = 0x08A62D65 # u8: set when the game's drawing for the frame is done (mh_draw_wait waits for it)
+mh_lobby_motion_speeds   = 0x09B07D98 # float[3] in lobby_task.ovl's data, 2.0 3.0 4.0: animation speeds picked by index (--logic-fps)
+mh_intro_first_scene     = 0x09A61C38 # u32 in demo_task's data: the start-up screen after the memory stick check (the violence notice)
+mh_intro_title_scene     = 0x09A61C28 # u32 in demo_task's data: the title screen, where the game's own shortcut goes
+mh_intro_sound_sets      = 0x09C19370 # demo_sub.ovl: (Sub*) -> done; loads the next set of sound effects, one a call (the first screen after the memory stick check calls it every frame)
+mh_intro_sound_banks     = 0x09C19448 # demo_sub.ovl: (Sub*) -> done; loads the next sound bank, one a call (the company logo calls it every frame)
+mh_intro_sub             = 0x09C1B820 # u32 in demo_sub's data: the Sub* both functions take (flags at +0: 2 sets loaded, 4 banks loaded)
+# The game wiki (games/mhfu/wiki, docs/17-wiki.md): the European tables, found here by their contents (2026-12-08;
+# the executable's are 0x120 further, the overlays' 0x100). DATA.BIN's files are the European ones, five languages.
+mh_wiki_items              = 0x0899D2B8
+mh_wiki_blade_weapons      = 0x0895A0EC
+mh_wiki_gun_weapons        = 0x08960CBC
+mh_wiki_weapon_model_classes = 0x089785A8
+mh_wiki_attack_multipliers = 0x0893ACDC
+mh_wiki_sharpness_bars     = 0x0897935C
+mh_wiki_blade_descriptions = 0x0899A31C
+mh_wiki_gun_descriptions   = 0x0899AC18
+mh_wiki_armor              = 0x08963374
+mh_wiki_armor_descriptions = 0x0899AEDC
+mh_wiki_decorations        = 0x08977AF4
+mh_wiki_skill_activations  = 0x089B7C80
+mh_wiki_recipes_head       = 0x0893B950
+mh_wiki_recipes_chest      = 0x0893E598
+mh_wiki_recipes_arms       = 0x089411C6
+mh_wiki_recipes_waist      = 0x08943D0A
+mh_wiki_recipes_legs       = 0x0894681A
+mh_wiki_recipes_blade      = 0x0894944A
+mh_wiki_recipes_gun        = 0x0894C830
+mh_wiki_decoration_recipes = 0x0894E744
+mh_wiki_weapon_upgrades    = 0x0894FAE4
+mh_wiki_combo_list         = 0x089A5984
+mh_wiki_combo_index        = 0x089A4FA8
+mh_wiki_combo_records      = 0x089A48F0
+mh_wiki_combo_rates        = 0x089A5C78
+mh_wiki_item_icon_colors   = 0x0893AB7C
+mh_wiki_sprites            = 0x089392C8
+mh_wiki_weapon_class_sprites = 0x0893AFA0
+mh_wiki_item_icon_sprites  = 0x0893ABEC
+mh_wiki_rarity_colors      = 0x0893B02C
+mh_wiki_rarity_palette     = 0x0893AFEC
+mh_wiki_lobby_overlay_file    = 70
+mh_wiki_lobby_overlay_address = 0x09A5F300
+mh_wiki_farm_overlay_file     = 76
+mh_wiki_farm_overlay_address  = 0x09C19100
+mh_wiki_shop_village       = 0x09B070A8
+mh_wiki_shop_granny        = 0x09B070D0
+mh_wiki_shop_guild         = 0x09B070F8
+mh_wiki_shop_pokke_points  = 0x09B07120
+mh_wiki_farm_mining_1      = 0x09CD08D8
+mh_wiki_farm_mining_2      = 0x09CD0950
+mh_wiki_farm_mining_3      = 0x09CD09E8
+mh_wiki_farm_mining_4      = 0x09CD0A88
+mh_wiki_farm_mining_5      = 0x09CD0B48
+mh_wiki_farm_mining_6      = 0x09CD0C18
+mh_wiki_farm_bugs_1        = 0x09CD0CF0
+mh_wiki_farm_bugs_2        = 0x09CD0DC8
+mh_wiki_farm_bugs_3        = 0x09CD0EF8
+mh_wiki_farm_bugs_4        = 0x09CD1060
+mh_wiki_farm_bugs_5        = 0x09CD11F0
+mh_wiki_farm_fishing       = 0x09CD13A8
+mh_wiki_farm_field         = 0x09CD13F8
+mh_wiki_farm_seed_red      = 0x09CD1450
+mh_wiki_farm_seed_green    = 0x09CD1488
+mh_wiki_farm_seed_yellow   = 0x09CD14C0
+mh_wiki_farm_trenya        = 0x09CD3090
+mh_wiki_drop_rows          = 0x09CD90B0
+mh_wiki_carve_lists        = 0x09CD7FB0
+mh_wiki_carve_list_count   = 1088
+mh_wiki_reward_lists       = 0x09CDD950
+mh_wiki_reward_list_count  = 924
+mh_wiki_reward_descriptors = 0x09CDE7C0
+mh_wiki_capture_draws      = 0x089A8094
+mh_wiki_break_draws        = 0x089A8084
+mh_wiki_text_en            = 19
+mh_wiki_text_fr            = 20
+mh_wiki_text_de            = 21
+mh_wiki_text_it            = 22
+mh_wiki_text_es            = 23
+mh_wiki_quest_files_first  = 5342
+mh_wiki_quest_files_last   = 5354
+mh_wiki_quest_data_first   = 4791
+mh_wiki_quest_data_last    = 5341
+mh_wiki_quest_key          = 0x089B5008
+mh_wiki_item_icon_file     = 5355
+
+# Found on 2026-12-19 by aligning the European code with the code in the US disc: the 48 instructions around each
+# place are the same but for the addresses they hold, and every reference to a data address agrees.
+mh_obj_manager = 0x08A62D7C # ObjManager*; its model memory tables start at +0x80000 (--hall-change-equipment)
+mh_game_sys_ptr = 0x089CC558 # GameSys*; the player's equipment (6 x 12 bytes, weapon first) at +0x4C0
+mh_peer_table_ptr = 0x09A0B684 # the hall's peers: count (s8) at +0xEE3, 0xC8-byte entries at +0x57C (MAC, name, look)
+mh_hall_local_mac = 0x09A289BC # this player's MAC, in its own row of the peer table too
+mh_lobby_player_queue_ptr = 0x09B23790 # lobby_task's queue of player arrivals, departures and equipment swaps
+mh_lobby_player_leave = 0x09A7CC38 # (queue, slot): queue a departure
+mh_lobby_player_arrive = 0x09A7CAB8 # (queue, slot, peer entry + 0x20): queue an arrival
+mh_box_menu_texts_village = 0x09B05158 # lobby_task: the box menu's text ids (u16 x 6) at home
+mh_kitchen_ptr = 0x09CFB998 # game_sub: the Felyne Kitchen object (its meal menu at +0x70), set in the hall too
+mh_meal_menu_open = 0x09C1CBF0 # (kitchen) the meal menu starts: Meal A, Meal B, Today's Meals, the price
+mh_meal_menu_update = 0x09C1CC38 # (kitchen) each frame: reads the pad and draws; 1 ordered (paid), -1 left, 0 open
+mh_meal_mode_set = 0x09C1C1F0 # (kitchen, mode) what the Order Food task sets before the menu (mode 1)
+mh_meal_clear = 0x09C1C130 # (kitchen) clears the eating flags before the menu
+mh_meal_ordered = 0x09C1C120 # (kitchen) marks the meal ordered
+mh_meal_roll = 0x09C1E3F0 # (kitchen) the random pick after paying
+mh_meal_roll_skills = 0x09C1DCA0 # (kitchen) which chefs' skills come out
+mh_meal_start_skills = 0x09C1DED0 # (kitchen) turns on the skills that came out; mh_meal_apply only teaches those turned on
+mh_meal_combine = 0x09C1D720 # (kitchen) which of the meals the two ingredients make; left out, every meal is Meat and Meat
+mh_meal_apply = 0x09C1E858 # (kitchen) the meal's effects and skills, with their messages in the log
+mh_meal_clear_skills = 0x09C1C2C0 # (kitchen) turns the chefs' skills off again once the meal is over
+mh_meal_set_eaten = 0x09C1B9A0 # () GameSys: the hunter has eaten until the next quest
+mh_meal_eaten = 0x09C1B988 # () whether the hunter has eaten since the last quest
+mh_kitchen_chef_count = 0x09C1C0A0 # () the chefs hired; the menu offers meals for 1 to 5 of them
+mh_text_manager_ptr = 0x09B22E70 # lobby_task: the text manager, whose text get (mh_text_get) gives a text id's string
+mh_text_get = 0x09A7B890 # (manager, id) the string of a text id
+mh_guide_colon_text = 0x09B04EE0 # u16 text id of the ":" before each action guide's text
+mh_guide_order_food_text = 0x09B05348 # u16 text id of "Order Food" (the kitchen's guide)
+mh_font_ptr = 0x08A632C8 # SystemFont*
+mh_font_text_width = 0x08890E48 # SystemFont: a string's width, which the guide makes its frame's ((w + 4) * 7 + 0x24)
+mh_font_print_at = 0x08891474 # SystemFont::printfUtf8(x, y, format, ...)
+mh_guide_format = 0x0893B344 # "%s%s": the guide's ":" and its text
+mh_guide_box = 0x08838B08 # (cockpit, 0, y, width, height, colour, 0) a guide line's frame
+mh_guide_button = 0x08838E0C # (cockpit, x, y, button sprite, alpha, ?) a guide line's button
+mh_box_menu_texts_hall = 0x09B05168 # the same in the hall, where Change Equipment's text (entry 3) is the greyed one
+mh_item_box_size     = 0x08850EC4 # (GameSys*) the Item Box's open slots: 100 per page the hunter has
+mh_menu_sprite_draw  = 0x0882A9DC # (cockpit, x, y, sprite) a sprite of the game's menus (START 0x39, SELECT 0x3A)
+mh_box_guide_frames  = 0x09B0B0C0 # lobby_task: the item box guide's frames, 10 bytes each (x, y, width, height, style)
+mh_box_guide_format  = 0x09B0AF20 # lobby_task: "%s", the box guide's lines
+mh_sharpness_bars       = 0x0897935C # u32[11]: a pointer per weapon class
+mh_pad_pressed           = 0x08A62D8C # u32: the buttons pressed this frame (held, and not the frame before); the Player copies it
+mh_farm_control          = 0x09B22E70 # u32 in lobby_task's data: the village's control state (u32 mode at +0, s16 at +0x1A; Square uses a Pokke Farm spot only while both are 0)
+mh_frame_started         = 0x08A62D64 # u8: the vblank handler has started the frame; 0 while the main thread waits for one
+mh_frame_vblanks         = 0x08A62D68 # u32: vblanks since the last frame started; the handler starts one at 2
+mh_fade_task             = 0x089CC13C # FadeTask*: the fade over the whole screen
+mh_file_system           = 0x089CC554 # FileSys*: holds the "Now Loading" screen's switch
+mh_weapon_tree_smithy_task   = 0x09AA1B18 # (smithy) its task, each frame
+mh_weapon_tree_list          = 0x09AA2508 # (smithy) fills Create's or Improve's list
+mh_weapon_tree_viewer        = 0x09A85C08 # (smithy) puts the weapon model away
+mh_weapon_tree_choose        = 0x09AA3A58 # (smithy) X on the list's weapon
+mh_weapon_tree_target        = 0x09AA52F0 # (smithy) X on what one improves into
+mh_weapon_tree_sound         = 0x09A7BB50 # (town, event) the town's menu sounds: 0 confirm, 1 cursor, 3 back, 7 refuse
+mh_ui_sound                  = 0x08883988 # (mh_sound_manager's, 0, sound) the menus' sounds: 0x13 confirm, 0x14 back, 0x17 cursor
+mh_sound_manager             = 0x08A62EAC # SoundManager*
+mh_weapon_tree_buttons       = 0x0884FB6C # (GameSys) the buttons newly pressed, the d-pad repeating
+mh_weapon_tree_class         = 0x0885CD18 # (_, kind, id) a weapon's class, a shard entry's too
+mh_weapon_tree_found         = 0x0885C5CC # (_, item) 1 once the hunter has found the item
+mh_weapon_tree_rank_open     = 0x08857A80 # (GameSys, 14) whether the smithy makes G rank's
+mh_weapon_tree_item_name     = 0x08851528 # (_, id) names in the menu text
+mh_weapon_tree_blade_name    = 0x08851540
+mh_weapon_tree_gun_name      = 0x0885156C
+mh_weapon_tree_fill          = 0x0882D8DC # (hud, x, y, width, height, r, g, b, alpha)
+mh_weapon_tree_print         = 0x088920A8 # (font, x, y, format, ...) reads the ~C colour and ~B button codes
+mh_weapon_tree_box           = 0x0882F580 # (hud, list, title, cursor, alpha, names) a list window
+mh_weapon_tree_item_icon     = 0x0882E2C0 # (hud, item, x, y, width, height, _, alpha)
+mh_weapon_tree_weapon_icon   = 0x08831338 # (hud, kind, id, x, y, width, height, alpha, dim)
+mh_weapon_tree_title_bar     = 0x08830FAC # (hud, x, y, width, height, alpha)
+mh_weapon_tree_frame         = 0x0882DCA0 # (hud, x, y, width, height, alpha)
+mh_weapon_tree_zenny         = 0x0883E400 # (hud) the zenny box
+mh_weapon_tree_pages         = 0x08837D54 # (hud, x, y, page, pages) "1/11"
+mh_weapon_tree_gauge         = 0x08821080 # (hud, hunter, piece, x, y) the sharpness gauge, with the hunter's skills
+mh_weapon_tree_slots         = 0x088229B8 # (hud, piece, x, y, plain)
+mh_weapon_tree_rarity_colour = 0x088303A0 # (_, rarity - 1) its text colour
+mh_weapon_tree_card          = 0x08830078 # (hud, piece, x, y, page, other, size) the Info window
+mh_weapon_tree_card_pages    = 0x088303E8 # (hud, piece) how many pages it has
+mh_weapon_tree_material      = 0x088380B4 # (hud, x, y, item, amount) a material's line, with what the hunter has
+mh_weapon_tree_keep          = 0x08821890 # (hud, hunter) keeps the hunter's equipment while a weapon is tried
+mh_weapon_tree_hold          = 0x08821A10 # (hud, hunter, piece)
+mh_weapon_tree_restore       = 0x08821924 # (hud, hunter)
+mh_weapon_tree_read          = 0x08823174 # (hud, hunter, piece, &element, &element code, &defence)
+mh_weapon_tree_scale         = 0x088DA740 # (hunter, flag, value) a dual-element weapon's value with their skills
+mh_weapon_tree_keen          = 0x08822990 # (hud, hunter) whether what they hold has an affinity to show
+mh_weapon_tree_special       = 0x088DA398 # (hunter, 8) the affinity, with their skills
+mh_weapon_tree_duals         = 0x08979878 # 15 x 10 bytes: weapon id, then two of u16 flag, u16 value
+
+# What differs between releases besides the addresses (2026-12-19).
+mh_confirm_button = 0x4000 # the pad button that confirms in the menus, Cross (0x4000) or Circle (0x2000); the other one cancels
+mh_key_quest_print = 0x0889198C # font, x, y, shadow colour, text colour, text, shadow x, shadow y
+mh_key_quest_language_sys = 0x08A632C0 # pointer to the object holding the selected quest text language
+mh_key_quest_language_offset = 0xF7A574 # u32 language index in the quest text tables
+
+mh_quest_return_timer_offset = 0x710 # in the quest object, frames left before the return to the village
+mh_loading_screen_on = 0x2930C # offset in FileSys of the u8 set while the "Now Loading" screen is drawn
+mh_task_overlay_code = 0x09A5F500 # in the code of whichever task overlay is loaded (the village, a quest, the Training School)
+
+[offsets]
+system_active_overlays  = 0x00F7A580 # u16[6] inside System, active DATA.BIN file id per group (0xFFFF = none); built by the same instructions as in EU
+
+# Instruction patches (docs/04-recompiler.md section 6), switched on by --smithy-browse. Each list skips the cursor
+# move (and paging) while the R panel is open (a test of flag 0x20; immediate 0 never finds it set) and while
+# Info is open (a branch on the Info level, never taken).
+[patches]
+# Observe the flag check at entry (filter by the caller above) and HP immediately before the store.
+# Both call patches preserve the game instruction, even when the option is disabled.
+mh_damage_contact = "game_task.ovl 0x09B67728 call"
+mh_damage_write   = "game_task.ovl 0x09AC7AD4 call"
+mh_gathering_prompt_update = "executable 0x08845CE4 call"
+
+mh_smithy_create_requires_blocks_up_down     = "lobby_task.ovl 0x09AA303C immediate 0"
+mh_smithy_create_requires_blocks_paging      = "lobby_task.ovl 0x09AA3100 immediate 0"
+mh_smithy_create_info_blocks_up_down         = "lobby_task.ovl 0x09AA3030 never"
+mh_smithy_improve_requires_blocks_up_down    = "lobby_task.ovl 0x09AA4BC4 immediate 0"
+mh_smithy_improve_info_blocks_up_down        = "lobby_task.ovl 0x09AA4BB8 never"
+mh_smithy_decoration_requires_blocks_up_down = "lobby_task.ovl 0x09AA7BF4 immediate 0"
+mh_smithy_decoration_requires_blocks_paging  = "lobby_task.ovl 0x09AA7CDC immediate 0"
+# --smithy-layout: the list is drawn while Info is open, and left/right pages the list instead of Info.
+mh_smithy_list_hidden_with_info              = "lobby_task.ovl 0x09A825D0 never"
+mh_smithy_create_info_takes_left_right       = "lobby_task.ovl 0x09AA30F4 never"
+
+# Call patches registered by --analog-camera: the European camera code, at the same addresses (found 2026-11-08 by
+# matching it in this executable).
+mh_camera_buttons_copied     = "executable 0x0888D094 call" # the camera has copied its buttons from the pad (a0 is 1 when it took them all)
+mh_camera_tilt_preset_chosen = "executable 0x088870B4 call" # the tilt level has picked the preset the camera moves to
+mh_camera_turn_buttons_test  = "executable 0x08887474 call" # the camera tests whether Left or Right is held (a1)
+mh_camera_turn_amount_chosen = "executable 0x088874A4 call" # v1 holds this frame's turn amount (Left adds, Right subtracts)
+
+# Call patches registered by the widescreen setting (found 2026-11-11): the two functions that set up a camera store
+# its aspect ratio (the PSP's 480:272, 0x3FE1E1E2, built with lui/ori into v0) at camera + 8. The hook runs before
+# that store and changes v0 (the same place PPSSPP's ultrawide cheat for Portable 2nd G patches).
+mh_camera_aspect_made  = "executable 0x08812ACC call" # a camera is made (s0 is the camera)
+mh_camera_aspect_reset = "executable 0x08812BC4 call" # a camera is set up again, as when a zone loads (a0 is the camera)
+# The camera's update makes its culling planes (camera + 3408..3471, in view space) right before this: the
+# game draws a character or a prop only inside them (found 2026-11-12, an NPC vanishing at the edges in 32:9).
+mh_camera_aspect_culling = "executable 0x08814664 call" # the culling planes are made (s0 is the camera)
+# --village-draw-distance (found 2026-12-14, the village elder popping in): the village's people fade in nearer than
+# 2000 or 3000 to the camera, and start shown nearer than that to the hunter; at both comparisons (c.lt.s) f20 holds it.
+mh_village_fade       = "lobby_task.ovl 0x09ABD9F4 call"
+mh_village_fade_start = "lobby_task.ovl 0x09ABB8CC call"
+
+# --logic-fps 60/120 (games/mhfu/host/logic_rate.cpp; found 2026-12-11). Call patches: the motion update's frame and
+# blend steps, and the timers of Madwig's 60 fps patch for the European release (pastebin.com/aGK9rYjj; the executable
+# at the same addresses, game_task.ovl 0x100 higher).
+mh_motion_blend_advanced      = "executable 0x08863894 call" # f2: a layer's blend speed, about to be added
+mh_motion_blend_counted       = "executable 0x088638A0 call" # v0: the blend's frame count, about to go down by 1
+# Counts that grow every frame and whose speed a higher rate would change (found 2026-12-11 by comparing, in the
+# village, the RAM words that grow every frame at 30 and at 120 fps, then watching what writes them): call patches at the
+# addiu (logic_rate.cpp says which register), and skip patches at the entry of functions that only count and decide.
+mh_rate_frame_count      = "executable 0x0888FDF0 call"
+mh_rate_draw_count       = "executable 0x0889EC38 call"
+mh_rate_cycle_30         = "executable 0x08850FC0 call"
+mh_rate_system_count     = "executable 0x08890C7C call"
+mh_rate_object_time      = "executable 0x08865978 call"
+mh_rate_object_hold_time = "executable 0x08865964 call"
+mh_rate_overlay_count    = "executable 0x088CB2F0 call"
+mh_rate_stage_sway       = "executable 0x088CB2FC call"
+mh_rate_npc_count        = "lobby_task.ovl 0x09AD46C4 call"
+mh_rate_npc_think        = "lobby_task.ovl 0x09ABEB68 skip"
+mh_rate_npc_timers       = "lobby_task.ovl 0x09ABD370 skip"
+mh_rate_ui_animation     = "game_sub.ovl 0x09CC4E08 skip"
+mh_rate_ui_cycle         = "lobby_task.ovl 0x09AF8350 skip"
+mh_rate_monster_timer_a  = "game_task.ovl 0x09AC65F4 call"
+mh_rate_monster_timer_b  = "game_task.ovl 0x09AC6618 call"
+mh_rate_monster_timer_c  = "game_task.ovl 0x09AC9C78 call"
+mh_rate_small_monster_timer = "game_task.ovl 0x09B01F58 call"
+mh_rate_monster_turn     = "game_task.ovl 0x09AD9C50 call"
+mh_rate_hunter_climate   = "game_task.ovl 0x09A6A28C call"
+mh_rate_hud_pulse_a      = "game_sub.ovl 0x09CA7330 call"
+mh_rate_hud_pulse_b      = "game_sub.ovl 0x09CA733C call"
+mh_rate_hud_pulse_count  = "game_sub.ovl 0x09CA7348 call"
+mh_rate_quest_object_count = "executable 0x088B9928 call"
+mh_rate_object_turn      = "game_task.ovl 0x09ADC1F8 call"
+mh_rate_object_turn_tested = "game_task.ovl 0x09ADC21C call"
+mh_rate_ui_sparkle       = "game_sub.ovl 0x09CCBFC0 skip"
+mh_timer_counted              = "executable 0x0886DFD0 call" # v1 = timer (+0x10) - a1, stored next
+mh_player_gauge_changed       = "game_task.ovl 0x09A6A330 call" # v1 = the hunter's +0x55A + s0, stored next
+mh_quest_count_up             = "game_task.ovl 0x09AA26D4 call" # v1 = +0x698 + 1, stored next
+mh_quest_count_down           = "game_task.ovl 0x09ADDA30 call" # v0 = +0x414 - 1, tested and stored next
+# Frame counts compared with or set (immediate patches, one value per rate).
+mh_fps60_frame_count_30   = "executable 0x088D1C3C immediate 0x3C"
+mh_fps120_frame_count_30  = "executable 0x088D1C3C immediate 0x78"
+mh_fps60_frame_count_60   = "executable 0x088D1C44 immediate 0x78"
+mh_fps120_frame_count_60  = "executable 0x088D1C44 immediate 0xF0"
+mh_fps60_frame_count_80   = "executable 0x088D1C54 immediate 0xA0"
+mh_fps120_frame_count_80  = "executable 0x088D1C54 immediate 0x140"
+mh_fps60_frame_count_600  = "executable 0x0886B3B4 immediate 0x4B0"
+mh_fps120_frame_count_600 = "executable 0x0886B3B4 immediate 0x960"
+mh_fps60_frame_count_90   = "game_task.ovl 0x09BA20C4 immediate 0xB4"
+mh_fps120_frame_count_90  = "game_task.ovl 0x09BA20C4 immediate 0x168"
+# Animation and time-scale floats the game sets for 30 fps (upper halves loaded with lui; 2.0 plays an animation
+# made for 60 frames a second at 30), halved for 60 fps and quartered for 120 (one or two less in the exponent): the
+# sites of Madwig's port, each checked in this release (2026-12-11).
+mh_fps60_speed_motion_speed_cap = "executable 0x088D5DF8 immediate 0x3F80"
+mh_fps120_speed_motion_speed_cap = "executable 0x088D5DF8 immediate 0x3F00"
+mh_fps60_speed_motion_speed_scale = "executable 0x088D5E1C immediate 0x3F80"
+mh_fps120_speed_motion_speed_scale = "executable 0x088D5E1C immediate 0x3F00"
+mh_fps60_speed_lobby_09AAEED0 = "lobby_task.ovl 0x09AAEED0 immediate 0x3F80"
+mh_fps120_speed_lobby_09AAEED0 = "lobby_task.ovl 0x09AAEED0 immediate 0x3F00"
+mh_fps60_speed_lobby_09AAB130 = "lobby_task.ovl 0x09AAB130 immediate 0x3FA0"
+mh_fps120_speed_lobby_09AAB130 = "lobby_task.ovl 0x09AAB130 immediate 0x3F20"
+mh_fps60_speed_lobby_09AAB144 = "lobby_task.ovl 0x09AAB144 immediate 0x3FA0"
+mh_fps120_speed_lobby_09AAB144 = "lobby_task.ovl 0x09AAB144 immediate 0x3F20"
+mh_fps60_speed_lobby_09AAF130 = "lobby_task.ovl 0x09AAF130 immediate 0x3F80"
+mh_fps120_speed_lobby_09AAF130 = "lobby_task.ovl 0x09AAF130 immediate 0x3F00"
+mh_fps60_speed_lobby_09ABC5C8 = "lobby_task.ovl 0x09ABC5C8 immediate 0x3F80"
+mh_fps120_speed_lobby_09ABC5C8 = "lobby_task.ovl 0x09ABC5C8 immediate 0x3F00"
+mh_fps60_speed_lobby_09AB245C = "lobby_task.ovl 0x09AB245C immediate 0x3F8C"
+mh_fps120_speed_lobby_09AB245C = "lobby_task.ovl 0x09AB245C immediate 0x3F0C"
+mh_fps60_speed_lobby_09AB25DC = "lobby_task.ovl 0x09AB25DC immediate 0x3F8C"
+mh_fps120_speed_lobby_09AB25DC = "lobby_task.ovl 0x09AB25DC immediate 0x3F0C"
+mh_fps60_speed_lobby_09AB26B0 = "lobby_task.ovl 0x09AB26B0 immediate 0x3F80"
+mh_fps120_speed_lobby_09AB26B0 = "lobby_task.ovl 0x09AB26B0 immediate 0x3F00"
+mh_fps60_speed_lobby_09AB32E8 = "lobby_task.ovl 0x09AB32E8 immediate 0x3F80"
+mh_fps120_speed_lobby_09AB32E8 = "lobby_task.ovl 0x09AB32E8 immediate 0x3F00"
+mh_fps60_speed_lobby_09AB35DC = "lobby_task.ovl 0x09AB35DC immediate 0x3F80"
+mh_fps120_speed_lobby_09AB35DC = "lobby_task.ovl 0x09AB35DC immediate 0x3F00"
+mh_fps60_speed_quest_09AA32F0 = "game_task.ovl 0x09AA32F0 immediate 0x3F80"
+mh_fps120_speed_quest_09AA32F0 = "game_task.ovl 0x09AA32F0 immediate 0x3F00"
+mh_fps60_speed_quest_09AA32CC = "game_task.ovl 0x09AA32CC immediate 0x3F80"
+mh_fps120_speed_quest_09AA32CC = "game_task.ovl 0x09AA32CC immediate 0x3F00"
+mh_fps60_speed_quest_09AA4BCC = "game_task.ovl 0x09AA4BCC immediate 0x3F80"
+mh_fps120_speed_quest_09AA4BCC = "game_task.ovl 0x09AA4BCC immediate 0x3F00"
+mh_fps60_speed_quest_09AA32F4 = "game_task.ovl 0x09AA32F4 immediate 0x3FD9"
+mh_fps120_speed_quest_09AA32F4 = "game_task.ovl 0x09AA32F4 immediate 0x3F59"
+mh_fps60_speed_quest_09AA4BD0 = "game_task.ovl 0x09AA4BD0 immediate 0x3FD9"
+mh_fps120_speed_quest_09AA4BD0 = "game_task.ovl 0x09AA4BD0 immediate 0x3F59"
+mh_fps60_speed_quest_09A660B0 = "game_task.ovl 0x09A660B0 immediate 0x3F80"
+mh_fps120_speed_quest_09A660B0 = "game_task.ovl 0x09A660B0 immediate 0x3F00"
+mh_fps60_speed_quest_09A6777C = "game_task.ovl 0x09A6777C immediate 0x3F80"
+mh_fps120_speed_quest_09A6777C = "game_task.ovl 0x09A6777C immediate 0x3F00"
+mh_fps60_speed_quest_09A6877C = "game_task.ovl 0x09A6877C immediate 0x3F80"
+mh_fps120_speed_quest_09A6877C = "game_task.ovl 0x09A6877C immediate 0x3F00"
+mh_fps60_speed_quest_09A9E308 = "game_task.ovl 0x09A9E308 immediate 0x3FA0"
+mh_fps120_speed_quest_09A9E308 = "game_task.ovl 0x09A9E308 immediate 0x3F20"
+mh_fps60_speed_quest_09A9E334 = "game_task.ovl 0x09A9E334 immediate 0x3FA0"
+mh_fps120_speed_quest_09A9E334 = "game_task.ovl 0x09A9E334 immediate 0x3F20"
+mh_fps60_speed_quest_09A9E360 = "game_task.ovl 0x09A9E360 immediate 0x3FA0"
+mh_fps120_speed_quest_09A9E360 = "game_task.ovl 0x09A9E360 immediate 0x3F20"
+mh_fps60_speed_quest_09A75AD4 = "game_task.ovl 0x09A75AD4 immediate 0x3F80"
+mh_fps120_speed_quest_09A75AD4 = "game_task.ovl 0x09A75AD4 immediate 0x3F00"
+mh_fps60_speed_quest_09A75AB4 = "game_task.ovl 0x09A75AB4 immediate 0x3F80"
+mh_fps120_speed_quest_09A75AB4 = "game_task.ovl 0x09A75AB4 immediate 0x3F00"
+mh_fps60_speed_quest_09A75A9C = "game_task.ovl 0x09A75A9C immediate 0x3F80"
+mh_fps120_speed_quest_09A75A9C = "game_task.ovl 0x09A75A9C immediate 0x3F00"
+mh_fps60_speed_quest_09AC6798 = "game_task.ovl 0x09AC6798 immediate 0x3F80"
+mh_fps120_speed_quest_09AC6798 = "game_task.ovl 0x09AC6798 immediate 0x3F00"
+mh_fps60_speed_quest_09AC6A64 = "game_task.ovl 0x09AC6A64 immediate 0x3F80"
+mh_fps120_speed_quest_09AC6A64 = "game_task.ovl 0x09AC6A64 immediate 0x3F00"
+mh_fps60_speed_quest_09AC6BF4 = "game_task.ovl 0x09AC6BF4 immediate 0x3F80"
+mh_fps120_speed_quest_09AC6BF4 = "game_task.ovl 0x09AC6BF4 immediate 0x3F00"
+mh_fps60_speed_quest_09ACB640 = "game_task.ovl 0x09ACB640 immediate 0x3F00"
+mh_fps120_speed_quest_09ACB640 = "game_task.ovl 0x09ACB640 immediate 0x3E80"
+mh_fps60_speed_quest_09ACB668 = "game_task.ovl 0x09ACB668 immediate 0x3F80"
+mh_fps120_speed_quest_09ACB668 = "game_task.ovl 0x09ACB668 immediate 0x3F00"
+mh_fps60_speed_quest_09A9EDFC = "game_task.ovl 0x09A9EDFC immediate 0x3F4C"
+mh_fps120_speed_quest_09A9EDFC = "game_task.ovl 0x09A9EDFC immediate 0x3ECC"
+mh_fps60_speed_quest_09A9EE10 = "game_task.ovl 0x09A9EE10 immediate 0x3FA0"
+mh_fps120_speed_quest_09A9EE10 = "game_task.ovl 0x09A9EE10 immediate 0x3F20"
+
+# Found on 2026-12-19 by aligning the European code with the code in the US disc: the 48 instructions around each
+# place are the same but for the addresses they hold, and every reference to a data address agrees.
+mh_pad_updated = "executable 0x0888FD64 call"
+# --quest-return (found 2026-12-20): the return countdown and the quest's Start menu (the village has another one).
+mh_key_quest_title = "lobby_task.ovl 0x09A8CE7C call" # the counter draws the quest title, s4 the quest header
+
+mh_quest_return_countdown  = "executable 0x0886B494 call" # before the countdown's step, s1 the quest object
+mh_quest_return_menu_draw  = "executable 0x08818F30 call" # before an entry's text is drawn, s2 its row, a3 its colour, v0 its label
+mh_quest_return_menu_input = "executable 0x08848E44 call" # the cursor has moved, s1 the Cockpit, s0 the buttons
+# The box has read the buttons (v0), then draws (a0 the box).
+mh_box_buttons      = "lobby_task.ovl 0x09ADCCF4 call"
+mh_box_draw         = "lobby_task.ovl 0x09ADD0E8 call"
+mh_box_menu_buttons = "lobby_task.ovl 0x09ADCE14 call"
+mh_box_guide_frame  = "lobby_task.ovl 0x09AE67A8 call"
+mh_box_guide_lines  = "lobby_task.ovl 0x09AE68FC call"
+mh_box_menu_drawn   = "lobby_task.ovl 0x09AE6784 call"
+mh_weapon_tree_smithy    = "lobby_task.ovl 0x09A7AC84 call"
+mh_weapon_tree_draw      = "lobby_task.ovl 0x09AA24C0 call"
+mh_weapon_tree_draw_over = "lobby_task.ovl 0x09AA24CC call"
+mh_hall_box_change_equipment_gate = "lobby_task.ovl 0x09ADCE30 immediate 99" # the hall's refused entry (3) is no entry
+mh_equip_swap_unload_slot_a       = "lobby_task.ovl 0x09A7DD68 immediate 4"  # PlayerManager::unloadPlayerParts(slot)
+mh_equip_swap_unload_slot_b       = "lobby_task.ovl 0x09A7DEEC immediate 4"
+mh_equip_swap_model_slot          = "lobby_task.ovl 0x09A7DF64 immediate 4"  # PlayerManager::acquirePlayerModel(slot)
+mh_equip_swap_release_weapon_a    = "lobby_task.ovl 0x09A7E044 immediate 4"  # PlayerManager::releasePlayerWeapon(slot)
+mh_equip_swap_release_weapon_b    = "lobby_task.ovl 0x09A7E0B4 immediate 4"
+mh_equip_swap_weapon_slot         = "lobby_task.ovl 0x09A7E0E8 immediate 4"  # ObjManager::acquirePlayerWeapon(slot)
+mh_equip_swap_copy_source         = "lobby_task.ovl 0x09A7E15C immediate 4"  # ObjManager slot copy (to 0, from slot)
+mh_equip_swap_release_slot        = "lobby_task.ovl 0x09A7E1A0 immediate 4"  # PlayerManager::releasePlayer(slot)
+mh_lobby_model_memory_set   = "lobby_task.ovl 0x09A6C8DC call" # ObjManager::setFixMemoryMap has given slots 0-3 memory
+mh_model_slots_copy         = "executable 0x08867058 call"     # ObjManager slot copy entry (a1 to, a2 from, a3 mode)
+mh_player_fix_vram_end      = "executable 0x08866BCC call"     # ObjManager::getPlayerFixVram(slot, piece) returns v1 + v0 (v1 the VRAM base + a1, a1 = slot * 0x1A800)
+mh_hall_seat_update         = "lobby_task.ovl 0x09AAC1A4 call" # a hunter seated at a hall table, each frame (s1 the Player)
+mh_hall_guide_stand_up      = "executable 0x08836C78 call"     # the action guide has printed Stand Up (s3 the Player, s4 the cockpit)
+mh_hall_guide_done          = "executable 0x088375A4 call"     # the action guide is drawn (s2 its frame's width)
+mh_hall_seat_buttons        = "lobby_task.ovl 0x09AAC1E0 call" # the local hunter seated: a0 its pressed buttons (Square stands up)
+mh_lobby_peers_update       = "lobby_task.ovl 0x09A6DED0 call" # each frame in the hall: a0 the lobby, its slot MACs at +0x50 + slot * 8

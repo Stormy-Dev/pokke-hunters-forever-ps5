@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SMAA pass 1: where the picture has an edge to the left or above (SMAAColorEdgeDetectionPS of third_party/smaa/SMAA.hlsl, the
+// preset of smaa.glsl), into an image and as a list.
+#include "smaa_list.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D u_color;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D u_edges;
+layout(push_constant) uniform Smaa { vec4 metrics; } p;
+const float kThreshold = 0.1, kContrast = 2.0;
+ivec2 last;
+float from(vec3 c, ivec2 at) {
+    vec3 t = abs(c - texelFetch(u_color, clamp(at, ivec2(0), last), 0).rgb);
+    return max(max(t.r, t.g), t.b);
+}
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    last = ivec2(p.metrics.zw) - 1;
+    if (any(greaterThan(at, last))) return;
+    vec3 c = texelFetch(u_color, at, 0).rgb;
+    vec2 delta = vec2(from(c, at - ivec2(1, 0)), from(c, at - ivec2(0, 1)));
+    vec2 edges = step(vec2(kThreshold), delta);
+    if (edges.x + edges.y != 0.0) {
+        float most = max(max(max(delta.x, delta.y), max(from(c, at + ivec2(1, 0)), from(c, at + ivec2(0, 1)))),
+                         max(from(c, at - ivec2(2, 0)), from(c, at - ivec2(0, 2))));
+        edges *= step(vec2(most), kContrast * delta);
+        if (edges.x + edges.y != 0.0) {
+            uint k = atomicAdd(list.count, 1u);
+            if (k < uint(list.at.length())) {
+                list.at[k] = uint(at.x) | uint(at.y) << 16;
+                if ((k & 63u) == 0u) atomicAdd(list.groups, 1u);
+            }
+        }
+    }
+    imageStore(u_edges, at, vec4(edges, 0.0, 1.0));
+}

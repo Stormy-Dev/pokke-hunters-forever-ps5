@@ -1,0 +1,387 @@
+# Canonical symbol map for ULES01213 (EU, DISC_VERSION 1.01). See docs/06-mhfu-module.md §5.
+# Addresses only; no game code or data. Every entry was verified against the reference EU executable
+# (SHA-1 04b60ee797bd628faa0525ebd52186fa05967963) on 2026-10-16.
+
+[functions]
+mh_main                 = 0x08906934 # module entry point
+
+# Overlay manager (docs/04-recompiler.md §4.4). Groups: 0 eboot, 1 task, 2 sub, 3 em, 4 stage, 5 debug.
+mh_overlay_request      = 0x08890144 # (System*, file_id, group): starts an async read of DATA.BIN file `file_id` into the group's region
+mh_overlay_finish       = 0x088901F8 # (System*, file_id, group): completes the load, calls mh_overlay_prepare, records the active id
+mh_overlay_is_active    = 0x08890284 # (System*, group, file_id) -> bool
+mh_overlay_prepare      = 0x0890DD9C # (image*, size): cache maintenance, clears .bss after the image, runs its static initializers
+mh_static_init_run      = 0x0890C2FC # (begin, end, ...): runs a static-initializer table (used for overlays and the executable)
+
+# Supply box (--fast-supply-box; found 2026-11-05 in a quest with PPSSPP's debugger). Taking an item out sets a u8
+# cooldown in the Player to 30 frames; this function counts it down once per frame and ignores the buttons until it
+# reaches 0.
+mh_supply_box_update    = 0x088476F4 # (?, Player*): the supply box menu, once per frame while it is open
+
+# The game's wait for its draw-done flag (found 2026-11-12 profiling the village): a loop that reads the flag until
+# an interrupt (a finished display list) sets it. Hooked: the host sleeps until the next interrupt instead of spinning.
+mh_draw_wait            = 0x088597BC # (): returns once mh_draw_done is set
+
+# The title screen of demo_task.ovl (--skip-intro, 2026-11-27): hooked to load the sounds the skipped screens load.
+mh_intro_title_screen   = 0x09A60258 # (Screen*): the title screen, once per frame
+
+# Smithy lists in lobby_task.ovl (--smithy-browse; found 2026-11-05 in the village with PPSSPP's debugger). The list a
+# function gets holds the cursor (s16 at +0x3C), the Info level (u8 at +0x22: 0 the list, 1 Info) and flags (u32 at
+# +0x4C, 0x20: the R panel).
+mh_smithy_create_list_update  = 0x09AA2DE0 # (List*): the create lists (weapons, armor), once per frame
+mh_smithy_improve_list_update = 0x09AA4960 # (List*): the improve list, once per frame
+mh_smithy_panel_draw          = 0x09A83BD8 # (List*): the panel the list shows (details, materials or Info)
+mh_smithy_model_update        = 0x09AB70C8 # (Model*): the smithy's weapon model; the left stick turns it
+
+[data]
+# Quest camera and return site of the specific combat call in game_sub.ovl.
+mh_damage_camera     = 0x09998D30
+mh_damage_hit_return = 0x09C44DA8
+# Original icon atlases in DATA.BIN: first Western language has the same icon layout as the other languages.
+mh_gathering_hud_file = 30 # HUD atlas is image 1
+mh_gathering_items_file = 5355 # item atlas is image 0
+
+# Gathering assistance: checked against the EU executable and game_task overlay.
+mh_gathering_probe = 0x09A6F390 # (Player*, u16* type, float* position) -> node index, FFFF when absent
+mh_gathering_interact = 0x09AA6D70 # (Player*, mode=2): stock gathering, validates state and starts the normal action
+# Read-only target detection; checked against EU executable consumers 0886CF78/0886CFA0.
+mh_gathering_dynamic_nodes = 0x09A4F060 # pointer; 20 dynamic nodes at +4, stride32 (corpse/tail targets)
+mh_stage_manager = 0x08A62C7C # StageManager*; static gathering lists
+mh_obj_manager = 0x08A62C5C # ObjManager*; its model memory tables start at +0x80000 (--hall-change-equipment)
+mh_game_sys_ptr = 0x089CC438 # GameSys*; the player's equipment (6 x 12 bytes, weapon first) at +0x4C0
+mh_peer_table_ptr = 0x09A0B544 # the hall's peers: count (s8) at +0xEE3, 0xC8-byte entries at +0x57C (MAC, name, look)
+mh_hall_local_mac = 0x09A2887C # this player's MAC, in its own row of the peer table too
+mh_lobby_player_queue_ptr = 0x09B23690 # lobby_task's queue of player arrivals, departures and equipment swaps
+mh_lobby_player_leave = 0x09A7CB38 # (queue, slot): queue a departure
+mh_lobby_player_arrive = 0x09A7C9B8 # (queue, slot, peer entry + 0x20): queue an arrival
+mh_box_menu_texts_village = 0x09B05058 # lobby_task: the box menu's text ids (u16 x 6) at home
+mh_kitchen_ptr = 0x09CFB898 # game_sub: the Felyne Kitchen object (its meal menu at +0x70), set in the hall too
+mh_meal_menu_open = 0x09C1CAF0 # (kitchen) the meal menu starts: Meal A, Meal B, Today's Meals, the price
+mh_meal_menu_update = 0x09C1CB38 # (kitchen) each frame: reads the pad and draws; 1 ordered (paid), -1 left, 0 open
+mh_meal_mode_set = 0x09C1C0F0 # (kitchen, mode) what the Order Food task sets before the menu (mode 1)
+mh_meal_clear = 0x09C1C030 # (kitchen) clears the eating flags before the menu
+mh_meal_ordered = 0x09C1C020 # (kitchen) marks the meal ordered
+mh_meal_roll = 0x09C1E2F0 # (kitchen) the random pick after paying
+mh_meal_roll_skills = 0x09C1DBA0 # (kitchen) which chefs' skills come out
+mh_meal_start_skills = 0x09C1DDD0 # (kitchen) turns on the skills that came out; mh_meal_apply only teaches those turned on
+mh_meal_combine = 0x09C1D620 # (kitchen) which of the meals the two ingredients make; left out, every meal is Meat and Meat
+mh_meal_apply = 0x09C1E758 # (kitchen) the meal's effects and skills, with their messages in the log
+mh_meal_clear_skills = 0x09C1C1C0 # (kitchen) turns the chefs' skills off again once the meal is over
+mh_meal_set_eaten = 0x09C1B8A0 # () GameSys: the hunter has eaten until the next quest
+mh_meal_eaten = 0x09C1B888 # () whether the hunter has eaten since the last quest
+mh_kitchen_chef_count = 0x09C1BFA0 # () the chefs hired; the menu offers meals for 1 to 5 of them
+mh_text_manager_ptr = 0x09B22D70 # lobby_task: the text manager, whose text get (mh_text_get) gives a text id's string
+mh_text_get = 0x09A7B790 # (manager, id) the string of a text id
+mh_guide_colon_text = 0x09B04DE0 # u16 text id of the ":" before each action guide's text
+mh_guide_order_food_text = 0x09B05248 # u16 text id of "Order Food" (the kitchen's guide)
+mh_font_ptr = 0x08A631A8 # SystemFont*
+mh_font_text_width = 0x08890E48 # SystemFont: a string's width, which the guide makes its frame's ((w + 4) * 7 + 0x24)
+mh_font_print_at = 0x08891474 # SystemFont::printfUtf8(x, y, format, ...)
+mh_guide_format = 0x0893B224 # "%s%s": the guide's ":" and its text
+mh_guide_box = 0x08838B08 # (cockpit, 0, y, width, height, colour, 0) a guide line's frame
+mh_guide_button = 0x08838E0C # (cockpit, x, y, button sprite, alpha, ?) a guide line's button
+mh_box_menu_texts_hall = 0x09B05068 # the same in the hall, where Change Equipment's text (entry 3) is the greyed one
+mh_stage_gathering_nodes = 0x08869570 # (StageManager*, stage id) -> static nodes, stride24, x=-1 sentinel
+mh_inventory_slot = 0x08856884 # (GameSys*, slot 0..24) -> {u16 item, u16 count}
+# Item sets and equipment set pages (--loadouts; found 2026-12-18 by disassembly, the item code checked against the
+# decompilation's ItemManager).
+mh_item_box_size     = 0x08850EC4 # (GameSys*) the Item Box's open slots: 100 per page the hunter has
+mh_menu_sprite_draw  = 0x0882A9DC # (cockpit, x, y, sprite) a sprite of the game's menus (START 0x39, SELECT 0x3A)
+mh_box_guide_frames  = 0x09B0AFC0 # lobby_task: the item box guide's frames, 10 bytes each (x, y, width, height, style)
+mh_box_guide_format  = 0x09B0AE20 # lobby_task: "%s", the box guide's lines
+# mh_guide_box draws the guide's frames too (colour 0x801D3905, style 0x80).
+
+mh_language_screen_stage = 0x08B21704 # u32, boot scene counter: 7 while the language screen waits (docs/06-mhfu-module.md §8)
+mh_overlay_region_bases = 0x089CBA70 # u32[6], region base address per group
+
+# Menu display of weapon values (--true-weapon-values; verified 2026-11-02). Damage never reads these.
+mh_attack_display_multipliers = 0x0893ABBC # u32[11], per weapon class: menus show attack * value / 100
+# The "0" the element value format prints after the value, and the same "0" in the dual-element total format. The game
+# loads the chosen language's menu text at run time, each language at its own place.
+mh_element_value_format_zero_en = 0x089CF022 # u8
+mh_dual_element_value_zero_en   = 0x089CF039 # u8
+mh_element_value_format_zero_fr = 0x089CF1D0 # u8
+mh_dual_element_value_zero_fr   = 0x089CF1E6 # u8
+mh_element_value_format_zero_de = 0x089CF1AB # u8
+mh_dual_element_value_zero_de   = 0x089CF1C3 # u8
+mh_element_value_format_zero_es = 0x089CF162 # u8
+mh_dual_element_value_zero_es   = 0x089CF179 # u8
+mh_element_value_format_zero_it = 0x089CF115 # u8
+mh_dual_element_value_zero_it   = 0x089CF12D # u8
+# The hunting horn's songs (games/mhfu/host/horn_songs.cpp; found 2026-11-02 from the code that plays a note, and checked
+# in a quest). Struct offsets used with these are the same in the three releases (see horn_songs.cpp).
+mh_game_sys             = 0x089CC438 # GameSys*: the hunter's equipment, which player this machine plays
+mh_player_manager       = 0x09A4F0C4 # PlayerManager*: the Player* of each player slot
+mh_blademaster_weapons  = 0x08959FCC # 24 bytes per blademaster weapon id: model id u16 at +0x00, a horn's note set u8 at +0x13
+mh_weapon_model_classes = 0x08978488 # u8 per weapon model id: its weapon class (8 = hunting horn)
+mh_horn_note_colors     = 0x089B7E18 # u8[20][3]: the colour of notes 1-3 for each of the horns' 20 note sets
+mh_horn_songs           = 0x09C0BC38 # u8[47][4] in game_task.ovl: each song's notes, newest first (see horn_songs.cpp)
+mh_resource_manager     = 0x09A0B540 # ResourceManager*: the loaded resources by id (the quest text is resource 4)
+mh_quest_message_texts  = 0x089B55A4 # u16 per quest message (the songs' effects first): its text id in the quest text
+mh_cockpit              = 0x089CBBEC # Cockpit*: the quest HUD and its menus (Cockpit_menu_chk: a game menu is open)
+# The large monsters' health (games/mhfu/host/monster_health.cpp): 0x100 below the US address, as the rest of
+# game_task.ovl's data (mh_horn_songs); checked in a quest 2026-12-13.
+mh_large_monsters       = 0x09C12140 # Monster*[3] in game_task.ovl's data: the quest's monsters (some small ones too)
+# The sharpness gauge (games/mhfu/host/sharpness.cpp; found 2026-12-07 from the Equipment Details panel and the code
+# that wears the blade). Per weapon class, the class's sharpness bars: 7 s16 each, where each colour ends counted from
+# the bottom; a weapon's u8 at +8 in mh_blademaster_weapons picks its bar.
+mh_sharpness_bars       = 0x0897923C # u32[11]: a pointer per weapon class
+
+# Smithy Info panels (--smithy-browse): functions in lobby_task.ovl the game program calls, (List*): build the
+# Info panel for the item under the list's cursor.
+mh_smithy_create_info_setup  = 0x09AA3550
+mh_smithy_improve_info_setup = 0x09AA4E38
+# Smithy layout (--smithy-layout): tables in lobby_task.ovl the smithy screens draw from, (s16 x, s16 y) pairs. The
+# game program changes some entries while Info is open and puts them back when it closes.
+mh_smithy_panel_layout   = 0x09B04438 # 19 pairs, copied every frame by mh_smithy_panel_draw (10 Info, 11-15 materials)
+mh_smithy_side_layout    = 0x09B04558 # 5 pairs: the weapon model's box (0, 1) and the bottom help bar (3, 4)
+mh_smithy_question_box   = 0x09B041C8 # the question box: position, size, then its text's position at +0xC
+mh_smithy_skill_info_hint = 0x09B04238 # 1 pair: where the Skill Info hint ends (it is right-aligned)
+mh_smithy_model_scissor  = 0x09B085D0 # first entry: the screen rectangle the weapon model is drawn in
+mh_smithy_panel_draw_entry = 0x09A83BD8 # mh_smithy_panel_draw, which the game program also calls (both panels at once)
+mh_pad_input             = 0x08A62C64 # Pad*: this frame's buttons and sticks as the game reads them (s8 stick x at +2, y at +4)
+mh_pad_pressed           = 0x08A62C6C # u32: the buttons pressed this frame (held, and not the frame before); the Player copies it
+mh_farm_control          = 0x09B22D70 # u32 in lobby_task's data: the village's control state (u32 mode at +0, s16 at +0x1A; Square uses a Pokke Farm spot only while both are 0)
+# The game wiki (games/mhfu/wiki, docs/17-wiki.md; found 2026-12-07 in the executable and DATA.BIN, checked against
+# values shown in the game). Read only by mhfu --extract-wiki, from the player's own files.
+mh_wiki_items              = 0x0899D198 # 24 bytes per item id
+mh_wiki_blade_weapons      = 0x08959FCC # 24 bytes per blademaster weapon id (= mh_blademaster_weapons)
+mh_wiki_gun_weapons        = 0x08960B9C # 28 bytes per gunner weapon id
+mh_wiki_weapon_model_classes = 0x08978488 # = mh_weapon_model_classes
+mh_wiki_attack_multipliers = 0x0893ABBC # = mh_attack_display_multipliers
+mh_wiki_sharpness_bars     = 0x0897923C # u32[11]: per weapon class, its sharpness bars (7 s16 each, where each colour ends); a blade weapon's u8 at +8 picks its bar
+mh_wiki_blade_descriptions = 0x0899A1FC # u16 per blademaster weapon: its description in the menu text
+mh_wiki_gun_descriptions   = 0x0899AAF8 # u16 per gunner weapon
+mh_wiki_armor              = 0x08963254 # head, chest, arms, waist and legs tables, 40 bytes per piece
+mh_wiki_armor_descriptions = 0x0899ADBC # u16 per piece, the five tables back to back
+mh_wiki_decorations        = 0x089779D4 # 16 bytes per decoration index
+mh_wiki_skill_activations  = 0x089B7B60 # 7 bytes per skill tree: tree, skills at -20/-15/-10/+10/+15/+20 points, up to a tree 0xFF (found 2026-12-08: read by 0x088D8984)
+mh_wiki_recipes_head       = 0x0893B830 # the smithy's create tables, 26 bytes per recipe
+mh_wiki_recipes_chest      = 0x0893E478
+mh_wiki_recipes_arms       = 0x089410A6
+mh_wiki_recipes_waist      = 0x08943BEA
+mh_wiki_recipes_legs       = 0x089466FA
+mh_wiki_recipes_blade      = 0x0894932A
+mh_wiki_recipes_gun        = 0x0894C710
+mh_wiki_decoration_recipes = 0x0894E624 # 26 bytes per recipe
+mh_wiki_weapon_upgrades    = 0x0894F9C4 # 28 bytes per weapon (blademaster, then gunner)
+mh_wiki_combo_list         = 0x089A5864 # the Combo List's pairs
+mh_wiki_combo_index        = 0x089A4E88 # (count, first) per item id
+mh_wiki_combo_records      = 0x089A47D0 # 10 bytes per combination
+mh_wiki_combo_rates        = 0x089A5B58 # u8[7]: percent per rate class
+# Item icons (found 2026-12-07: the icon atlas is mh_gathering_items_file's; colours checked against the game's items).
+mh_wiki_item_icon_colors   = 0x0893AA5C # u8[4] per item icon colour (R, G, B, 1): white, red, green, blue, yellow, purple, light blue, orange, pink, -, grey
+# Weapon icons and rarity colours (found 2026-12-08: 0x0882C11C draws a sprite of mh_wiki_sprites; 0x0883029C picks a
+# weapon's icon from mh_wiki_weapon_class_sprites, 0x08830354 its colour from mh_wiki_rarity_colors).
+mh_wiki_sprites            = 0x089391A8 # 12 bytes per menu sprite: u16 u, v, width, height, texture (0x8000 + image of mh_wiki_item_icon_file)
+mh_wiki_weapon_class_sprites = 0x0893AE80 # u16 per weapon class: its icon's sprite
+mh_wiki_item_icon_sprites  = 0x0893AACC # u16 per item icon (0-55): its sprite (found 2026-12-08: 43, the decorations, is image 1's jewel)
+mh_wiki_rarity_colors      = 0x0893AF0C # u8 per rarity byte (0-9): its colour in mh_wiki_rarity_palette (then the shadows)
+mh_wiki_rarity_palette     = 0x0893AECC # u8[4] per rarity colour (R, G, B, 0)
+# Shops and the Pokke Farm (found 2026-12-08: lobby_task 0x09A7FC50 picks a shop's selector by the shop's place, each
+# selector a stage from the player's progress; game_sub 0x09C296A8 fills the Mining Point and 0x09C29B48 the Insect
+# Thicket from a table per stage of progress, chosen by the same quest flags).
+mh_wiki_lobby_overlay_file    = 70         # lobby_task.ovl (overlays.toml)
+mh_wiki_lobby_overlay_address = 0x09A5F200
+mh_wiki_farm_overlay_file     = 76         # game_sub.ovl
+mh_wiki_farm_overlay_address  = 0x09C19000
+mh_wiki_shop_village       = 0x09B06FA8 # u32[8] in lobby_task: the village store's stock per stage (u16 item ids, then 0xFFFF)
+mh_wiki_shop_granny        = 0x09B06FD0 # u32[5]: Granny's stock, one of five a day
+mh_wiki_shop_guild         = 0x09B06FF8 # u32[9]: the guild store's stock per stage
+mh_wiki_shop_pokke_points  = 0x09B07020 # u32[8]: the Pokke Points shop's stock per stage
+mh_wiki_farm_mining_1      = 0x09CD07D8 # in game_sub: the Mining Point per stage, 6 bytes per record (item, quantity, 3 weights)
+mh_wiki_farm_mining_2      = 0x09CD0850
+mh_wiki_farm_mining_3      = 0x09CD08E8
+mh_wiki_farm_mining_4      = 0x09CD0988
+mh_wiki_farm_mining_5      = 0x09CD0A48
+mh_wiki_farm_mining_6      = 0x09CD0B18
+mh_wiki_farm_bugs_1        = 0x09CD0BF0 # the Insect Thicket per stage, 10 bytes per record (item, quantity, 6 weights, 0)
+mh_wiki_farm_bugs_2        = 0x09CD0CC8
+mh_wiki_farm_bugs_3        = 0x09CD0DF8
+mh_wiki_farm_bugs_4        = 0x09CD0F60
+mh_wiki_farm_bugs_5        = 0x09CD10F0
+# The rest of the farm (found 2026-12-08: game_sub 0x09C29E40 fishes, 0x09C28DB8 harvests the fields, 0x09C2AC10 picks
+# Trenya's cargo: a tier from the kind of trip, then a weighted record).
+mh_wiki_farm_fishing       = 0x09CD12A8 # the fishing pier: records of u16 item, u8 weight, u8 quantity, up to item 0
+mh_wiki_farm_field         = 0x09CD12F8 # the fields, whatever is planted (same records)
+mh_wiki_farm_seed_red      = 0x09CD1350 # a field planted with a Red Seed
+mh_wiki_farm_seed_green    = 0x09CD1388 # Green Seed
+mh_wiki_farm_seed_yellow   = 0x09CD13C0 # Yellow Seed
+mh_wiki_farm_trenya        = 0x09CD2F90 # Trenya's boat: u32[7 destinations][20 tiers], records of u16 item, u8 quantity, u8 weight
+# Monster drops (found 2026-12-08). game_task 0x09AD7A08 makes a carve from a monster's row (its column: byte 0x44
+# of the quest block), 0x0886D26C draws from the list; 0x08872444 draws the capture and part break rewards.
+mh_wiki_drop_rows          = 0x09CD8FB0 # in game_sub: 52 bytes per monster id from 1, u16[7] body, tail, shiny drop
+mh_wiki_carve_lists        = 0x09CD7EB0 # u32 pointers to records of u16 percent, u16 item
+mh_wiki_carve_list_count   = 1088
+mh_wiki_reward_lists       = 0x09CDD850 # u32 pointers to records of u16 percent, u16 item, u16 quantity
+mh_wiki_reward_list_count  = 924
+mh_wiki_reward_descriptors = 0x09CDE6C0 # 14 bytes: u8 monster, u8 kind (0x80 capture, else a part's bit), u16[6] lists
+mh_wiki_capture_draws      = 0x089A7F74 # in the executable: u8[4] per capture reward slot, its chance out of 32
+mh_wiki_break_draws        = 0x089A7F64 # the same for a part break
+mh_wiki_text_en            = 19 # DATA.BIN: the menu text in English
+mh_wiki_text_fr            = 20
+mh_wiki_text_de            = 21
+mh_wiki_text_it            = 22
+mh_wiki_text_es            = 23
+mh_wiki_quest_files_first  = 5342 # DATA.BIN: the quest files
+mh_wiki_quest_files_last   = 5354
+# The quests' own data (found 2026-12-08: 0x08870BC0 picks a quest's file from its id, 0x088C2BE0 decrypts it): one
+# encrypted file per quest; its gathering tables are listed at offset 0x24 of the decrypted block.
+mh_wiki_quest_data_first   = 4791
+mh_wiki_quest_data_last    = 5341
+mh_wiki_quest_key          = 0x089B4EE8 # u32 multipliers[4], u32 moduli[4], a 16-byte salt
+mh_wiki_item_icon_file     = 5355 # DATA.BIN: TMH whose first image is the item icon atlas (= mh_gathering_items_file)
+# The frame clock and what hides the screen (--fast-transitions; found 2026-12-16 from the vblank handler 0x08859188,
+# the fade's draw function 0x0884D2F8 and the loading screen's 0x088B8A58).
+mh_frame_started         = 0x08A62C44 # u8: the vblank handler has started the frame; 0 while the main thread waits for one
+mh_frame_vblanks         = 0x08A62C48 # u32: vblanks since the last frame started; the handler starts one at 2
+mh_fade_task             = 0x089CC01C # FadeTask*: the fade over the whole screen
+mh_file_system           = 0x089CC434 # FileSys*: holds the "Now Loading" screen's switch
+mh_draw_done             = 0x08A62C45 # u8: set when the game's drawing for the frame is done (mh_draw_wait waits for it)
+mh_intro_first_scene     = 0x09A61BB8 # u32 in demo_task's data: the start-up screen after the memory stick check (the violence notice)
+mh_intro_title_scene     = 0x09A61BA8 # u32 in demo_task's data: the title screen, where the game's own shortcut goes
+mh_intro_sound_sets      = 0x09C19270 # demo_sub.ovl: (Sub*) -> done; loads the next set of sound effects, one a call (the first screen after the memory stick check calls it every frame)
+mh_intro_sound_banks     = 0x09C19348 # demo_sub.ovl: (Sub*) -> done; loads the next sound bank, one a call (the company logo calls it every frame)
+mh_intro_sub             = 0x09C1B720 # u32 in demo_sub's data: the Sub* both functions take (flags at +0: 2 sets loaded, 4 banks loaded)
+
+# --weapon-tree (found 2026-12-18: where Whetstone's signatures, https://github.com/vallode/mhfu-blacksmith, match this
+# release): what the smithy's steps and its screens call. "smithy" is its object, the town's +0x40; "hud" mh_cockpit.
+mh_weapon_tree_smithy_task   = 0x09AA1A18 # (smithy) its task, each frame
+mh_weapon_tree_list          = 0x09AA2408 # (smithy) fills Create's or Improve's list
+mh_weapon_tree_viewer        = 0x09A85B08 # (smithy) puts the weapon model away
+mh_weapon_tree_choose        = 0x09AA3958 # (smithy) X on the list's weapon
+mh_weapon_tree_target        = 0x09AA51F0 # (smithy) X on what one improves into
+mh_weapon_tree_sound         = 0x09A7BA50 # (town, event) the town's menu sounds: 0 confirm, 1 cursor, 3 back, 7 refuse
+mh_ui_sound                  = 0x08883988 # (mh_sound_manager's, 0, sound) the menus' sounds: 0x13 confirm, 0x14 back, 0x17 cursor
+mh_sound_manager             = 0x08A62D8C # SoundManager*
+mh_weapon_tree_buttons       = 0x0884FB6C # (GameSys) the buttons newly pressed, the d-pad repeating
+mh_weapon_tree_class         = 0x0885CD18 # (_, kind, id) a weapon's class, a shard entry's too
+mh_weapon_tree_found         = 0x0885C5CC # (_, item) 1 once the hunter has found the item
+mh_weapon_tree_rank_open     = 0x08857A80 # (GameSys, 14) whether the smithy makes G rank's
+mh_weapon_tree_item_name     = 0x08851528 # (_, id) names in the menu text
+mh_weapon_tree_blade_name    = 0x08851540
+mh_weapon_tree_gun_name      = 0x0885156C
+mh_weapon_tree_fill          = 0x0882D8DC # (hud, x, y, width, height, r, g, b, alpha)
+mh_weapon_tree_print         = 0x088920A8 # (font, x, y, format, ...) reads the ~C colour and ~B button codes
+mh_weapon_tree_box           = 0x0882F580 # (hud, list, title, cursor, alpha, names) a list window
+mh_weapon_tree_item_icon     = 0x0882E2C0 # (hud, item, x, y, width, height, _, alpha)
+mh_weapon_tree_weapon_icon   = 0x08831338 # (hud, kind, id, x, y, width, height, alpha, dim)
+mh_weapon_tree_title_bar     = 0x08830FAC # (hud, x, y, width, height, alpha)
+mh_weapon_tree_frame         = 0x0882DCA0 # (hud, x, y, width, height, alpha)
+mh_weapon_tree_zenny         = 0x0883E400 # (hud) the zenny box
+mh_weapon_tree_pages         = 0x08837D54 # (hud, x, y, page, pages) "1/11"
+mh_weapon_tree_gauge         = 0x08821080 # (hud, hunter, piece, x, y) the sharpness gauge, with the hunter's skills
+mh_weapon_tree_slots         = 0x088229B8 # (hud, piece, x, y, plain)
+mh_weapon_tree_rarity_colour = 0x088303A0 # (_, rarity - 1) its text colour
+mh_weapon_tree_card          = 0x08830078 # (hud, piece, x, y, page, other, size) the Info window
+mh_weapon_tree_card_pages    = 0x088303E8 # (hud, piece) how many pages it has
+mh_weapon_tree_material      = 0x088380B4 # (hud, x, y, item, amount) a material's line, with what the hunter has
+mh_weapon_tree_keep          = 0x08821890 # (hud, hunter) keeps the hunter's equipment while a weapon is tried
+mh_weapon_tree_hold          = 0x08821A10 # (hud, hunter, piece)
+mh_weapon_tree_restore       = 0x08821924 # (hud, hunter)
+mh_weapon_tree_read          = 0x08823174 # (hud, hunter, piece, &element, &element code, &defence)
+mh_weapon_tree_scale         = 0x088DA740 # (hunter, flag, value) a dual-element weapon's value with their skills
+mh_weapon_tree_keen          = 0x08822990 # (hud, hunter) whether what they hold has an affinity to show
+mh_weapon_tree_special       = 0x088DA398 # (hunter, 8) the affinity, with their skills
+mh_weapon_tree_duals         = 0x08979758 # 15 x 10 bytes: weapon id, then two of u16 flag, u16 value
+
+# What differs between releases besides the addresses (2026-12-19).
+mh_confirm_button = 0x4000 # the pad button that confirms in the menus, Cross (0x4000) or Circle (0x2000); the other one cancels
+mh_key_quest_print = 0x0889198C # font, x, y, shadow colour, text colour, text, shadow x, shadow y
+mh_key_quest_language_sys = 0x08A631A0 # pointer to the object holding the selected quest text language
+mh_key_quest_language_offset = 0xF7A574 # u32 language index in the quest text tables
+
+mh_quest_return_timer_offset = 0x710 # in the quest object, frames left before the return to the village
+mh_loading_screen_on = 0x2930C # offset in FileSys of the u8 set while the "Now Loading" screen is drawn
+mh_task_overlay_code = 0x09A5F400 # in the code of whichever task overlay is loaded (the village, a quest, the Training School)
+
+[offsets]
+system_active_overlays  = 0x00F7A580 # u16[6] inside System, active DATA.BIN file id per group (0xFFFF = none)
+
+# Instruction patches (docs/04-recompiler.md section 6), switched on by --smithy-browse. Each list skips the cursor
+# move (and paging) while the R panel is open (a test of flag 0x20; immediate 0 never finds it set) and while
+# Info is open (a branch on the Info level, never taken).
+[patches]
+# Observe the flag check at entry (filter by the caller above) and HP immediately before the store.
+# Both call patches preserve the game instruction, even when the option is disabled.
+mh_damage_contact = "game_task.ovl 0x09B67628 call"
+mh_damage_write   = "game_task.ovl 0x09AC79D4 call"
+mh_gathering_prompt_update = "executable 0x08845CE4 call"
+# Hold to gather (found 2026-12-07 with PPSSPP's debugger): the game has just read the pad and worked out mh_pad_pressed,
+# and nothing has read it yet this frame.
+mh_pad_updated = "executable 0x0888FD64 call"
+# --quest-return (found 2026-12-20): the return countdown and the quest's Start menu (the village has another one).
+mh_key_quest_title = "lobby_task.ovl 0x09A8CD7C call" # the counter draws the quest title, s4 the quest header
+
+mh_quest_return_countdown  = "executable 0x0886B494 call" # before the countdown's step, s1 the quest object
+mh_quest_return_menu_draw  = "executable 0x08818F30 call" # before an entry's text is drawn, s2 its row, a3 its colour, v0 its label
+mh_quest_return_menu_input = "executable 0x08848E44 call" # the cursor has moved, s1 the Cockpit, s0 the buttons
+
+mh_smithy_create_requires_blocks_up_down     = "lobby_task.ovl 0x09AA2F3C immediate 0"
+mh_smithy_create_requires_blocks_paging      = "lobby_task.ovl 0x09AA3000 immediate 0"
+mh_smithy_create_info_blocks_up_down         = "lobby_task.ovl 0x09AA2F30 never"
+mh_smithy_improve_requires_blocks_up_down    = "lobby_task.ovl 0x09AA4AC4 immediate 0"
+mh_smithy_improve_info_blocks_up_down        = "lobby_task.ovl 0x09AA4AB8 never"
+mh_smithy_decoration_requires_blocks_up_down = "lobby_task.ovl 0x09AA7AF4 immediate 0"
+mh_smithy_decoration_requires_blocks_paging  = "lobby_task.ovl 0x09AA7BDC immediate 0"
+# --smithy-layout: the list is drawn while Info is open, and left/right pages the list instead of Info.
+mh_smithy_list_hidden_with_info              = "lobby_task.ovl 0x09A824D0 never"
+mh_smithy_create_info_takes_left_right       = "lobby_task.ovl 0x09AA2FF4 never"
+
+# --loadouts (found 2026-12-18 by disassembly): the item box's top menu, each frame, after its cursor has moved (s0 the
+# buttons pressed, s2 the box, +0x34 the hall's); its guide before the frame is drawn (s1 the guide: 0 the top menu's)
+# and once the top menu's two lines are drawn (s0 the frame's record).
+# The box has read the buttons (v0), then draws (a0 the box).
+mh_box_buttons      = "lobby_task.ovl 0x09ADCBF4 call"
+mh_box_draw         = "lobby_task.ovl 0x09ADCFE8 call"
+mh_box_menu_buttons = "lobby_task.ovl 0x09ADCD14 call"
+mh_box_guide_frame  = "lobby_task.ovl 0x09AE66A8 call"
+mh_box_guide_lines  = "lobby_task.ovl 0x09AE67FC call"
+# ... and once the top menu is drawn (s0 the box): the hall's draws no guide, so its line is drawn there.
+mh_box_menu_drawn   = "lobby_task.ovl 0x09AE6684 call"
+
+# --weapon-tree: the town calls the smithy's task (a0 the smithy), and the task's steps their two drawing functions.
+mh_weapon_tree_smithy    = "lobby_task.ovl 0x09A7AB84 call"
+mh_weapon_tree_draw      = "lobby_task.ovl 0x09AA23C0 call"
+mh_weapon_tree_draw_over = "lobby_task.ovl 0x09AA23CC call"
+
+# --hall-change-equipment (found 2026-12-12 with PPSSPP's debugger).
+# The village and the hall share lobby_task.ovl's chest. The hall's Small Item Box refuses Change Equipment, and the
+# swap that the home chest runs loads the new pieces into model slot 1 before moving them to the player (slot 0). In an
+# online hall slot 1 holds another hunter, so the swap here uses slot 4 instead, which the hook below gives memory.
+mh_hall_box_change_equipment_gate = "lobby_task.ovl 0x09ADCD30 immediate 99" # the hall's refused entry (3) is no entry
+mh_equip_swap_unload_slot_a       = "lobby_task.ovl 0x09A7DC68 immediate 4"  # PlayerManager::unloadPlayerParts(slot)
+mh_equip_swap_unload_slot_b       = "lobby_task.ovl 0x09A7DDEC immediate 4"
+mh_equip_swap_model_slot          = "lobby_task.ovl 0x09A7DE64 immediate 4"  # PlayerManager::acquirePlayerModel(slot)
+mh_equip_swap_release_weapon_a    = "lobby_task.ovl 0x09A7DF44 immediate 4"  # PlayerManager::releasePlayerWeapon(slot)
+mh_equip_swap_release_weapon_b    = "lobby_task.ovl 0x09A7DFB4 immediate 4"
+mh_equip_swap_weapon_slot         = "lobby_task.ovl 0x09A7DFE8 immediate 4"  # ObjManager::acquirePlayerWeapon(slot)
+mh_equip_swap_copy_source         = "lobby_task.ovl 0x09A7E05C immediate 4"  # ObjManager slot copy (to 0, from slot)
+mh_equip_swap_release_slot        = "lobby_task.ovl 0x09A7E0A0 immediate 4"  # PlayerManager::releasePlayer(slot)
+mh_lobby_model_memory_set   = "lobby_task.ovl 0x09A6C7DC call" # ObjManager::setFixMemoryMap has given slots 0-3 memory
+mh_model_slots_copy         = "executable 0x08867058 call"     # ObjManager slot copy entry (a1 to, a2 from, a3 mode)
+mh_player_fix_vram_end      = "executable 0x08866BCC call"     # ObjManager::getPlayerFixVram(slot, piece) returns v1 + v0 (v1 the VRAM base + a1, a1 = slot * 0x1A800)
+mh_hall_seat_update         = "lobby_task.ovl 0x09AAC0A4 call" # a hunter seated at a hall table, each frame (s1 the Player)
+mh_hall_guide_stand_up      = "executable 0x08836C78 call"     # the action guide has printed Stand Up (s3 the Player, s4 the cockpit)
+mh_hall_guide_done          = "executable 0x088375A4 call"     # the action guide is drawn (s2 its frame's width)
+mh_hall_seat_buttons        = "lobby_task.ovl 0x09AAC0E0 call" # the local hunter seated: a0 its pressed buttons (Square stands up)
+mh_lobby_peers_update       = "lobby_task.ovl 0x09A6DDD0 call" # each frame in the hall: a0 the lobby, its slot MACs at +0x50 + slot * 8
+
+# Call patches (docs/04-recompiler.md section 6), registered by --analog-camera (found 2026-11-08 in a quest with
+# PPSSPP's debugger). All three are in the camera's d-pad code, which runs only where the d-pad moves the camera.
+mh_camera_buttons_copied     = "executable 0x0888D094 call" # the camera has copied its buttons from the pad (a0 is 1 when it took them all)
+mh_camera_tilt_preset_chosen = "executable 0x088870B4 call" # the tilt level has picked the preset the camera moves to
+mh_camera_turn_buttons_test  = "executable 0x08887474 call" # the camera tests whether Left or Right is held (a1)
+mh_camera_turn_amount_chosen = "executable 0x088874A4 call" # v1 holds this frame's turn amount (Left adds, Right subtracts)
+
+# Call patches registered by the widescreen setting (found 2026-11-11): the two functions that set up a camera store
+# its aspect ratio (the PSP's 480:272, 0x3FE1E1E2, built with lui/ori into v0) at camera + 8. The hook runs before
+# that store and changes v0 (the same place PPSSPP's ultrawide cheat for Portable 2nd G patches).
+mh_camera_aspect_made  = "executable 0x08812ACC call" # a camera is made (s0 is the camera)
+mh_camera_aspect_reset = "executable 0x08812BC4 call" # a camera is set up again, as when a zone loads (a0 is the camera)
+# The camera's update makes its culling planes (camera + 3408..3471, in view space) right before this: the
+# game draws a character or a prop only inside them (found 2026-11-12, an NPC vanishing at the edges in 32:9).
+mh_camera_aspect_culling = "executable 0x08814664 call" # the culling planes are made (s0 is the camera)
+# --village-draw-distance (found 2026-12-14, the village elder popping in): the village's people fade in nearer than
+# 2000 or 3000 to the camera, and start shown nearer than that to the hunter; at both comparisons (c.lt.s) f20 holds it.
+mh_village_fade       = "lobby_task.ovl 0x09ABD8F4 call"
+mh_village_fade_start = "lobby_task.ovl 0x09ABB7CC call"

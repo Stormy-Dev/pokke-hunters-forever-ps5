@@ -1,0 +1,167 @@
+# --- Game data and derivatives: NEVER in the repo ---
+user_data/
+# Games of every console: images, dumps, packages and ROMs (scripts/check_repo_content.py keeps this list and its own in step)
+# Disc images of any console (PSP, PS1, PS2, GameCube, Wii, Xbox, Saturn, Dreamcast...)
+*.iso
+*.cso
+*.zso
+*.ciso
+*.chd
+*.cue
+*.ccd
+*.mds
+*.mdf
+*.nrg
+*.img
+*.gdi
+*.cdi
+*.xiso
+# Sony: PSP, PS1, PS2, PS3, PS4, Vita (executables and packages)
+*.pbp
+*.ecm
+*.pkg
+*.rap
+*.edat
+*.self
+*.vpk
+# Microsoft: Xbox, Xbox 360 (executables)
+*.xex
+*.xbe
+*.xvd
+*.xvc
+# Nintendo GameCube and Wii
+*.gcm
+*.gcz
+*.rvz
+*.wia
+*.wbfs
+*.wad
+*.tgc
+*.dol
+# Nintendo Wii U
+*.wud
+*.wux
+*.wua
+*.rpx
+*.rpl
+# Nintendo Switch
+*.nsp
+*.xci
+*.nca
+*.nsz
+*.xcz
+*.nso
+*.nro
+*.pfs0
+# Nintendo 3DS
+*.3ds
+*.cci
+*.cxi
+*.cia
+*.cfa
+*.3dsx
+# Nintendo DS, GBA, Game Boy, NES, SNES, N64
+*.nds
+*.dsi
+*.srl
+*.gba
+*.gb
+*.gbc
+*.sgb
+*.nes
+*.fds
+*.unf
+*.sfc
+*.smc
+*.swc
+*.fig
+*.z64
+*.n64
+*.v64
+*.ndd
+# Sega, NEC, SNK, WonderSwan, Atari and generic ROMs
+*.smd
+*.sms
+*.gg
+*.32x
+*.pce
+*.sgx
+*.ngp
+*.ngc
+*.ws
+*.wsc
+*.a26
+*.a52
+*.a78
+*.lnx
+*.rom
+# Keys and BIOS dumps that decrypt or run them
+*.keys
+*aes_keys.txt
+*boot9.bin
+*boot11.bin
+*otp.bin
+*seeddb.bin
+*scph*.bin
+# Our own research files
+*.prx.dec
+EBOOT.BIN
+EBOOT.elf
+BOOT.BIN
+DATA.BIN
+PARAM.SFO
+*.AT3
+*.PMF
+generated/
+overlays/
+image.bin
+
+# --- Local research (may contain game binaries/pseudocode) ---
+research/*
+!research/README.md
+
+# --- Ghidra projects ---
+*.gpr
+*.rep/
+*.lock
+*.lock~
+
+# --- Build ---
+build/
+out/
+cmake-build-*/
+.vs/
+.vscode/*
+!.vscode/settings.json
+*.user
+# Android release keys
+*.keystore
+*.jks
+# Android (platforms/android): Gradle's caches and the SDK's location
+.gradle/
+local.properties
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+
+# --- Homebrew build products (our own test programs) ---
+homebrew/**/*.o
+homebrew/**/*.elf
+*.PBP
+
+# Local build trees
+build*/
+windows-msvc/
+
+# Release archives (made by scripts/package_release.py)
+MHForever-*.zip
+MHForever-*.zip.sha256
+MHForever-*.tar.gz
+MHForever-*.tar.gz.sha256
+
+# Saves written by developer runs of mhfu/homebrew with the default memory stick folder
+/memstick/
+
+# Python bytecode
+__pycache__/

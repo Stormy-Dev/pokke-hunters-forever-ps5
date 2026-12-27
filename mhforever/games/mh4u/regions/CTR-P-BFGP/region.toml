@@ -1,0 +1,32 @@
+# Europe, as the cartridge holds it. Identification data only (hashes identify a dump; they contain no game content).
+disc_id = "CTR-P-BFGP"
+disc_version = "1.0"
+market = "EU"
+program_id = "0004000000126100"
+languages = ["en", "fr", "de", "es", "it"]
+status = "in-development" # playable from the launcher in developer builds (docs/15-mh4u-plan.md, M7)
+
+# A decrypted, untrimmed cartridge image (.cci/.3ds). A trimmed dump has another size and hash; the executable below
+# identifies the game either way.
+[[accepted_dumps]]
+kind = "cci"
+size = 4294967296
+sha1 = "54a0d249aa3a5523c16e15aba05b825f6078f131"
+md5 = "218a627b2cae72240d5cf1774a2c683a"
+
+# The executable (ExeFS .code), decompressed, that the recompiled code is generated from. Read with
+# `mhf_3ds_info <image> --code-out <file>`. Identification only: never shipped, never committed.
+[dev_executable]
+size = 16261120
+sha1 = "af19fba3a7e5150b55edfd2e2675dc24bfcabc06"
+entry = 0x00100000
+text_base = 0x00100000
+
+# The game's update, as the eShop gave it (v1.1.0 there, 1.1 by its own name): a title of its own (.cia) whose executable
+# replaces the cartridge's. A copy that already carries it has this executable too. Its recompiled code is a library of
+# its own, named by this title id.
+[update]
+title_id = "0004000E00126100"
+version = "1.1"
+size = 16261120
+sha1 = "0a927cb1a59d90c8c806fed091b3755cd518b3f8"

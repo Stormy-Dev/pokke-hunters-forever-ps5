@@ -1,0 +1,15 @@
+tools/local.env
+tools/identity.local
+logs/
+.DS_Store
+ps5/build/
+ps5/*/build/
+ps5/logs/
+build/
+isos/
+wt-*/
+/third_party/
+ps5/build-*/
+ps5/*/build-*/
+backups/
+tools/private-words.txt

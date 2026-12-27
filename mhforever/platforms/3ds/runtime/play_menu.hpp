@@ -1,0 +1,46 @@
+#pragma once
+
+// The 3DS runtime's in-game menu: the PSP games' (core/overlay/menu.hpp, docs/07-launcher-ux.md section 3c) over a 3DS
+// game. Esc or a controller's guide button opens it over the paused game; it changes what the launcher's Game settings
+// set for the screens while playing, and goes back to the launcher. The keyboard, a controller and the mouse all drive it.
+
+#include "host/game_menu.hpp"
+#include "screen_layout.hpp"
+
+#include <string>
+#include <vector>
+
+namespace mhf::ctr {
+
+// The largest drawing size the settings offer, times the 3DS's.
+inline constexpr int kMaxRender = 8;
+
+// What the menu changes while playing.
+struct PlaySettings {
+    ScreenLayout layout = ScreenLayout::TopCorner;
+    int corner_size = 100; // percent, 50..150 in steps of 10
+    int render = 0;        // what is drawn, times the 3DS's size (1..kMaxRender), 0 as large as the display needs
+    bool integer_scale = false; // the screens at whole multiples of the 3DS's size
+    bool sharp = false;         // fitted to the window with the nearest pixel, not smoothed
+    bool fullscreen = false;
+    int volume = 100;      // percent of the game's own loudness, 0..100
+};
+
+class PlayMenu : public host::GameMenu {
+public:
+    using GameMenu::GameMenu;
+
+    // Puts the menu up showing `settings`. Buttons held now do nothing in it until let go.
+    void open(const PlaySettings& settings);
+    // One poll with the menu open. Whatever the player changes goes into `settings` at once.
+    Outcome step(host::SdlHost& host, const std::vector<host::KeyEvent>& keys, PlaySettings& settings);
+
+private:
+    [[nodiscard]] std::vector<overlay::MenuTab> sections() const override;
+    void changed(int id, int value) override;
+    [[nodiscard]] bool reserved_key(const std::string& name) const override;
+
+    PlaySettings settings_;
+};
+
+} // namespace mhf::ctr
