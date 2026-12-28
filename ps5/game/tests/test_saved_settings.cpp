@@ -17,9 +17,9 @@ int failures = 0;
         }                                                                                                             \
     } while (0)
 
-// `file` with the mipmaps turned off where it does not say: their default (on) is checked on its own.
+// `file` with the mipmaps and the finer fires turned off where it does not say: their default (on) is checked on its own.
 std::string joined(const std::string &file) {
-    std::istringstream in("option.packMipmaps=false\n" + file);
+    std::istringstream in("option.packMipmaps=false\noption.fire=original\n" + file);
     std::string out;
     for (const std::string &a : mhf::ps5::saved_settings_args(in)) (out += a) += ' ';
     return out;
@@ -29,7 +29,7 @@ std::string joined(const std::string &file) {
 int main() {
     EXPECT(joined("").empty());
     std::istringstream nothing("");
-    EXPECT(mhf::ps5::saved_settings_args(nothing) == std::vector<std::string>{"--pack-mipmaps"}); // on unless turned off
+    EXPECT((mhf::ps5::saved_settings_args(nothing) == std::vector<std::string>{"--pack-mipmaps", "--fire", "enhanced"})); // on unless turned off
     // What session.cpp save_controls writes (the keyboard left out on the console).
     const std::string file = "keymap=south=KeyK,east=KeyL\r\n"
                              "padmap=south=east,east=south\n"
@@ -37,14 +37,14 @@ int main() {
                              "horn-songs=true\nhorn-songs-place=top-left\nhud-size=100\n"
                              "option.widescreen=true\noption.smaa=false\noption.textureFilter=linear\n"
                              "option.packMipmaps=true\noption.anisotropy=4\n"
-                             "option.projectedShadows=false\noption.wholeMapShadows=false\noption.shadowQuality=0\noption.shadowDarkness=70\noption.ambientOcclusion=false\n"
+                             "option.projectedShadows=false\noption.wholeMapShadows=false\noption.shadowQuality=0\noption.shadowDarkness=70\noption.ambientOcclusion=false\noption.fire=enhanced\n"
                              "option.gatheringAssistance=false\noption.holdToGather=true\noption.analogCamera=true\n"
                              "option.analogCameraTurnSpeed=100\noption.analogCameraTiltSpeed=0\n"
                              "room=ABC\nserver=example.invalid\n";
     const std::string args = joined(file);
     EXPECT(args == "--padmap south=east,east=south --music-volume 40 --sfx-volume 100 --horn-songs --horn-songs-place top-left "
                    "--adhoc-server example.invalid --adhoc-room ABC "
-                   "--widescreen --texture-filter linear --pack-mipmaps --anisotropy 4 --no-whole-map-shadows --no-ambient-occlusion --shadow-darkness 70 --hold-to-gather "
+                   "--widescreen --texture-filter linear --pack-mipmaps --anisotropy 4 --no-whole-map-shadows --no-ambient-occlusion --fire enhanced --shadow-darkness 70 --hold-to-gather "
                    "--analog-camera --analog-camera-tilt-speed 0 ");
     if (failures != 0) std::fprintf(stderr, "got: %s\n", args.c_str());
     // Bad values are left out; the last line of a name counts.

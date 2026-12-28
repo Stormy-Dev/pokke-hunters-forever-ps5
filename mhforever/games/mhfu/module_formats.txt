@@ -1,0 +1,10 @@
+# The checksums a release's game module has had, numbered (docs/24-game-module.md). The program compares the checksum; the
+# number is for messages. The test mhfu_module_format_<disc> says when a line is missing, and which. Never change an old line
+# once a program with it was given away.
+# <disc> <number> <checksum> <what changed>
+ULUS10391 1 fe88e80eff28137b97ccf5cd793da22fa00ac3a9e776995d13e25e763c18724b the first with a number: Runtime no longer counts, nor does the map's [data]
+ULES01213 1 baf61065b0dc73db62cc5ed2c86dbd31b151cf58817c8e3a6a6bc146744d78fb the first with a number: Runtime no longer counts, nor does the map's [data]
+ULUS10391 2 ebdd7363735185ec360fd109e14fa6c9b4b33f8eee7659f253ac0f2634cfdbbf what reads the overlays: a library, and the disc image is opened again after a read error; the recompiled code is the same
+ULES01213 2 073123ce300861853187a002e0b12f5767c132f92fde06f97075646ad2f189e7 what reads the overlays: a library, and the disc image is opened again after a read error; the recompiled code is the same
+ULUS10391 3 5d71166b8d4e649782792e46388e0b35649983a165cc0b7e95b8f9a558665a12 the poison search is in C++ and the hooks have a list of their own, hooks.txt; the recompiled code is the same
+ULES01213 3 39d2b5aa6928627e220816888a6df48e30a782b1cf4f3d71c36dca994efc23b6 the poison search is in C++ and the hooks have a list of their own, hooks.txt; the recompiled code is the same

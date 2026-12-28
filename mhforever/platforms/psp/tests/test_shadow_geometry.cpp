@@ -49,6 +49,15 @@ int main() {
     draw_calls(ranges, false, false, calls);
     MHF_CHECK(calls.size() == 3);
 
+    // The fields of the atlas: each one's pieces in calls of their own. One on its way back to the big map is in both.
+    using mhf::psp::shadow::field_calls;
+    ranges = {{.first = 0, .count = 3, .player = true, .field = 0}, {.first = 3, .count = 3, .player = true, .field = 0},
+              {.first = 6, .count = 3, .player = true, .field = 3}, {.first = 9, .count = 3, .field = 2}, {.first = 12, .count = 3}};
+    field_calls(ranges, calls);
+    MHF_CHECK(calls.size() == 3 && calls[0].field == 0 && calls[0].count == 6 && calls[1].field == 2 && calls[2].field == 3);
+    draw_calls(ranges, false, false, calls);
+    MHF_CHECK(calls.size() == 2 && calls[0].first == 9 && calls[1].first == 12);
+
     // A retained buffer is reused across frames, including frames without casters.
     pack_vertices(captured, {}, packed);
     MHF_CHECK(packed.empty());

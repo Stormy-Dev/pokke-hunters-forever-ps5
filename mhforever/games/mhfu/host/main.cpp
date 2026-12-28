@@ -3,7 +3,7 @@
 // usage: mhfu --iso <image.iso> --exe <decrypted executable> [--trace] [--memstick <dir>]
 //             [--window] [--auto-dialogs] [--dump-frames <dir> [--dump-every N] [--dump-from S]] [--seconds S] [--quiet-overlays]
 //             [--input "<seconds>:<button>,..."] [--name <text>] [--software] [--renderer gl|vulkan] [--scale N] [--fullscreen]
-//             [--texture-filter auto|linear|nearest] [--smaa] [--texture-pack <folder> [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 30..180] [--fps-counter] [--logic-fps 30|60|120] [--hud-size 50-100] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--village-draw-distance 100-400]
+//             [--texture-filter auto|linear|nearest] [--smaa] [--texture-pack <folder or ZIP file> [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 30..180] [--fps-counter] [--logic-fps 30|60|120] [--hud-size 50-100] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--village-draw-distance 100-400]
 //             [--fast-transitions] [--quest-return] [--key-quests] [--loadouts] [--weapon-tree | --weapon-tree-all]
 //             [--hall-chat] [--hall-change-equipment] [--hall-felyne-meal]
 //             [--damage-numbers] [--damage-only-mine] [--damage-style 0|1] [--damage-size N] [--damage-duration MS] [--damage-spread N]
@@ -13,7 +13,7 @@
 //             [--mouse-camera [--mouse-camera-speed 25-300]]
 //             [--gathering-indicators] [--auto-gathering-tools] [--hold-to-gather]
 //             [--horn-songs [--horn-songs-place next-to-sheet|top-middle|under-names|bottom-left|custom:X,Y]]
-//             [--projected-shadows [--no-whole-map-shadows] [--shadow-quality 0-2] [--shadow-darkness 0-100] [--no-ambient-occlusion]]
+//             [--projected-shadows [--no-whole-map-shadows] [--shadow-quality 0-2] [--shadow-darkness 0-100] [--no-ambient-occlusion]] [--fire original|enhanced]
 //             [--music-volume 0-100] [--sfx-volume 0-100] [--font <font file>]
 //             [--language en|fr|de|es|it|jp] [--skip-intro]
 //             [--keymap "south=KeyK,east=KeyL,..."] [--padmap "south=south,left_shoulder=left_shoulder+left_trigger,..."]
@@ -25,6 +25,7 @@
 //             [--drop-in] (split screen as players join and leave while playing, up to --players N, 4 by default)
 //             [--players-at-once] (measuring: every seat plays at once, without its controller)
 //             [--profiles <dir>] (a save folder per player the host knows, profiles.hpp)
+//             [--data-install-from-disc | --no-data-install-from-disc] (the game's Data Install without making it; off by default)
 // The executable supplies the initial data sections. The launcher's installer prepares it from the player's own disc image
 // (launcher/native/install/); developer builds can also point --exe at a file that matches region.toml's dev_executable.
 
@@ -50,6 +51,7 @@
 #include "mhf/psp/host.hpp"
 #include "mhf/psp/runtime.hpp"
 #include "iso9660.hpp"
+#include "mhf/psp/late_flips.hpp"
 #include "param_sfo.hpp"
 #include "net/local_network.hpp"
 
@@ -62,6 +64,9 @@
 #error "mhfu_region_data.hpp is missing from MHF_MHFU_GENERATED: re-run games/mhfu/tools/prepare.py"
 #endif
 #include "mhfu_region_data.hpp" // generated from this release's regions/<disc>/symbols.toml [data]
+#if defined(MHF_MHFU_MODULE)
+#include "module_programs.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -85,6 +90,7 @@
 #include "achievement_notices.hpp"
 #include "loadouts.hpp"
 #include "weapon_tree.hpp"
+#include "wide_backdrops.hpp"
 #include "wide_place.hpp"
 #include "psp_frontend.hpp"
 #include "damage/hud.hpp"
@@ -111,7 +117,7 @@ constexpr std::pair<std::string_view, int> kLanguages[] = {
 // symbols.toml), generated into mhfu_region_data.hpp. Never a number here — the same address means something else in
 // another build, so pressing at it there could answer the wrong screen. A release whose map does not name it (the
 // Japanese one, single-language and with no such screen) only gets the language preselected, with no press at all.
-constexpr std::optional<std::uint32_t> kLanguageScreenStageAddress =
+constexpr auto kLanguageScreenStageAddress =
     mhf::psp::generated::mhfu_region_data::mh_language_screen_stage;
 constexpr std::uint32_t kLanguageScreenStageValue = 7u;
 
@@ -132,12 +138,17 @@ using mhf::mhfu::FightDriver;
 // the in-game menu turns while playing are atomics (the frontend sets them from its own thread).
 mhf::mhfu::Gathering &gathering(Runtime &rt) { return rt.state<mhf::mhfu::Gathering>(); }
 void on_gathering_update(Runtime &rt, Context &ctx) { gathering(rt).update(rt, ctx); }
-void on_pad_updated(Runtime &rt, Context &ctx) { gathering(rt).pad_updated(rt, ctx); }
+void keep_data_install_option(Runtime &rt);
+void on_pad_updated(Runtime &rt, Context &ctx) {
+    keep_data_install_option(rt);
+    gathering(rt).pad_updated(rt, ctx);
+}
 
 struct Switches {
     std::string log_tag = "[mhfu]";            // split screen: "[mhfu p2]", the player whose game logs
     bool log_overlays = true;                  // --quiet-overlays turns it off
     std::atomic<bool> fast_supply_box{false};  // --fast-supply-box
+    bool data_install_from_disc = false;       // --data-install-from-disc
     std::atomic<bool> sharpness_gauge{false};  // --sharpness-gauge
     std::atomic<bool> monster_health{false};   // --monster-health
     std::atomic<bool> monster_health_numbers{false}; // --monster-health-numbers
@@ -147,7 +158,7 @@ struct Switches {
 // The "0" the element value formats print after the value, for every language a release can load; each release maps
 // its own languages. The chosen language's menu text is loaded at run time, each language at its own place, so only
 // that language's entries hold the formats.
-constexpr std::optional<std::uint32_t> kElementValueFormatZeros[] = {
+constexpr std::array kElementValueFormatZeros{
     region::mh_element_value_format_zero_en, region::mh_dual_element_value_zero_en,
     region::mh_element_value_format_zero_fr, region::mh_dual_element_value_zero_fr,
     region::mh_element_value_format_zero_de, region::mh_dual_element_value_zero_de,
@@ -168,8 +179,7 @@ constexpr bool kFucomplete = false;
 
 constexpr bool kTrueWeaponValuesMapped =
     region::mh_attack_display_multipliers &&
-    std::ranges::any_of(kElementValueFormatZeros,
-                        [](const std::optional<std::uint32_t> &zero) { return zero.has_value(); });
+    std::ranges::any_of(kElementValueFormatZeros, [](const auto &zero) { return zero.has_value(); });
 
 // True when the byte at `zero` is the "0" that ends a "%<digit>d0" format: the loaded language's text is there, not
 // another language's (and not one this function already cut short). The "0" must be the format's last character, so
@@ -776,13 +786,15 @@ void on_hall_seat_buttons(Runtime &rt, Context &ctx) {
         std::fprintf(stderr, "[hall-meal] menu open\n");
     }
 }
-constexpr mhf::shared::SharpnessLayout kSharpnessLayout{.game_sys = region::mh_game_sys.value_or(0),
-                                                        .player_manager = region::mh_player_manager.value_or(0),
-                                                        .cockpit = region::mh_cockpit.value_or(0),
-                                                        .weapons = region::mh_blademaster_weapons.value_or(0),
-                                                        .model_classes = region::mh_weapon_model_classes.value_or(0),
-                                                        .bars = region::mh_sharpness_bars.value_or(0),
-                                                        .cockpit_menu = 0x604, .most = 0x60C, .left = 0x10F2};
+mhf::shared::SharpnessLayout sharpness_layout() {
+    return {.game_sys = region::mh_game_sys.value_or(0),
+            .player_manager = region::mh_player_manager.value_or(0),
+            .cockpit = region::mh_cockpit.value_or(0),
+            .weapons = region::mh_blademaster_weapons.value_or(0),
+            .model_classes = region::mh_weapon_model_classes.value_or(0),
+            .bars = region::mh_sharpness_bars.value_or(0),
+            .cockpit_menu = 0x604, .most = 0x60C, .left = 0x10F2};
+}
 
 bool village_overlay_at(const Runtime &rt, std::uint32_t address);
 bool quest_overlay_at(const Runtime &rt, std::uint32_t address);
@@ -814,6 +826,7 @@ void on_draw_wait(Runtime &rt, Context &) {
     trace_hunter(rt);
     mhf::mhfu::logic_rate::frame_done(rt);
     if constexpr (kDrawWaitMapped) {
+        const mhf::psp::gpu::LateFlips::Scope timed(mhf::psp::gpu::LateFlips::kDrawWait);
         while (rt.memory().load8(*region::mh_draw_done) == 0) {
             mhf::psp::abi::wait_for_interrupt(rt);
             mhf::psp::abi::service_interrupts(rt);
@@ -954,6 +967,11 @@ bool hurry_transition([[maybe_unused]] Runtime &rt) {
             }
         }
         const bool covered = transition_screen(memory);
+        if (mhf::psp::gpu::LateFlips::on()) {
+            const std::uint32_t fade = memory.load32(*region::mh_fade_task);
+            const bool there = fade != 0 && memory.contains(fade + kFadeColour + 3) && memory.load32(fade + kFadeState) != 0;
+            mhf::psp::gpu::LateFlips::screen(covered, there ? memory.load8(fade + kFadeColour + 3) : 0);
+        }
         const bool village = village_overlay_at(rt, *region::mh_task_overlay_code) ||
                              training_overlay_at(rt, *region::mh_task_overlay_code);
         if (!covered) {
@@ -1227,6 +1245,27 @@ constexpr std::uint32_t kCameraPresetTable = 0x6C;  // u32 in the camera: the pr
 constexpr std::uint32_t kCameraPreset = 0x70;       // u32 in the camera: the preset the camera moves to
 constexpr std::uint32_t kCameraButtons = 0x84;      // u16 in the camera: the buttons held, copied from the pad each frame
 constexpr std::uint32_t kTiltLevel = 0x14;          // u8 in the tilt state: 0 (from above) to 4 (from below)
+// --data-install-from-disc. The game reads its installed files, and shows weapons and armor in the menus at once instead of
+// after a button, while its option "Data Install" is on: a u8 among the options in GameSys (0x6ADD8), which a save brings
+// with it and the game's own install turns on (found 2026-12-28 in the US executable; the EU one has it at the same place).
+// The disc stands in for the files (RuntimeOptions::data_install_from_disc), so the option is held on. With mods there is no
+// data install (docs/23-mods.md): it is held off, or a save from a time without them would greet with an error message.
+// So it is once the game refused a file (a changed disc image): it turns the option off itself, with a message.
+constexpr std::uint32_t kGameSysDataInstall = 0x6ADDE;
+void keep_data_install_option(Runtime &rt) {
+    if constexpr (region::mh_game_sys.has_value()) {
+        if (!rt.state<Switches>().data_install_from_disc) return;
+        auto &memory = rt.memory();
+        const std::uint32_t sys = memory.load32(*region::mh_game_sys), option = sys + kGameSysDataInstall;
+        if (sys == 0 || !memory.contains(option)) return;
+        const std::uint8_t now = memory.load8(option);
+        const auto use = mhf::psp::data_install_use(rt, now != 0);
+        if (use == mhf::psp::DataInstallUse::MemoryStick) return; // the player's own install counts, if there is one
+        const std::uint8_t wanted = use == mhf::psp::DataInstallUse::Disc ? 1 : 0;
+        if (now != wanted) memory.store8(option, wanted);
+    }
+}
+
 constexpr std::uint32_t kGameSysCameraSetting = 0x6ADE1; // u8 in GameSys: the camera setting, not 0 reverses the tilt
 constexpr std::uint32_t kPresetSize = 0x20;         // 8 floats: the eye's offset (y, back) and the target's (y)
 constexpr std::size_t kEyeY = 1, kEyeBack = 2, kTargetY = 5; // floats of a preset
@@ -3374,7 +3413,7 @@ struct GameSetup {
     bool widescreen = false; // --widescreen: the 3D fills a window wider than the PSP's screen (enhancement)
     // The projected shadows (enhancement): --projected-shadows turns them on, --no-whole-map-shadows leaves only the hunter and
     // monsters casting, --shadow-quality 0..2 (low by default), --shadow-darkness 0..100 (50: as each zone was tuned).
-    bool projected_shadows = false, whole_map_shadows = true, ambient_occlusion = true;
+    bool projected_shadows = false, whole_map_shadows = true, ambient_occlusion = true, fire = false;
     int shadow_quality = 0, shadow_darkness = 50;
     bool true_weapon_values = false; // --true-weapon-values: menus show attack and element without display multipliers
     bool quest_return = false; // --quest-return: "Return from Quest" in the Start menu once a solo quest is done
@@ -3411,7 +3450,7 @@ struct GameSetup {
     std::vector<mhf::host::ActionBindings> actions; // --actions: the advanced controls' bindings, by action
     std::string controls_file;         // --controls-file: where the in-game menu writes the bindings the player changes
     bool online_menu = false;          // --online-menu: no launcher; the in-game menu chooses the server (or Off), saved there too
-    std::string texture_pack;          // --texture-pack: a texture pack's folder (MHF_TEXTURE_PACK too; the argument wins)
+    std::string texture_pack;          // --texture-pack: a texture pack's folder or ZIP file (MHF_TEXTURE_PACK too; the argument wins)
     bool pack_mipmaps = false;         // --pack-mipmaps: mip levels made for the pack's images that ship none
     int anisotropy = 16;               // --anisotropy N: the pack's anisotropic filtering, 1 (off) to 16
     std::string friends_file, friend_actions_file; // --friends-file, --friend-actions-file: friends in the Online tab
@@ -3448,6 +3487,8 @@ GameSetup parse_args(int argc, char **argv) {
         else if (a == "--exe" && i + 1 < argc) s.exe = argv[++i];
         else if (a == "--mods" && i + 1 < argc) options.mods = argv[++i]; // the list of files the player's mods replace
         else if (a == "--memstick" && i + 1 < argc) options.memstick_root = argv[++i];
+        else if (a == "--data-install-from-disc") options.data_install_from_disc = true; // enhancement, off by default
+        else if (a == "--no-data-install-from-disc") options.data_install_from_disc = false; // where a host turns it on
         else if (a == "--trace") options.trace_imports = true;
         else if (a == "--quiet-overlays") s.log_overlays = false;
         else if (a == "--dump-frames" && i + 1 < argc) s.dump_folder = argv[++i];
@@ -3493,6 +3534,7 @@ GameSetup parse_args(int argc, char **argv) {
         else if (a == "--no-projected-shadows") s.projected_shadows = false; // after the saved settings: a test without them
         else if (a == "--no-whole-map-shadows") s.whole_map_shadows = false;
         else if (a == "--no-ambient-occlusion") s.ambient_occlusion = false; // enhancement (Vulkan)
+        else if (a == "--fire" && i + 1 < argc) s.fire = std::string_view(argv[++i]) == "enhanced"; // enhancement (Vulkan), off by default
         else if (a == "--shadow-quality" && i + 1 < argc) s.shadow_quality = std::clamp(std::stoi(argv[++i]), 0, 2);
         else if (a == "--shadow-darkness" && i + 1 < argc) s.shadow_darkness = std::clamp(std::stoi(argv[++i]), 0, 100);
         else if (a == "--true-weapon-values") s.true_weapon_values = true; // enhancement, off by default
@@ -3605,7 +3647,15 @@ GameSetup parse_args(int argc, char **argv) {
     // The halls' names start with these (docs/14-rooms-and-friends.md section 1): Freedom Unite's two modes, and the
     // Japanese release's "集会所" in Shift-JIS. Any other prefix the game uses is learnt when it joins a hall.
     options.adhoc_hall_prefixes = {"MHP2Q0", "MHP2A0", "\x8F\x57\x89\xEF\x8F\x8A"};
-    options.executable = s.exe; // the mods need the table in it
+    options.executable = s.exe; // the mods need the table in it, and the data install
+    if (options.data_install_from_disc) {
+        // Only where the option's place in GameSys was checked.
+        const std::string disc = kFucomplete ? std::string() : disc_product_code(options.disc_image);
+        if (disc != "ULES01213" && disc != "ULUS10391") {
+            std::fprintf(stderr, "[mhfu] --data-install-from-disc: not checked for this release, ignored\n");
+            options.data_install_from_disc = false;
+        }
+    }
     return s;
 }
 
@@ -3812,6 +3862,9 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
     mhf::mhfu::set_quest_return(runtime, setup.quest_return);
     read_display_multipliers(runtime);
     weapon_values.on = setup.true_weapon_values;
+#if defined(MHF_MHFU_MODULE)
+    if (const auto r = mhf::mhfu::load_game_module(mhf::mhfu::game_module_path(), exe); !r) throw std::runtime_error(r.message);
+#endif
     const auto programs = mhf::psp::generated::mhfu_programs();
     for (std::size_t i = 1; i < programs.size(); ++i) {
         runtime.add_overlay(*programs[i]);
@@ -3830,6 +3883,9 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
     if (setup.window && damage.mapped()) {
         damage.local_hunter = &local_player;
         mhf::mhfu::damage::register_hooks(runtime);
+#if defined(MHF_MHFU_MODULE)
+        mhf::mhfu::damage::register_module_poison_hooks(runtime);
+#endif
     }
 #endif
     int logic_fps = setup.logic_fps;
@@ -3858,6 +3914,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
     transitions.on = setup.fast_transitions;
     if (kFastTransitionsMapped) runtime.kernel_idle_poll([rt = &runtime] { return hurry_transition(*rt); });
     switches.fast_supply_box = setup.fast_supply_box;
+    switches.data_install_from_disc = options.data_install_from_disc;
     switches.village_draw_distance = setup.village_draw_distance;
     runtime.register_hook("mh_supply_box_update", &on_supply_box_update);
     if (setup.hall_change_equipment && kHallEquipmentMapped) {
@@ -3898,7 +3955,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
                 const auto game_id = disc_product_code(disc_image);
                 const auto folder = mhf::psp::textures::Pack::locate(setup.texture_pack, game_id);
                 std::string error;
-                if (!folder.empty()) pack = mhf::psp::textures::Pack::open(folder, game_id, error);
+                pack = mhf::psp::textures::Pack::open(folder.empty() ? std::filesystem::path(setup.texture_pack) : folder, game_id, error);
             }
             if (auto art = mhf::mhfu::load_game_gathering_art(disc_image, setup.exe,
                     *region::mh_gathering_hud_file, *region::mh_gathering_items_file, pack.get(), &gathering_pack_atlases)) {
@@ -4098,6 +4155,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
         frontend.set_shadow_haze_textures({std::begin(kShadowHazeTextures), std::end(kShadowHazeTextures)});
         frontend.set_shadow_zone_suns(shadow_zone_suns());
         frontend.set_shadow_zones({std::begin(kShadowZoneNames), std::end(kShadowZoneNames)}, shadow_zone_textures());
+        frontend.set_backdrops({std::begin(mhf::mhfu::kWideBackdrops), std::end(mhf::mhfu::kWideBackdrops)});
         frontend.set_hud(setup.hud_size);
         frontend.set_widescreen(setup.widescreen);
         frontend.set_smaa(setup.smaa);
@@ -4106,6 +4164,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
         const char *shadow_env = std::getenv("MHF_SHADOW"); // MHF_SHADOW=1 turns them on as --projected-shadows does
         frontend.set_shadows(setup.projected_shadows || (shadow_env != nullptr && shadow_env[0] != '0'), setup.whole_map_shadows,
                              setup.shadow_quality, setup.shadow_darkness, setup.ambient_occlusion);
+        frontend.set_fire(setup.fire);
         // The horn's songs over the quest HUD, read from the game a few times a second (horn_songs.hpp). The
         // in-game menu turns them on and off, so they are read even while off.
         gather.input_blocked = [&frontend] { return frontend.game_input_blocked(); };
@@ -4146,7 +4205,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
                 read_at = now;
                 frontend.set_song_panel(songs.read(*rt));
                 if (++guide_reads % 10 == 1) frontend.set_guide_now(mhf::mhfu::guide_now(*rt)); // twice a second is plenty
-                frontend.set_sharpness(switches.sharpness_gauge ? mhf::shared::sharpness_left(*rt, kSharpnessLayout) : std::nullopt);
+                frontend.set_sharpness(switches.sharpness_gauge ? mhf::shared::sharpness_left(*rt, sharpness_layout()) : std::nullopt);
                 frontend.set_monster_health(switches.monster_health ? monsters->read(*rt, switches.monster_health_numbers)
                                                                     : std::nullopt);
                 auto sprites = gather.sprites(*rt);
@@ -4179,7 +4238,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
                                       weapon_values.on ? 1 : 0, 0, 1, 1, "",
                                       [&weapon_values](int v) { weapon_values.on = v != 0; }});
         }
-        if (kSharpnessLayout.mapped()) mhf::shared::offer_sharpness_gauge(frontend, switches.sharpness_gauge);
+        if (sharpness_layout().mapped()) mhf::shared::offer_sharpness_gauge(frontend, switches.sharpness_gauge);
         if (mhf::mhfu::MonsterHealthReader::mapped()) {
             frontend.add_enhancement("Hunting", {"monsterHealth", "Monster health",
                                       "Shows the health left of each large monster in your zone, at the top of the screen.",
@@ -4201,7 +4260,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
         }
         if (mhf::mhfu::loadouts_mapped()) {
             // The names the sets show come from the game's menu text in DATA.BIN, read when first needed.
-            mhf::mhfu::attach_loadouts(runtime, options.memstick_root / "MHForever" / "loadouts",
+            mhf::mhfu::attach_loadouts(runtime, options.memstick_root / "MHForever" / "loadouts", disc_product_code(options.disc_image),
                 [iso_path = options.disc_image, exe_path = exe, language = options.system_language]() {
                     return read_menu_text(iso_path, exe_path, language);
                 }, setup.loadouts);
@@ -4355,6 +4414,16 @@ int run_game(const GameSetup &setup) {
 int main(int argc, char **argv) {
     const GameSetup setup = parse_args(argc, argv);
     if (setup.exit_code) return *setup.exit_code;
+#if defined(MHF_REGION_DISCS)
+    // A program for several releases: the disc image says which one. Nothing before this line reads region data.
+    if (const std::string disc = disc_product_code(setup.options.disc_image); !region::choose_disc(disc)) {
+        std::string discs;
+        for (const std::string_view d : region::kDiscs) discs += (discs.empty() ? "" : ", ") + std::string(d);
+        std::fprintf(stderr, "error: this program plays %s, the disc image is %s\n", discs.c_str(),
+                     disc.empty() ? "missing or not readable" : disc.c_str());
+        return 1;
+    }
+#endif
     if (!setup.wiki_out.empty()) return extract_wiki(setup.options.disc_image, setup.exe, mhf::psp::textures::from_utf8(setup.wiki_out));
     try {
         return run_game(setup);

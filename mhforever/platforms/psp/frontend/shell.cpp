@@ -533,12 +533,12 @@ void Shell::update_panels_locked() {
     if (!sp.drop_in) return;
     const SeatHub::Roster roster = sp.hub->roster();
     const int n = static_cast<int>(sp.scene.views.size());
-    // The hint, while one or two play: who could join.
+    // The hint, while one or two play: who could join, for a few seconds (join_invites.hpp).
     std::string hint;
-    if (n >= 1 && n <= 2 && !roster.waiting.empty() && !sp.hub->quitting()) {
+    if (n >= 1 && n <= 2 && !roster.invited.empty() && !sp.hub->quitting()) {
         std::string names;
         int named = 0;
-        for (const std::string &name : roster.waiting) {
+        for (const std::string &name : roster.invited) {
             if (name.empty() || named == 2) continue;
             names += (named++ > 0 ? ", " : "") + name;
         }

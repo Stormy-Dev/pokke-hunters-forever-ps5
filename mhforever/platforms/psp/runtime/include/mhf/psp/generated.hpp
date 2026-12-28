@@ -1,10 +1,10 @@
 #pragma once
 
-// Everything recompiled code (mhf_recomp output) needs. Generated code is never committed (see CONTRIBUTING.md).
+// Everything recompiled code (mhf_recomp output) needs; not runtime.hpp (abi.hpp says why). Generated code is never committed (see CONTRIBUTING.md).
 
 #include "mhf/psp/abi.hpp"
-#include "mhf/psp/runtime.hpp"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>

@@ -414,6 +414,12 @@ Analysis analyze(const ProgramInput &input) {
         }
     }
 
+    // The same words by what they point to: the searches below look for values, over and over.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> pointers_by_value; // value, word address
+    pointers_by_value.reserve(data_pointers.size());
+    for (const auto &[word, value] : data_pointers) pointers_by_value.emplace_back(value, word);
+    std::sort(pointers_by_value.begin(), pointers_by_value.end());
+
     // Seeds are function entries. Call targets always become seeds. Code pointers (data words, lui/addiu constants)
     // become seeds only when they do not land inside a known body. Interior pointers are labels of the function that
     // contains them; for functions with a computed jump we could not decode, runs of data pointers into the function's
@@ -424,6 +430,7 @@ Analysis analyze(const ProgramInput &input) {
     std::set<std::uint32_t> covered;
     std::set<std::uint32_t> table_words;
     std::set<std::uint32_t> constant_pointers;
+    std::set<std::uint32_t> constants_left; // those that may still become seeds
     std::deque<std::uint32_t> pending;
     auto add_seed = [&](std::uint32_t entry) {
         if (explorer.is_code(entry) && seeds.insert(entry).second) {
@@ -447,7 +454,8 @@ Analysis analyze(const ProgramInput &input) {
             }
         }
         for (const auto p : pointers) {
-            (explorer.is_code(p) ? constant_pointers : result.external_pointers).insert(p);
+            if (!explorer.is_code(p)) result.external_pointers.insert(p);
+            else if (constant_pointers.insert(p).second) constants_left.insert(p);
         }
         bodies[entry] = std::move(f);
     };
@@ -474,11 +482,16 @@ Analysis analyze(const ProgramInput &input) {
     auto guess_tables = [&](std::uint32_t entry) {
         const std::uint32_t end = extent_end(entry);
         std::set<std::uint32_t> targets;
-        for (auto it = data_pointers.begin(); it != data_pointers.end();) {
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> inside; // word address, value
+        for (auto p = std::lower_bound(pointers_by_value.begin(), pointers_by_value.end(), std::pair{entry, 0u});
+             p != pointers_by_value.end() && p->first < end; ++p) {
+            if (!table_words.contains(p->second)) inside.emplace_back(p->second, p->first);
+        }
+        std::sort(inside.begin(), inside.end());
+        for (auto it = inside.begin(); it != inside.end();) {
             auto run_end = it;
             std::size_t run = 0;
-            while (run_end != data_pointers.end() && run_end->first == it->first + run * 4u &&
-                   run_end->second >= entry && run_end->second < end && !table_words.contains(run_end->first)) {
+            while (run_end != inside.end() && run_end->first == it->first + run * 4u) {
                 ++run_end;
                 ++run;
             }
@@ -504,7 +517,9 @@ Analysis analyze(const ProgramInput &input) {
     }
     std::size_t data_seeds = 0, constant_seeds = 0;
     std::set<std::uint32_t> guessed;
-    std::set<std::uint32_t> rejected;
+    // A pointer that is a seed, inside a body or in a table stays so: the searches never have to go back.
+    std::size_t weak_at = 0, data_at = 0;
+    const auto open = [&](std::uint32_t value) { return !seeds.contains(value) && !covered.contains(value); };
     for (;;) {
         explore_pending();
         // Functions with undecoded computed jumps: absorb their likely tables.
@@ -527,34 +542,24 @@ Analysis analyze(const ProgramInput &input) {
         // exploring them first lets their bodies absorb the data pointers that are really jump-table targets.
         std::optional<std::uint32_t> next;
         bool from_constant = false;
-        for (const auto value : input.weak_entries) {
-            if (explorer.is_code(value) && !seeds.contains(value) && !covered.contains(value)) {
-                next = value;
-                from_constant = true;
-                break;
-            }
-        }
-        for (const auto value : constant_pointers) {
-            if (next) {
-                break;
-            }
-            if (!seeds.contains(value) && !covered.contains(value)) {
-                next = value;
-                from_constant = true;
-                break;
-            }
-        }
-        if (!next) {
-            for (const auto &[word, value] : data_pointers) {
-                if (!table_words.contains(word) && !seeds.contains(value) && !covered.contains(value) &&
-                    !rejected.contains(value) && (!next || value < *next)) {
-                    next = value;
+        while (weak_at < input.weak_entries.size() && !(explorer.is_code(input.weak_entries[weak_at]) && open(input.weak_entries[weak_at]))) ++weak_at;
+        while (!constants_left.empty() && !open(*constants_left.begin())) constants_left.erase(constants_left.begin());
+        if (weak_at < input.weak_entries.size()) {
+            next = input.weak_entries[weak_at];
+            from_constant = true;
+        } else if (!constants_left.empty()) {
+            next = *constants_left.begin();
+            from_constant = true;
+        } else {
+            while (data_at < pointers_by_value.size() && (table_words.contains(pointers_by_value[data_at].second) || !open(pointers_by_value[data_at].first))) ++data_at;
+            if (data_at < pointers_by_value.size()) {
+                const std::uint32_t value = pointers_by_value[data_at].first;
+                // Data words also point at data that sits next to code: only take targets that look like code.
+                if (!explorer.looks_like_code(value)) {
+                    while (data_at < pointers_by_value.size() && pointers_by_value[data_at].first == value) ++data_at;
+                    continue;
                 }
-            }
-            // Data words also point at data that sits next to code: only take targets that look like code.
-            if (next && !explorer.looks_like_code(*next)) {
-                rejected.insert(*next);
-                continue;
+                next = value;
             }
         }
         if (!next) {
@@ -583,9 +588,9 @@ Analysis analyze(const ProgramInput &input) {
     for (const auto entry : seeds) {
         std::set<std::uint32_t> calls, pointers;
         Function f = explorer.explore(entry, roots[entry], seeds, calls, pointers);
-        for (const auto p : interior) {
-            if (f.instructions.contains(p)) {
-                f.labels.insert(p);
+        if (!f.instructions.empty()) {
+            for (auto p = interior.lower_bound(*f.instructions.begin()); p != interior.end() && *p <= *f.instructions.rbegin(); ++p) {
+                if (f.instructions.contains(*p)) f.labels.insert(*p);
             }
         }
         result.jump_tables += f.jump_tables.size();

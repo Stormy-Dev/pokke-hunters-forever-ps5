@@ -211,12 +211,14 @@ void games_drop_in() {
     cross.south = true;
     int step = 0, phase = 0, at = 0;
     std::vector<std::string> waiting_alone; // roster().waiting while only player 1 plays
+    std::vector<std::string> invited_alone; // and roster().invited, just after
     run.poll = [&] {
         ++step;
         switch (phase) {
         case 0: // Sam joins
             if (step > 10) {
                 waiting_alone = hub.roster().waiting;
+                invited_alone = hub.roster().invited;
                 host.press(12, cross);
                 phase = 1, at = step;
             }
@@ -262,6 +264,7 @@ void games_drop_in() {
     MHF_CHECK(mid_join_ended && count("start 3") == 1 && count("left 3") == 1);
     MHF_CHECK(count("start 4") == 0);
     MHF_CHECK(waiting_alone.size() == 2 && waiting_alone[0] == "Sam" && waiting_alone[1] == "Kim");
+    MHF_CHECK(invited_alone == waiting_alone); // just listed: the hint names both
     // Each seat's events in order: joined, start, end, left.
     {
         std::lock_guard lock(mutex);
@@ -334,6 +337,31 @@ void signed_out_leaves() {
     std::this_thread::sleep_for(std::chrono::milliseconds(3100));
     hub.step(host);
     MHF_CHECK(hub.leaving(1) && !hub.leaving(0));
+}
+
+// The hint names a controller for a few seconds, and again only once a button is pressed on it: one that is switched off
+// while its owner stays signed in does not keep the hint over the game, nor does one that comes and goes.
+void hint_goes_away() {
+    using psp::JoinInvites;
+    JoinInvites invites;
+    const JoinInvites::Clock::time_point start{std::chrono::hours(1)};
+    const auto at = [start](int ms) { return start + std::chrono::milliseconds(ms); };
+    const int shown = static_cast<int>(std::chrono::milliseconds(JoinInvites::kShown).count());
+    MHF_CHECK(invites.invite(12, false, at(0)));
+    MHF_CHECK(invites.invite(12, false, at(shown - 1)));
+    MHF_CHECK(!invites.invite(12, false, at(shown)));
+    MHF_CHECK(!invites.invite(12, false, at(3600 * 1000))); // still signed in an hour later, or listed again
+    MHF_CHECK(invites.invite(13, false, at(3600 * 1000)));  // somebody new
+    MHF_CHECK(!invites.invite(12, false, at(3600 * 1000)));
+    MHF_CHECK(invites.invite(12, true, at(3601 * 1000))); // picked up again
+    MHF_CHECK(invites.invite(12, false, at(3601 * 1000 + shown - 1)));
+    MHF_CHECK(!invites.invite(12, false, at(3601 * 1000 + shown)));
+
+    host::GamepadState pad;
+    pad.left_x = 0.9f; // a stick drifts
+    MHF_CHECK(!JoinInvites::any_button(pad));
+    pad.east = true;
+    MHF_CHECK(JoinInvites::any_button(pad));
 }
 
 // Controllers whose owners the host knows (a console's users): a seat whose controller is gone is kept for its player. A
@@ -590,5 +618,6 @@ int main() {
     games_drop_in();
     profiles_keep_seats();
     signed_out_leaves();
+    hint_goes_away();
     return test::finish("seat_hub");
 }

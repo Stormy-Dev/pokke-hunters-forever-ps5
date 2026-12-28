@@ -7,6 +7,7 @@
 // baseline (lavapipe, the Steam Deck, older GPUs, Android later).
 
 #include "pipeline_cache_file.hpp"
+#include "shadow_load.hpp"
 #include "vk_api.hpp"
 
 #include <atomic>
@@ -46,6 +47,7 @@ public:
     VkDevice device{};
     VkQueue queue{};
     std::uint32_t queue_family{};
+    ShadowLoad shadow_load; // of all the views drawn with this GPU
     std::uint32_t timestamp_bits{}; // the queue's timestampValidBits (0: it writes no timestamps)
 
     // A memory type among `type_bits` with `wanted`; falls back to one without `preferred` extras. UINT32_MAX if none.
@@ -87,6 +89,7 @@ private:
     void create_pipeline_cache();
     [[nodiscard]] bool has_device_extension(VkPhysicalDevice candidate, const char *name) const;
 
+    [[nodiscard]] std::unique_lock<std::mutex> lock_queue();
     std::mutex queue_mutex_;
     std::mutex cache_mutex_;
     std::atomic<bool> cache_dirty_{};

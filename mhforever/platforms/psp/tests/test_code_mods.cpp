@@ -4,6 +4,7 @@
 #include "interpreter.hpp"
 
 #include "mhf/psp/generated.hpp"
+#include "mhf/psp/runtime.hpp"
 #include "check.hpp"
 
 #include <array>

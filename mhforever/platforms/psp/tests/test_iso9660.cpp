@@ -100,6 +100,34 @@ int main() {
         MHF_CHECK(cut.needed_size() > cut.image_size());
     }
     {
+        // The drive goes away while the image is open, and comes back: with the same image it reads on, with another not.
+        const auto image = build_image();
+        put(image, image.size());
+        mhf::psp::IsoImage iso{path};
+        const auto entry = iso.find("/PSP_GAME/USRDIR/Data.Bin");
+        const auto reads = [&] {
+            try {
+                const auto bytes = iso.read_file(*entry, 0, 5);
+                return std::string(bytes.begin(), bytes.end()) == "hello";
+            } catch (const mhf::psp::ImageReadError&) {
+                return false;
+            }
+        };
+        MHF_CHECK(entry && reads());
+        put(image, 0);
+        MHF_CHECK(!reads() && !reads());
+        put(image, image.size());
+        MHF_CHECK(reads());
+        put(image, 0);
+        MHF_CHECK(!reads());
+        auto other = image;
+        other[16 * kSector + 40] = 'x'; // the volume's name
+        put(other, other.size());
+        MHF_CHECK(!reads());
+        put(image, image.size());
+        MHF_CHECK(reads());
+    }
+    {
         // A directory full of records that lead back to it: read once, not a million million times.
         auto image = build_image();
         std::uint8_t* p = &image[22 * kSector];

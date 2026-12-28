@@ -79,6 +79,8 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
     if (const std::string *ao = value("option.ambientOcclusion"); ao != nullptr && *ao == "false") {
         args.push_back("--no-ambient-occlusion");
     }
+    // The fires' softer light and finer flames are on unless turned off.
+    if (const std::string *fire = value("option.fire"); fire == nullptr || *fire != "original") args.insert(args.end(), {"--fire", "enhanced"});
     number("option.shadowQuality", "--shadow-quality", "0");
     number("option.shadowDarkness", "--shadow-darkness", "50");
 

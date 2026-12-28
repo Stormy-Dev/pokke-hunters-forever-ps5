@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// From files in made-up places to a game that can start (setup_flow.cpp), with a player who presses buttons. The disc
+// images are made here: a header and a PARAM.SFO; preparing and checking them is replaced. With MHF_TEST_ISO=<image> the
+// whole way also runs on a real disc (only read; nothing of it stays).
+#include "zip_builder.hpp"
+#include "setup_flow.hpp"
+#include "setup_screen.hpp"
+#include "start_guard.hpp"
+#if defined(MHF_WITH_DIRECT_CODE)
+#include "title_code.hpp"
+#endif
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <thread>
+
+using namespace mhf::ps5;
+using namespace mhf::psp::setup;
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+static int failures = 0;
+#define CHECK(condition) \
+    do { \
+        if (!(condition)) std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition), ++failures; \
+    } while (0)
+
+namespace {
+
+using Bytes = std::vector<std::uint8_t>;
+constexpr std::size_t kSector = 2048;
+
+void put(Bytes &b, std::size_t at, std::uint32_t v, std::size_t bytes = 4) {
+    for (std::size_t i = 0; i < bytes; ++i) b[at + i] = static_cast<std::uint8_t>(v >> (8 * i));
+}
+std::size_t record(Bytes &b, std::size_t at, std::uint32_t sector, std::uint32_t size, bool folder, const std::string &name) {
+    const std::size_t length = (33 + name.size() + 1) & ~std::size_t{1};
+    b[at] = static_cast<std::uint8_t>(length);
+    put(b, at + 2, sector);
+    put(b, at + 10, size);
+    b[at + 25] = folder ? 2 : 0;
+    b[at + 32] = static_cast<std::uint8_t>(name.size());
+    std::memcpy(&b[at + 33], name.data(), name.size());
+    return length;
+}
+
+// An image with only /PSP_GAME/PARAM.SFO in it.
+Bytes disc(const std::string &id, const std::string &version = "1.01") {
+    Bytes sfo(20 + 32);
+    std::memcpy(sfo.data(), "\0PSF", 4);
+    put(sfo, 4, 0x101), put(sfo, 8, 52), put(sfo, 12, 52 + 21), put(sfo, 16, 2);
+    put(sfo, 20, 0, 2), put(sfo, 22, 0x0204, 2), put(sfo, 24, 10), put(sfo, 28, 10), put(sfo, 32, 0);
+    put(sfo, 36, 8, 2), put(sfo, 38, 0x0204, 2), put(sfo, 40, 5), put(sfo, 44, 5), put(sfo, 48, 10);
+    const auto add = [&sfo](const std::string &s) { sfo.insert(sfo.end(), s.c_str(), s.c_str() + s.size() + 1); };
+    add("DISC_ID"), add("DISC_VERSION"), add(id), add(version);
+    Bytes image(23 * kSector);
+    image[16 * kSector] = 1;
+    std::memcpy(&image[16 * kSector + 1], "CD001", 5);
+    put(image, 16 * kSector + 80, 23);
+    record(image, 16 * kSector + 156, 20, kSector, true, std::string(1, '\0'));
+    record(image, 20 * kSector, 21, kSector, true, "PSP_GAME");
+    record(image, 21 * kSector, 22, static_cast<std::uint32_t>(sfo.size()), false, "PARAM.SFO");
+    std::copy(sfo.begin(), sfo.end(), image.begin() + 22 * kSector);
+    return image;
+}
+
+// Written an hour ago, so that nothing takes it for a copy under way.
+void write(const fs::path &file, const Bytes &data) {
+    fs::create_directories(file.parent_path());
+    std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+    fs::last_write_time(file, fs::file_time_type::clock::now() - 1h);
+}
+void pack(const fs::path &folder) {
+    const std::string ini = "[options]\nversion = 1\nhash = quick\n[hashes]\n000000000000000000000000 = a.png\n";
+    write(folder / "textures.ini", {ini.begin(), ini.end()});
+    fs::last_write_time(folder, fs::file_time_type::clock::now() - 1h);
+}
+
+struct Code final : GameCode {
+    int made = 0, asked = 0;
+    bool other_overlays = false; // the image's are not those the code was made from
+    SetupError error;
+    bool own = true;
+    std::vector<SetupStep> steps() const override { return {SetupStep::extract, SetupStep::translate}; }
+    bool can_be_made_again() const override { return own; }
+    void forget(const fs::path &folder) override { fs::remove(folder / "code"); }
+    bool ready(const std::string &, const fs::path &folder, const fs::path &) override { return fs::exists(folder / "code"); }
+    SetupError make(const fs::path &, const PreparedDisc &d, const fs::path &folder, const Control &control) override {
+        ++asked;
+        control.tell(SetupStep::extract, 1, 1);
+        if (!other_overlays && fs::exists(folder / "code")) return {};
+        other_overlays = false;
+        ++made;
+        control.tell(SetupStep::translate, 1, 1);
+        control.tell(SetupStep::done, 1, 1); // not its to say
+        CHECK(d.release != nullptr && fs::exists(folder / "executable.elf"));
+        if (error) return std::exchange(error, {});
+        write(folder / "code", {1});
+        return {};
+    }
+};
+
+struct World {
+    fs::path root = fs::temp_directory_path() / ("mhf-setup-flow-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path data = root / "data/mhforever", usb = root / "mnt/usb0";
+    SetupOptions options;
+    Code code;
+    std::string said;
+    std::vector<std::string> shown; // the pages' titles, in their order
+    int prepared = 0;
+    bool visible = true;
+
+    World() {
+        fs::create_directories(data);
+        options.data = data;
+        options.discs = {"ULUS10391", "ULES01213"};
+        options.pause = 5ms;
+        options.drives = [this] { return SetupDrives{{{root / "data", Medium::internal}, {usb, Medium::usb}}, visible}; };
+        options.log = [this](const std::string &line) { said += line + "\n"; };
+        options.prepare = [this](const fs::path &file, PreparedDisc &out, const Control &control) -> SetupError {
+            ++prepared;
+            Search search;
+            DiscHit hit;
+            control.tell(SetupStep::check_disc, 1, 1);
+            if (!search.disc_at(file, hit)) return {SetupErrorCode::disc_gone, "", ""};
+            if (file.filename() == "modded.iso") return {SetupErrorCode::disc_changed, "", ""};
+            out.release = hit.release;
+            out.executable = {1, 2, 3};
+            return {};
+        };
+    }
+    ~World() {
+        CHECK(said.find(root.string()) == std::string::npos && said.find(".iso") == std::string::npos); // the player's files stay out of the log
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+
+    std::optional<ReadyGame> quick() { return SetupFlow(options, code).quick(); }
+    // Runs it with a player who looks at each new page and presses.
+    using Player = std::function<void(SetupModel &, const SetupView &)>;
+    std::optional<ReadyGame> run(const Player &player = {}, bool choose = false) {
+        SetupFlow flow(options, code);
+        SetupModel model(SetupLanguage::english);
+        SetupArtBox art;
+        ReadyGame game;
+        std::atomic<bool> ended{false};
+        bool good = false;
+        shown.clear();
+        std::thread work([&] { good = flow.run(model, art, choose, game), ended = true; });
+        std::string before;
+        for (int i = 0; !ended && i < 20000; ++i) {
+            const SetupView view = model.view();
+            if (view.title != before) {
+                before = view.title;
+                shown.push_back(before);
+                if (player) player(model, view);
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        if (!ended) {
+            CHECK(!"the setup did not end");
+            while (!ended) model.press(SetupButton::cancel), model.press(SetupButton::down), model.press(SetupButton::confirm);
+        }
+        work.join();
+        CHECK(good == model.is_finished() || model.stopped());
+        return good ? std::optional(game) : std::nullopt;
+    }
+    bool saw(SetupText id) const { return std::find(shown.begin(), shown.end(), setup_text(id, SetupLanguage::english)) != shown.end(); }
+    bool saw(SetupErrorCode code_) const { return std::find(shown.begin(), shown.end(), setup_error_text(code_, SetupLanguage::english).what) != shown.end(); }
+};
+
+bool is(const SetupView &view, SetupText id) { return view.title == setup_text(id, SetupLanguage::english); }
+
+void one_disc() {
+    World w;
+    write(w.root / "data/PSP/GAME/my game.iso", disc("ULUS10391"));
+    CHECK(!w.quick());
+    const auto game = w.run(); // no button at all
+    CHECK(game && game->disc == "ULUS10391" && game->image == w.root / "data/PSP/GAME/my game.iso" && game->textures.empty() && w.code.made == 1);
+    CHECK(game && game->executable == w.data / "games/ULUS10391/executable.elf" && fs::exists(game->executable));
+    CHECK(w.quick() && w.code.made == 1 && w.prepared == 1);
+    // The image was touched: checked again, its code kept.
+    fs::last_write_time(w.root / "data/PSP/GAME/my game.iso", fs::file_time_type::clock::now() - 2h);
+    CHECK(!w.quick());
+    CHECK(w.run() && w.code.made == 1 && w.prepared == 2 && w.code.asked == 2);
+    // The same with other code overlays in it: ready() cannot know, make() does.
+    fs::last_write_time(w.root / "data/PSP/GAME/my game.iso", fs::file_time_type::clock::now() - 30min);
+    w.code.other_overlays = true;
+    CHECK(!w.quick() && w.run() && w.code.made == 2 && w.quick());
+    w.code.made = 1;
+    CHECK(w.quick());
+    // A new version of the app: only the code again.
+    fs::remove(w.data / "games/ULUS10391/code");
+    CHECK(!w.quick());
+    CHECK(w.run([](SetupModel &, const SetupView &v) { CHECK(!v.bar || v.step.starts_with("Setting up the update")); }) && w.code.made == 2);
+    w.options.afresh = true;
+    CHECK(!w.quick());
+    w.options.afresh = false;
+    // Moved elsewhere: found again.
+    fs::rename(w.root / "data/PSP/GAME/my game.iso", w.root / "data/moved.iso");
+    CHECK(!w.quick());
+    const auto moved = w.run();
+    CHECK(moved && moved->image == w.root / "data/moved.iso" && w.code.made == 2);
+}
+
+void nothing_there_yet() {
+    World w;
+    w.visible = false;
+    write(w.root / "data/PSP/other.iso", disc("ULUS99999"));
+    write(w.root / "data/ps2.iso", Bytes(40 * kSector, 7)); // not ours to complain about
+    bool told = false;
+    const auto game = w.run([&](SetupModel &, const SetupView &v) {
+        if (!is(v, SetupText::no_disc)) return;
+        told = std::any_of(v.lines.begin(), v.lines.end(), [](const auto &l) { return l.text == setup_text(SetupText::drives_hidden, SetupLanguage::english); });
+        write(w.data / "games/x.iso", disc("ULES01213"));
+    });
+    CHECK(game && game->disc == "ULES01213" && told && w.said.find("no drives visible") != std::string::npos);
+}
+
+void wrong_files() {
+    World w;
+    write(w.data / "games/old.iso", disc("ULUS10391", "1.00"));
+    const auto game = w.run([&](SetupModel &, const SetupView &v) { // goes on by itself once the right one is there
+        if (v.title != setup_error_text(SetupErrorCode::other_version, SetupLanguage::english).what) return;
+        CHECK(v.keys.size() == 1 && std::any_of(v.lines.begin(), v.lines.end(), [](const auto &l) { return l.text == "old.iso"; }));
+        write(w.data / "games/new.iso", disc("ULUS10391"));
+    });
+    CHECK(game && w.saw(SetupErrorCode::other_version) && game->image.filename() == "new.iso");
+
+    World modded; // after an error the other image of the same disc has its turn
+    write(modded.data / "games/modded.iso", disc("ULUS10391"));
+    write(modded.data / "games/plain.iso", disc("ULUS10391"));
+    const auto plain = modded.run([](SetupModel &m, const SetupView &v) {
+        if (v.icon == SetupView::Icon::warning) m.press(SetupButton::confirm);
+    });
+    CHECK(plain && modded.saw(SetupErrorCode::disc_changed) && plain->image.filename() == "plain.iso");
+
+    World failing;
+    write(failing.data / "games/a.iso", disc("ULUS10391"));
+    failing.code.error = {SetupErrorCode::translate_failed, "", ""};
+    CHECK(!failing.run([](SetupModel &m, const SetupView &v) {
+        if (v.icon == SetupView::Icon::warning) m.press(SetupButton::cancel);
+    }));
+    CHECK(!failing.quick() && failing.run() && failing.code.made == 2);
+
+    World full; // told without a figure, which the console does not know either
+    write(full.data / "games/a.iso", disc("ULUS10391"));
+    full.code.error = {SetupErrorCode::no_space, "", ""};
+    CHECK(full.run([](SetupModel &m, const SetupView &v) {
+        if (v.icon == SetupView::Icon::warning) m.press(SetupButton::confirm);
+    }) && full.saw(SetupErrorCode::no_space) && full.code.made == 2);
+}
+
+void two_discs() {
+    World w;
+    write(w.data / "games/ULUS10391/image.iso", disc("ULUS10391")); // where earlier versions of the app had them
+    write(w.data / "games/ULES01213/image.iso", disc("ULES01213"));
+    const auto second = [](SetupModel &m, const SetupView &v) {
+        if (is(v, SetupText::choose_disc)) m.press(SetupButton::down), m.press(SetupButton::confirm);
+    };
+    const auto first = w.run(second);
+    CHECK(first && w.saw(SetupText::choose_disc));
+    const std::string chosen = first ? first->disc : "", other = chosen == "ULUS10391" ? "ULES01213" : "ULUS10391";
+    CHECK(w.quick() && w.quick()->disc == chosen);
+    CHECK(w.run() && !w.saw(SetupText::choose_disc));       // not asked twice
+    const auto changed = w.run(second, true);                  // L1: the marked one is the last, one further is the other
+    CHECK(changed && changed->disc == other && w.saw(SetupText::choose_disc));
+    std::ofstream(w.data / "disc.txt") << (chosen == "ULUS10391" ? "us\n" : "eu\n"); // by hand
+    CHECK(!w.quick());
+    const auto by_hand = w.run();
+    CHECK(by_hand && by_hand->disc == chosen && !w.saw(SetupText::choose_disc));
+    w.options.asked = other; // for one run
+    const auto once = w.run();
+    CHECK(once && once->disc == other && named_disc("ules-01213\r", w.options.discs) == "ULES01213" && named_disc("JP", w.options.discs).empty());
+    w.options.asked.clear();
+    // disc.txt names one that is gone: the other starts, and quickly from then on.
+    std::ofstream(w.data / "disc.txt") << other << "\n";
+    fs::remove(w.data / "games" / other / "image.iso");
+    CHECK(w.run() && w.quick() && w.quick()->disc == chosen);
+
+    World one; // an app for one release
+    one.options.discs = {"ULES01213"};
+    write(one.data / "games/a.iso", disc("ULUS10391"));
+    write(one.data / "games/b.iso", disc("ULES01213"));
+    const auto only = one.run();
+    CHECK(only && only->disc == "ULES01213" && !one.saw(SetupText::choose_disc));
+}
+
+void from_usb() {
+    World w;
+    write(w.usb / "game.iso", disc("ULUS10391"));
+    const auto copy = [](SetupModel &m, const SetupView &v) {
+        if (is(v, SetupText::on_usb)) m.press(SetupButton::confirm);
+    };
+    const auto game = w.run(copy);
+    CHECK(game && game->image == w.data / "games/ULUS10391/image.iso" && fs::exists(w.usb / "game.iso") && w.saw(SetupText::on_usb));
+    fs::remove_all(w.usb);
+    CHECK(w.quick()); // the drive is no longer needed
+
+    World later;
+    write(later.usb / "game.iso", disc("ULUS10391"));
+    int asked = 0;
+    CHECK(!later.run([&](SetupModel &m, const SetupView &v) {
+        if (is(v, SetupText::on_usb)) ++asked, m.press(SetupButton::down), m.press(SetupButton::confirm);
+        if (is(v, SetupText::no_disc)) std::this_thread::sleep_for(50ms), m.press(SetupButton::cancel);
+    }));
+    CHECK(asked == 1 && later.saw(SetupText::no_disc) && !fs::exists(later.data / "games/ULUS10391/image.iso"));
+
+    World internal; // the one on the console goes first, without a question
+    write(internal.usb / "game.iso", disc("ULUS10391"));
+    write(internal.root / "data/game.iso", disc("ULUS10391"));
+    const auto played = internal.run();
+    CHECK(played && played->image == internal.root / "data/game.iso" && !internal.saw(SetupText::on_usb));
+}
+
+void textures() {
+    World w;
+    write(w.data / "games/a.iso", disc("ULUS10391"));
+    pack(w.data / "textures/ULUS10391"); // in the app's own folder for this disc: meant to be used
+    const auto own = w.run();
+    CHECK(own && own->textures == w.data / "textures/ULUS10391" && !w.saw(SetupText::textures_one));
+    CHECK(w.quick() && w.quick()->textures == w.data / "textures/ULUS10391");
+    pack(w.usb / "PSP/TEXTURES/Better"); // another one turns up: asked, once
+    CHECK(!w.quick());
+    const auto better = w.run([](SetupModel &m, const SetupView &v) {
+        if (!is(v, SetupText::textures_many)) return;
+        CHECK(v.options.size() == 3);
+        for (std::size_t i = 0; i < v.options.size() && m.view().options[static_cast<std::size_t>(m.view().selected)].title != "Better"; ++i) m.press(SetupButton::down);
+        m.press(SetupButton::confirm);
+    });
+    CHECK(better && better->textures == w.usb / "PSP/TEXTURES/Better" && w.quick() && w.quick()->textures == better->textures);
+    fs::rename(w.usb, w.root / "away");
+    const auto without = w.quick();
+    CHECK(without && without->textures.empty() && without->textures_gone);
+    fs::rename(w.root / "away", w.usb);
+    const auto none = w.run([](SetupModel &m, const SetupView &v) { // L1, and then no pack
+        if (is(v, SetupText::textures_many)) m.press(SetupButton::down), m.press(SetupButton::down), m.press(SetupButton::confirm);
+    }, true);
+    CHECK(none && w.saw(SetupText::textures_many));
+    if (none && !none->textures.empty()) CHECK(w.run([](SetupModel &m, const SetupView &v) {
+        if (is(v, SetupText::textures_many)) { while (m.view().selected != 2) m.press(SetupButton::down); m.press(SetupButton::confirm); }
+    }, true)->textures.empty());
+    CHECK(w.quick() && w.quick()->textures.empty() && !w.quick()->textures_gone);
+}
+
+void packed_textures() {
+    const std::string ini = "[options]\nversion = 1\nhash = quick\n[games]\nULUS10391 = textures.ini\n[hashes]\n000000000000000000000000 = a.png\n";
+    const auto zip = [&](std::uint32_t flags) { return mhf::test::zip({{"Pack/textures.ini", ini}, {"Pack/a.png", "picture", 8, flags}}); };
+    const auto answer = [](SetupModel &m, const SetupView &v) {
+        if (is(v, SetupText::textures_one)) m.press(SetupButton::confirm);
+    };
+    World w;
+    write(w.data / "games/a.iso", disc("ULUS10391"));
+    write(w.data / "textures/pack.zip", zip(0));
+    const auto with = w.run(answer);
+    CHECK(with && w.saw(SetupText::textures_one) && with->textures == w.data / "textures/pack.zip" && with->textures_problem == SetupErrorCode::none);
+    CHECK(w.quick() && w.quick()->textures == with->textures); // as it is, not asked again
+    auto half = zip(0);
+    half.resize(half.size() / 2);
+    write(w.data / "textures/pack.zip", half); // the chosen one was replaced by a bad copy: the game starts without it
+    const auto damaged = w.quick();
+    CHECK(damaged && damaged->textures.empty() && !damaged->textures_gone && damaged->textures_problem == SetupErrorCode::pack_unreadable);
+
+    for (const auto &[file, code] : {std::pair{half, SetupErrorCode::pack_unreadable}, std::pair{zip(1), SetupErrorCode::pack_unsupported}}) { // 1: a password
+        World other;
+        write(other.data / "games/a.iso", disc("ULUS10391"));
+        write(other.data / "textures/pack.zip", file);
+        std::string note;
+        const auto game = other.run([&](SetupModel &, const SetupView &v) { if (v.bar) note = v.note; });
+        CHECK(game && !other.saw(SetupText::textures_one) && game->textures.empty() && game->textures_problem == code);
+        CHECK(note.empty() || note.starts_with(setup_error_text(code, SetupLanguage::english).what)); // below the bar, when it is seen: here the work takes no time
+        pack(other.data / "textures/ULUS10391"); // a folder that works: nothing to complain about
+        const auto fine = other.quick();
+        CHECK(fine && fine->textures == other.data / "textures/ULUS10391" && fine->textures_problem == SetupErrorCode::none);
+    }
+}
+
+void a_short_search() {
+    World w; // both discs and a pack in the usual folders: nobody waits for the drives
+    write(w.data / "games/us.iso", disc("ULUS10391"));
+    write(w.data / "games/eu.iso", disc("ULES01213"));
+    w.options.asked = "US";
+    write(w.usb / "a/b/other.iso", disc("ULUS10391"));
+    const auto drives = [&] { return w.said.find("everywhere") != std::string::npos; };
+    CHECK(w.run() && w.said.find("usual folders, ") != std::string::npos && w.said.find(", all") != std::string::npos);
+    CHECK(drives()); // a pack may still be there
+    w.said.clear();
+    w.options.afresh = w.options.count_places = true;
+    const std::string ini = "[options]\n";
+    write(w.data / "textures/ULUS10391/textures.ini", {ini.begin(), ini.end()}); // it does for both: a question only with two
+    fs::last_write_time(w.data / "textures/ULUS10391", fs::file_time_type::clock::now() - 60s); // not being copied any more
+    CHECK(w.run() && !drives());
+    CHECK(w.said.find("setup: place ") != std::string::npos || w.said.find(" deep): ") != std::string::npos);
+    w.said.clear(); // the places have this test's folder in them
+}
+
+void failed_starts_are_noticed() {
+    World w;
+    write(w.data / "games/a.iso", disc("ULUS10391"));
+    write(w.data / "memstick/PSP/SAVEDATA/save.bin", {42});
+    const auto game = w.run();
+    CHECK(game && failed_starts(game->folder) == 0);
+    if (!game) return;
+    start_begins(game->folder);
+    CHECK(w.quick()); // once may be anything
+    start_is_good(game->folder);
+    start_begins(game->folder);
+    CHECK(failed_starts(game->folder) == 1);
+    start_begins(game->folder);
+    CHECK(!w.quick());
+    CHECK(w.run([](SetupModel &m, const SetupView &v) {
+        if (is(v, SetupText::anew)) m.press(SetupButton::confirm);
+    }) && w.saw(SetupText::anew) && w.code.made == 2 && w.quick());
+    start_begins(game->folder), start_begins(game->folder);
+    CHECK(w.run([](SetupModel &m, const SetupView &v) {
+        if (is(v, SetupText::anew)) m.press(SetupButton::down), m.press(SetupButton::confirm);
+    }) && w.code.made == 2 && w.quick()); // kept, and not asked at every start
+    CHECK(fs::file_size(w.data / "memstick/PSP/SAVEDATA/save.bin") == 1 && fs::exists(w.data / "games/a.iso"));
+    start_begins(game->folder), start_begins(game->folder);
+    w.code.own = false; // code this app cannot make: nothing to offer
+    CHECK(w.quick());
+}
+
+void a_real_disc(const char *iso) {
+    World w;
+    w.options.prepare = prepare_disc;
+    fs::create_symlink(iso, w.data / "real.iso");
+    const auto started = std::chrono::steady_clock::now();
+    const auto game = w.run();
+    CHECK(game && w.code.made == 1);
+    fs::last_write_time(w.data / "games" / (game ? game->disc : "") / "code", fs::file_time_type::clock::now());
+    const auto first = std::chrono::steady_clock::now();
+    w.options.afresh = true; // now with the check of the overlays
+    CHECK(w.run() && w.code.made == 1);
+    const auto ms = [](auto d) { return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(d).count()); };
+    std::printf("real disc: first %lld ms, checked again %lld ms\n%s", ms(first - started), ms(std::chrono::steady_clock::now() - first), w.said.c_str());
+}
+
+#if defined(MHF_WITH_DIRECT_CODE)
+// As on the console: the player's disc image, the real translator, and a file of code that is damaged later.
+void a_real_disc_translated(const char *iso) {
+    World w;
+    w.options.prepare = prepare_disc;
+    fs::create_symlink(iso, w.data / "real.iso");
+    const auto code = game_code();
+    const auto set_up = [&](ReadyGame &game) {
+        SetupFlow flow(w.options, *code);
+        SetupModel model(SetupLanguage::english);
+        SetupArtBox art;
+        return flow.run(model, art, false, game);
+    };
+    ReadyGame game;
+    CHECK(!SetupFlow(w.options, *code).quick());
+    const auto started = std::chrono::steady_clock::now();
+    CHECK(set_up(game));
+    if (game.folder.empty()) return;
+    std::printf("translated in %lld ms\n%s", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count()), w.said.c_str());
+    const fs::path file = title_code_file(game.folder, game.disc);
+    const auto size = fs::exists(file) ? fs::file_size(file) : 0;
+    CHECK(size > 1000000 && SetupFlow(w.options, *code).quick());
+    if (size == 0) return;
+    // Another image with the same code in it: its overlays are read, the file stays.
+    const auto written = fs::last_write_time(file);
+    fs::rename(w.data / "real.iso", w.data / "moved.iso");
+    CHECK(!SetupFlow(w.options, *code).quick() && set_up(game) && game.image.filename() == "moved.iso" && fs::last_write_time(file) == written);
+    { // one byte in the middle
+        std::fstream f(file, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekg(static_cast<std::streamoff>(size / 2));
+        const int byte = f.get();
+        f.seekp(static_cast<std::streamoff>(size / 2));
+        f.put(static_cast<char>(byte ^ 1));
+    }
+    CHECK(!SetupFlow(w.options, *code).quick());
+    CHECK(set_up(game) && SetupFlow(w.options, *code).quick());
+    fs::resize_file(file, size / 2);
+    CHECK(!SetupFlow(w.options, *code).quick());
+    code->forget(game.folder);
+    CHECK(!fs::exists(file) && fs::exists(game.executable));
+}
+#endif
+
+} // namespace
+
+int main() {
+    one_disc();
+    nothing_there_yet();
+    wrong_files();
+    two_discs();
+    from_usb();
+    textures();
+    packed_textures();
+    a_short_search();
+    failed_starts_are_noticed();
+    if (const char *iso = std::getenv("MHF_TEST_ISO"); iso != nullptr) {
+        a_real_disc(iso);
+#if defined(MHF_WITH_DIRECT_CODE)
+        a_real_disc_translated(iso);
+#endif
+    }
+    std::printf("%s\n", failures == 0 ? "ok" : "failed");
+    return failures == 0 ? 0 : 1;
+}

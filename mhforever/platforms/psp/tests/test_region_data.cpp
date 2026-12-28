@@ -76,6 +76,12 @@ int main() {
     emit_region_data("test_program", entries, out);
     MHF_CHECK(fs::last_write_time(path) == written);
 
+    // What the code was made with, beside it (a game module is checked against it).
+    mhf::psp::recomp::emit_code_version("test_program", "0123", path, "4567", out);
+    MHF_CHECK(read(out / "test_program_code_version.txt") == "0123\n");
+    MHF_CHECK(read(out / "test_program_executable.txt") == "4567\n");
+    MHF_CHECK(read(out / "test_program_symbols.toml") == text);
+
     bool refused = false;
     try {
         emit_region_data("test_program", {{"2nd-entry", 0x08800100u}}, out);
@@ -83,6 +89,36 @@ int main() {
         refused = true;
     }
     MHF_CHECK(refused);
+
+    // Several releases in one program: every disc's value in the order given, and which discs they are.
+    using mhf::psp::recomp::DiscRegionData;
+    using mhf::psp::recomp::emit_region_choice;
+    const RegionData other_entries = region_data_entries(dir.path / "regions" / "other_region" / "symbols.toml");
+    const auto choice_out = dir.path / "choice";
+    fs::create_directories(choice_out);
+    const auto choice = read(emit_region_choice("test_program", {{"DISC-1", entries}, {"DISC2", other_entries}}, choice_out));
+    MHF_CHECK(contains(choice, "#define MHF_REGION_DISCS 2\n"));
+    MHF_CHECK(contains(choice, "namespace mhf::psp::generated::test_program_region_data {"));
+    MHF_CHECK(contains(choice, "std::array<std::string_view, 2> kDiscs{\"DISC-1\", \"DISC2\"};"));
+    MHF_CHECK(contains(choice, "inline constexpr Entry mapped_entry{{0x08800100u, 0x08800200u}};"));
+    MHF_CHECK(contains(choice, "inline constexpr Entry unmapped_entry{{std::nullopt, 0x08800300u}};"));
+    // Refused: one disc alone, one twice, a name that breaks out of the string, entries that differ, a bad entry name.
+    const std::vector<std::vector<DiscRegionData>> bad_choices = {
+        {{"DISC1", entries}},
+        {{"DISC1", entries}, {"DISC1", other_entries}},
+        {{"DISC1", entries}, {"DISC\"2", other_entries}},
+        {{"DISC1", entries}, {"DISC2", RegionData{{"mapped_entry", 0x08800100u}}}},
+        {{"DISC1", RegionData{{"2nd-entry", 0x08800100u}}}, {"DISC2", RegionData{{"2nd-entry", 0x08800100u}}}},
+    };
+    for (const auto &bad : bad_choices) {
+        bool rejected = false;
+        try {
+            emit_region_choice("test_program", bad, choice_out);
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        MHF_CHECK(rejected);
+    }
 
     // Instruction patches ([patches]): every kind read, with its module and address; an entry that cannot be read is
     // refused; each kind only fits the instructions it can change.

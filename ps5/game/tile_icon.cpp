@@ -202,8 +202,8 @@ bool update_tile_icon(const std::filesystem::path &iso_path, const std::filesyst
             return false;
         }
         icon = compose_tile_icon(*background, read_png(iso, "/PSP_GAME/PIC0.PNG").value_or(Rgba{}));
-    } catch (const std::exception &e) {
-        note = std::string("the disc image cannot be read: ") + e.what();
+    } catch (const std::exception &) {
+        note = "the disc image cannot be read"; // what() may name the player's file
         return false;
     }
     if (!icon) {

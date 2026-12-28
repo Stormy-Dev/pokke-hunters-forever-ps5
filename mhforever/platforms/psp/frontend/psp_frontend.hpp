@@ -3,6 +3,7 @@
 // Connects a PSP runtime to the desktop host: shows the displayed framebuffer, feeds controller input and plays the
 // mixed audio. Used by the game executables and the homebrew runner when a window is wanted.
 
+#include "backdrops.hpp"
 #include "mhf/psp/runtime.hpp"
 #include "overlay/guide.hpp"
 #include "overlay/song_panel.hpp"
@@ -161,6 +162,7 @@ public:
     void set_shadow_haze_textures(std::vector<std::uint64_t> textures); // the shadows are worked out before these
     void set_shadow_zone_suns(std::vector<std::pair<std::string, std::array<float, 3>>> suns); // zone: height in degrees, darkness (< 0: 0.4), turn in degrees
     void set_shadow_zones(std::vector<std::string> names, std::vector<std::pair<std::uint32_t, int>> textures);
+    void set_backdrops(std::vector<std::pair<std::uint64_t, Backdrop>> textures); // pictures that may fill a wider view
     // The quest HUD's size in percent, 50..100 (gl_backend.hpp, LiveSettings). The Video tab of the in-game menu
     // changes it while playing.
     void set_hud(int size);
@@ -184,6 +186,8 @@ public:
     void set_widest(float aspect);
     // The projected shadows as the launcher keeps them (gl_backend.hpp, LiveSettings): on, whole map, quality 0..2,
     // darkness 0..100. The Video tab changes them while playing, and the controls file keeps them for the launcher.
+    // The game's fires (LiveSettings::fire): softer light and finer flames, or as the game draws them.
+    void set_fire(bool enhanced);
     void set_shadows(bool on, bool whole_map, int quality, int darkness, bool ambient_occlusion = true);
     // Turns the hunting horn's songs on (an enhancement, off unless called) at the place the player chose; the in-game menu
     // changes the place or lets the player drag them anywhere, and the controls file keeps the new

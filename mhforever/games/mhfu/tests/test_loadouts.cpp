@@ -4,6 +4,8 @@
 #include "check.hpp"
 #include "loadout_logic.hpp"
 
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 
 using namespace mhf::mhfu;
@@ -138,5 +140,21 @@ int main() {
     pages.stored[1] = PageSets{};
     now[1] = stored; // edited since: no page matches
     MHF_CHECK(!unsaved_page(pages, now));
+
+    // Each disc has its own file. The one from before is where both start, and stays as it is.
+    namespace fs = std::filesystem;
+    const fs::path folder = fs::temp_directory_path() / "mhf-test-loadouts";
+    fs::remove_all(folder);
+    MHF_CHECK(loadouts_file(folder, "ULES01213", "4a") == folder / "ULES01213" / "hunter-4a.txt");
+    MHF_CHECK(loadouts_file(folder, "", "4a") == folder / "unknown-disc" / "hunter-4a.txt"); // never the shared file
+    MHF_CHECK(loadouts_file(folder, "../x", "4a") == loadouts_file(folder, "", "4a"));
+    MHF_CHECK(read_loadouts(folder, "ULES01213", "4a").empty());
+    fs::create_directories(folder / "ULES01213");
+    std::ofstream(folder / "hunter-4a.txt") << "old";
+    MHF_CHECK(read_loadouts(folder, "ULES01213", "4a") == "old" && read_loadouts(folder, "ULUS10391", "4a") == "old");
+    std::ofstream(loadouts_file(folder, "ULES01213", "4a")) << "new";
+    MHF_CHECK(read_loadouts(folder, "ULES01213", "4a") == "new" && read_loadouts(folder, "ULUS10391", "4a") == "old");
+    MHF_CHECK(read_loadouts(folder, "", "4a") == "old");
+    fs::remove_all(folder);
     return mhf::test::finish("mhfu_loadouts");
 }

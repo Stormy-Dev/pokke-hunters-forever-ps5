@@ -6,7 +6,12 @@
 // PSP pixels, through-mode texture coordinates 0..1 across the texture) and draw what comes back; the scissor of a
 // placed batch follows it (Placement::x, y). Pure: no SDL and no GPU, so the tests use it as it is.
 //
+// Screens without 3D keep the PSP's shape, but for those on a picture the game named (backdrops.hpp): it fills the wider
+// view, in shape, and what is drawn over it is placed as over 3D. The same with a model before it, so nothing jumps.
+//
 // MHF_HUD_LOG=1 describes the 2D draws of every 300th flip (MHF_HUD_LOG_EVERY=<n>: of every n-th).
+
+#include "backdrops.hpp"
 
 #include <algorithm>
 #include <array>
@@ -48,7 +53,8 @@ public:
         bool keep_scissor{};
         bool names{}, text{}; // which of the first two (place_2d)
         bool clamp{}; // its texture coordinates stay inside the texture (no repeating pattern): sampled clamped
-        [[nodiscard]] bool resized() const { return scale != 1.0f || narrow != 1.0f; }
+        bool moved{}; // on a backdrop: its vertices were placed one by one, the scissor stays as the game set it
+        [[nodiscard]] bool resized() const { return scale != 1.0f || narrow != 1.0f || moved; }
         [[nodiscard]] float x(float p) const { return toward + (ax + (p - ax) * scale - toward) * narrow; }
         [[nodiscard]] float y(float p) const { return ay + (p - ay) * scale; }
     };
@@ -61,14 +67,20 @@ public:
         bool self_sampled{};          // it reads a copy of its own target
         bool textured{};
         float tex_width{1}, tex_height{1};
+        Backdrop backdrop{}; // what its texture is
+        std::uint32_t colour{0xFFFFFFFFu}; // its first vertex's, red lowest
+        bool clears_colour{};              // a clear that writes the colours, not the depth alone
         std::uint32_t scissor1{}, scissor2{}, blend{}; // GE registers, for the log only
     };
 
     HudLayout();
 
     // Widescreen: the shape the game's 3D is drawn at (LiveSettings::wide_aspect, 0: off), taken for the next flip.
-    void set_wide_aspect(float aspect) {
+    // `view`: the shape of the whole view, where a place's scenery ends before it (LiveSettings::view_aspect). A loading
+    // screen's map has no such end.
+    void set_wide_aspect(float aspect, float view = 0.0f) {
         frame_stretch_ = aspect > kPspAspect ? aspect / kPspAspect : 1.0f;
+        map_stretch_ = std::max(frame_stretch_, aspect > 0.0f ? view / kPspAspect : 1.0f);
     }
     // This flip's stretch: the window's shape over the PSP's 480:272 (1: none).
     [[nodiscard]] float stretch() const { return frame_stretch_; }
@@ -83,12 +95,17 @@ public:
     [[nodiscard]] bool in_third_quest_hud(std::uint32_t layer) const {
         return hud_layer_ == kNoLayer && last_third_hud_layer_ != kNoLayer && layer == last_third_hud_layer_;
     }
+    [[nodiscard]] bool logging() const { return log_; }
+    // Whether this flip is black out of nowhere: the game only cleared the shown screen to black, after a flip that showed
+    // something and was not being faded out (Freedom Unite, for one flip before a loading screen).
+    [[nodiscard]] bool cut_to_black() const { return blacked_ && !lit_ && last_lit_; }
     // Whether 3D was drawn on a shown screen this flip.
     [[nodiscard]] bool has_3d() const { return frame_has_3d_; }
-    // The shape the picture of this flip is shown at: stretched when the game drew it with 3D in it, the PSP's 480:272
-    // otherwise (menus, movies, loading screens, and pictures the CPU made).
+    // The shape the picture of this flip is shown at: stretched when the game drew it with 3D in it or on a backdrop, the
+    // PSP's 480:272 otherwise (a title, movies, and pictures the CPU made). Also stretched when 2D was narrowed for 3D that
+    // then did not come (the first flip after it): shown at the PSP's shape, that 2D would be too thin for one picture.
     [[nodiscard]] float picture_aspect(bool drawn) const {
-        return drawn && frame_has_3d_ ? kPspAspect * frame_stretch_ : kPspAspect;
+        return drawn && (frame_has_3d_ || narrowed_ || backdrop_ != Backdrop::none) ? kPspAspect * frame_stretch_ : kPspAspect;
     }
     // Ends the flip `frame` (the next flip's 2D starts again). Returns whether it drew the quest HUD (its clock), for
     // LiveSettings::quest_hud.
@@ -97,6 +114,11 @@ public:
     // Places a 2D batch (see hud_layout.cpp), and moves its vertices there. `hud_size`: LiveSettings::hud_size.
     template <typename Vertex> Placement place_2d(std::span<Vertex> vertices, const Batch2d &batch, int hud_size) {
         const Box box = box_of(std::span<const Vertex>(vertices));
+        note_dark(box, batch);
+        if (Placement p; on_backdrop(vertices, box, batch, p)) {
+            if (log_flip_) log_draw(box, batch, vertices.size(), "backdrop: ", backdrop_ == Backdrop::map ? "map" : "picture");
+            return p;
+        }
         const bool names = hud_layer_ == kNoLayer && batch.textured && last_third_hud_layer_ != kNoLayer &&
                            batch.layer + 1u == last_third_hud_layer_ &&
                            each_quest_name(std::span<const Vertex>(vertices), [](std::size_t, std::size_t, float, float) {});
@@ -120,23 +142,7 @@ public:
             v.y = p.y(v.y);
             inside = inside && v.u >= -1e-3f && v.u <= 1.001f && v.v >= -1e-3f && v.v <= 1.001f;
         }
-        // A sized piece is drawn filtered: at its edges the filter would take half a texel from outside the piece,
-        // which in the game's HUD textures is the next piece over, and left thin dark lines along the health and
-        // stamina bars (issue #91). Each triangle's texture coordinates are pulled in by half a texel at its extremes,
-        // so the filter stays inside the piece (a sprite's two triangles each span its whole rectangle).
-        if (batch.textured && batch.tex_width > 0.0f && batch.tex_height > 0.0f) {
-            const float half_u = 0.5f / batch.tex_width, half_v = 0.5f / batch.tex_height;
-            for (std::size_t i = 0; i + 3u <= vertices.size(); i += 3u) {
-                Vertex *t = vertices.data() + i;
-                const float u_low = std::min({t[0].u, t[1].u, t[2].u}), u_high = std::max({t[0].u, t[1].u, t[2].u});
-                const float v_low = std::min({t[0].v, t[1].v, t[2].v}), v_high = std::max({t[0].v, t[1].v, t[2].v});
-                const bool wide = u_high - u_low > 2.0f * half_u * 2.0f, tall = v_high - v_low > 2.0f * half_v * 2.0f;
-                for (int k = 0; k < 3; ++k) {
-                    if (wide) t[k].u += t[k].u == u_low ? half_u : t[k].u == u_high ? -half_u : 0.0f;
-                    if (tall) t[k].v += t[k].v == v_low ? half_v : t[k].v == v_high ? -half_v : 0.0f;
-                }
-            }
-        }
+        if (batch.textured) inset_texels(vertices, batch);
         p.clamp = inside;
         return p;
     }
@@ -144,11 +150,12 @@ public:
     // A 3D batch drawn on a shown screen. Returns how much it is to be widened around x 240 when drawn (1: not at
     // all): a weather overlay sized to the PSP's picture (a snowstorm's darkening in front of the camera) still covers
     // the wider one. `overlay`: textured, blended and not writing the depth, as such an overlay is drawn; `skinned`: a
-    // skinned draw (hunters, Felynes, monsters), whose box tells where a name tag sits.
+    // skinned draw (hunters, Felynes, monsters), whose box tells where a name tag sits; `see_through`: textured and blended,
+    // whether or not it writes the depth. Whether it hangs on the camera is known from begin_draw.
     template <typename Vertex>
-    float note_3d(std::span<const Vertex> vertices, bool clear, bool overlay, bool skinned) {
+    float note_3d(std::span<const Vertex> vertices, bool clear, bool overlay, bool skinned, bool see_through = false) {
         if (log_flip_ && drawn_ != 0) ++after_3d_;
-        if (!clear) frame_has_3d_ = true; // widescreen: this flip shows 3D
+        if (!clear) frame_has_3d_ = lit_ = true; // widescreen: this flip shows 3D
         float widen = 1.0f;
         if (frame_stretch_ > 1.0f && vertices.size() <= 24 && overlay) {
             // A weather overlay: a few textured, blended triangles in front of the camera, not writing the depth, from
@@ -160,6 +167,10 @@ public:
                 width >= 480.0f / frame_stretch_ * 0.9f && width <= 640.0f) {
                 widen = frame_stretch_;
             }
+        }
+        if (frame_stretch_ > 1.0f && widen == 1.0f && see_through && !skinned &&
+            (camera_sheet(vertices) || (hung_ && !clear && ends_beside(vertices)))) {
+            widen = frame_stretch_;
         }
         // (A busy village draws more than a thousand skinned pieces a flip: the hunter's head must not fall past the end.)
         if (frame_stretch_ > 1.0f && skinned && figure_draws_.size() < 8192) {
@@ -175,9 +186,87 @@ public:
         for (Vertex &v : vertices) v.x = 240.0f + (v.x - 240.0f) * by;
     }
 
+    // A draw as the renderers get it (gpu::DrawInfo): its GE matrices (4x3), where its vertices are, whether they are
+    // indexed, 2D, and whether nothing but where it reads changed since the draw before.
+    struct Draw3d {
+        const std::array<float, 12> &world, &view;
+        std::uint32_t vertices{};
+        bool indexed{}, through{}, same_state{};
+    };
+    // Before each draw. Calls end_batch() when the batch so far has to end first: a sheet that hangs on the camera is a batch
+    // of its own, so that note_3d looks at it alone. (A model's part keeps one address for its indexed vertices, however many
+    // draws it takes.) `world_scale`: LiveSettings::world_scale.
+    template <typename EndBatch> void begin_draw(const Draw3d &draw, float world_scale, EndBatch end_batch) {
+        bool hung = hung_, another = hung_ && draw.indexed && draw.vertices != hung_vertices_;
+        if (!draw.same_state) {
+            hung = frame_stretch_ > 1.0f && !draw.through && hung_on_camera(draw.world, draw.view, world_scale);
+            another = hung;
+        }
+        if (another || hung != hung_) end_batch();
+        hung_ = hung;
+        hung_vertices_ = draw.vertices;
+    }
+    // Whether a 3D draw hangs on the camera: its model turns with the camera and sits at the eye or right in front of it, as
+    // Freedom Unite places its weather (rain, sandstorm, blizzard, ground mist). The model may be scaled; a sprite that only
+    // faces the camera sits farther away. A model that is not turned at all is a sky, whichever way the camera looks (the
+    // game's camera, a little below what it looks at, is never exactly along the world's axes). The game
+    // places the weather after it has moved the camera, with the inverse of the very view it draws the picture with, so
+    // the two agree however fast the camera turns, but for the GE's 24-bit floats.
+    [[nodiscard]] static bool hung_on_camera(const std::array<float, 12> &world, const std::array<float, 12> &view, float world_scale = 1.0f);
+
     static constexpr float kPspAspect = 480.0f / 272.0f;
 
 private:
+    // Whether a sheet that hangs on the camera is made for the PSP's picture and ends beside the wider one's edges: it reaches
+    // about as far as the PSP's picture (Freedom Unite's narrowest rain 0.89 of it) to both sides alike, and at some height covers
+    // the middle but not both edges. Not particles (3D sprites and points, inv_w 1), wherever they happen to lie. One that
+    // covers the wider picture as it is stays.
+    template <typename Vertex> [[nodiscard]] bool ends_beside(std::span<const Vertex> vertices) const {
+        if (vertices.empty()) return false;
+        for (const Vertex &v : vertices) {
+            if (!(v.inv_w < 1.0f)) return false;
+        }
+        const Box box = box_of(vertices);
+        const float left = std::min(240.0f - box.x1, 240.0f), right = std::min(box.x2 - 240.0f, 240.0f);
+        if (std::min(left, right) < 0.85f * 240.0f / frame_stretch_ || std::fabs(left - right) > 0.2f * std::max(left, right)) return false;
+        const auto covered = [&](float x, float y) {
+            for (std::size_t i = 0; i + 3u <= vertices.size(); i += 3u) {
+                const Vertex *t = vertices.data() + i;
+                const auto side = [&](const Vertex &a, const Vertex &b) { return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x); };
+                const float a = side(t[0], t[1]), b = side(t[1], t[2]), c = side(t[2], t[0]);
+                const float whole = a + b + c, seam = 1e-3f * std::fabs(whole); // a point on the seam of two triangles is in one
+                if (whole == 0.0f) continue;
+                const float turn = whole > 0.0f ? 1.0f : -1.0f;
+                if (a * turn >= -seam && b * turn >= -seam && c * turn >= -seam) return true;
+            }
+            return false;
+        };
+        for (const float y : {8.0f, 72.0f, 136.0f, 200.0f, 264.0f}) {
+            if (covered(240.0f, y) && !(covered(2.0f, y) && covered(478.0f, y))) return true;
+        }
+        return false;
+    }
+
+    // A finer sheet the game hangs on the camera, whatever its number of triangles (Freedom Unite's haze in the forest and
+    // hills, areas 8 and 10: a trapezoid of 64, wider toward the bottom, about 40 units away): right in front of the camera,
+    // all of it equally far, around the picture's middle and over all of its height. A beam of light or a cloud of dust in the
+    // scene is farther away, or not flat, or not in the middle. One so wide that it covers the wider picture anyway stays.
+    template <typename Vertex> [[nodiscard]] bool camera_sheet(std::span<const Vertex> vertices) const {
+        if (vertices.size() <= 24) return false;
+        const float far_as = vertices.front().inv_w;
+        // 1: no depth at all. 3D sprites and points (particles) are drawn so, however far away they are.
+        if (!(far_as > 1.0f / 60.0f) || far_as >= 1.0f) return false;
+        for (const Vertex &v : vertices) {
+            if (!(std::fabs(v.inv_w - far_as) <= 0.01f * far_as)) return false;
+        }
+        const Box b = box_of(vertices);
+        const float width = b.x2 - b.x1;
+        // As far to both sides, up to the picture's edges: triangles all outside are left out before, often on one side only.
+        const float left = std::min(240.0f - b.x1, 240.0f), right = std::min(b.x2 - 240.0f, 240.0f);
+        return b.y1 <= 4.0f && b.y2 >= 268.0f && std::fabs(left - right) <= 8.0f &&
+               width >= 480.0f / frame_stretch_ * 0.9f && width <= 4.0f * 480.0f / frame_stretch_;
+    }
+
     static constexpr float kThirdHudTop = 100.0f; // Portable 3rd's health bar, which reaches past the middle, is above this; the item panel's text below
     // In Portable 3rd all the names over the hunters may come in one draw, a letter of 8x14 every two triangles. Calls
     // f(first vertex, count, left, right) for each name; returns false, without a call, when the draw holds anything else.
@@ -203,6 +292,109 @@ private:
         return true;
     }
 
+    template <typename Vertex> static void inset_texels(std::span<Vertex> vertices, const Batch2d &batch) {
+        // A sized piece is drawn filtered: at its edges the filter would take half a texel from outside the piece,
+        // which in the game's HUD textures is the next piece over, and left thin dark lines along the health and
+        // stamina bars (issue #91). Each triangle's texture coordinates are pulled in by half a texel at its extremes,
+        // so the filter stays inside the piece (a sprite's two triangles each span its whole rectangle).
+        if (batch.tex_width > 0.0f && batch.tex_height > 0.0f) {
+            const float half_u = 0.5f / batch.tex_width, half_v = 0.5f / batch.tex_height;
+            for (std::size_t i = 0; i + 3u <= vertices.size(); i += 3u) {
+                Vertex *t = vertices.data() + i;
+                const float u_low = std::min({t[0].u, t[1].u, t[2].u}), u_high = std::max({t[0].u, t[1].u, t[2].u});
+                const float v_low = std::min({t[0].v, t[1].v, t[2].v}), v_high = std::max({t[0].v, t[1].v, t[2].v});
+                const bool wide = u_high - u_low > 2.0f * half_u * 2.0f, tall = v_high - v_low > 2.0f * half_v * 2.0f;
+                for (int k = 0; k < 3; ++k) {
+                    if (wide) t[k].u += t[k].u == u_low ? half_u : t[k].u == u_high ? -half_u : 0.0f;
+                    if (tall) t[k].v += t[k].v == v_low ? half_v : t[k].v == v_high ? -half_v : 0.0f;
+                }
+            }
+        }
+    }
+
+    // Widescreen, a flip on a backdrop: the backdrop itself, and what goes with it, whole pieces at a time. The rest is
+    // placed as over 3D (place). Returns false for that, and when the flip is on none.
+    template <typename Vertex> bool on_backdrop(std::span<Vertex> vertices, const Box &box, const Batch2d &batch, Placement &p) {
+        if (map_stretch_ < kWorthWidening || batch.clear || batch.self_sampled || !batch.textured || vertices.empty() ||
+            !is_shown(batch.target)) return false;
+        const auto whole = [](const Box &b) { return b.x1 <= 0.5f && b.y1 <= 0.5f && b.x2 >= 479.5f && b.y2 >= 271.5f; };
+        if (backdrop_ == Backdrop::none) {
+            // It is the first thing drawn, under everything else.
+            if (batch.backdrop == Backdrop::none || !whole(box) || frame_has_3d_ || under_way_) {
+                under_way_ = true;
+                return false;
+            }
+            // No 3D comes over the map, drawn at the narrower shape.
+            if (batch.backdrop == Backdrop::map) frame_stretch_ = map_stretch_;
+            if (frame_stretch_ < kWorthWidening) return false;
+            backdrop_ = batch.backdrop;
+        } else if (backdrop_ == Backdrop::map && batch.backdrop != Backdrop::map && whole(box)) {
+            // Another picture over the map in the same flip (the first message after a loading screen): what follows lies on that.
+            backdrop_ = Backdrop::picture;
+        }
+        // The part of the picture's height the wider view shows of it.
+        const float part = 1.0f / frame_stretch_;
+        float top = 0.5f - 0.5f * part;
+        if (backdrop_ == Backdrop::map) top = std::min(kMapMarks - 0.5f * part, kMapBottom - part);
+        top = std::max(top, 0.0f) * 272.0f;
+        const auto with_it = [&](std::span<Vertex> piece) {
+            for (Vertex &v : piece) v.y = (v.y - top) * frame_stretch_;
+        };
+        const auto narrowed = [&](std::span<Vertex> piece, float toward) {
+            for (Vertex &v : piece) v.x = toward + (v.x - toward) * part;
+        };
+        p.moved = p.keep_scissor = true;
+        if (whole(box)) {
+            with_it(vertices);
+            p.clamp = true;
+            return true;
+        }
+        // A band across the screen in a small repeated pattern (the line below a menu's title) goes on in the same pattern.
+        float u1 = vertices[0].u, u2 = u1;
+        for (const Vertex &v : vertices) u1 = std::min(u1, v.u), u2 = std::max(u2, v.u);
+        if (box.x1 <= 0.5f && box.x2 >= 479.5f && u2 - u1 > 1.5f) {
+            const float middle = 0.5f * (u1 + u2);
+            for (Vertex &v : vertices) v.u = middle + (v.u - middle) * frame_stretch_;
+            return true;
+        }
+        if (backdrop_ != Backdrop::map) {
+            p = {};
+            return false;
+        }
+        // On the map: "Now Loading", from the map's own texture, stays in its corner, a line of text in the middle; the shapes
+        // of the hunting ground and what marks the hunters' places on it go with the map.
+        const std::size_t piece = vertices.size() % 6u == 0 ? 6u : vertices.size();
+        for (std::size_t i = 0; i < vertices.size(); i += piece) {
+            const std::span<Vertex> one = vertices.subspan(i, piece);
+            const Box b = box_of(std::span<const Vertex>(one));
+            const float w = b.x2 - b.x1, h = b.y2 - b.y1;
+            if (batch.backdrop == Backdrop::map) narrowed(one, 480.0f);
+            else if (h >= 13.0f && h <= 17.0f && w <= 0.7f * h) narrowed(one, 240.0f);
+            else with_it(one);
+        }
+        inset_texels(vertices, batch);
+        p.clamp = true;
+        return true;
+    }
+
+    // For cut_to_black: whether a draw on a shown screen shows something, or darkens all of it as a fade does.
+    void note_dark(const Box &box, const Batch2d &batch) {
+        if (!is_shown(batch.target)) return;
+        const bool whole = box.x1 <= 0.5f && box.y1 <= 0.5f && box.x2 >= 479.5f && box.y2 >= 271.5f;
+        const bool black = !batch.textured && (batch.colour & 0x00F8F8F8u) == 0;
+        if (batch.clear) {
+            if (batch.clears_colour) (black && whole ? blacked_ : lit_) = true;
+        } else {
+            lit_ = true;
+            if (black && whole && (batch.colour >> 24u) != 0) fading_ = true;
+        }
+    }
+
+    static constexpr float kWorthWidening = 1.02f; // a view hardly wider than the PSP's screen: as it is
+    // The loading map: where the middle of the hunting grounds' shapes lies, and where its frame at the bottom begins.
+    static constexpr float kMapMarks = 0.62f, kMapBottom = 0.955f;
+
+    void log_draw(const Box &box, const Batch2d &batch, std::size_t vertices, const char *note, const char *what) const;
     Placement place(const Box &box, const Batch2d &batch, int hud_size, std::size_t vertices, bool names);
     float quest_tag_anchor(float x1, float x2, float y2);
     bool window_row(float x1, float y2, float x2) const;
@@ -211,8 +403,16 @@ private:
     // Widescreen: this flip's stretch, whether 3D was drawn on a shown screen yet this flip (2D drawn after it is
     // narrowed), and whether the flip before had (2D drawn before this flip's 3D, a title over a model, follows it).
     float frame_stretch_ = 1.0f;
+    bool hung_{};                 // the draw under way, and so the batch's draws, hang on the camera (begin_draw)
+    std::uint32_t hung_vertices_{}; // where that draw's vertices are
     bool frame_has_3d_ = false;
     bool last_flip_had_3d_ = false;
+    float map_stretch_ = 1.0f;             // the same for a loading screen's map: the whole view
+    bool blacked_ = false, lit_ = false, fading_ = false; // note_dark, this flip
+    bool last_lit_ = false;                // the last flip showed something, not being faded
+    bool narrowed_ = false;                // 2D was narrowed this flip
+    Backdrop backdrop_ = Backdrop::none;   // the picture this flip's screen is on
+    bool under_way_ = false;               // something textured was drawn before one came
     // The skinned 3D of this flip on screen (hunters, Felynes, monsters), each draw's box in PSP pixels (a name tag sits
     // on a head), and the tags placed this flip: anchor, bottom, and the span of their pieces' middles.
     std::vector<std::array<float, 4>> figure_draws_;

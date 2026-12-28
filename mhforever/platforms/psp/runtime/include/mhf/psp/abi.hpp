@@ -76,6 +76,13 @@ struct Program {
     std::span<const FunctionReach> reach{};
 };
 
+// All that generated code reads of a runtime itself, at its very start (runtime.hpp makes sure). The rest of Runtime it does
+// not know, so changing that neither rebuilds it nor makes a player's game module (docs/24-game-module.md) an old one.
+struct RuntimeHead {
+    // Set (from any host thread) when an interrupt may be due: the vblank ticker, a finished display list.
+    std::atomic<bool> interrupt_pending_{false};
+};
+
 // Calls made by generated code (implemented in runtime.cpp).
 namespace abi {
 [[nodiscard]] psprecomp::GuestMemory &memory(Runtime &rt) noexcept;
@@ -98,11 +105,12 @@ extern std::atomic<bool> code_mods;
 [[nodiscard]] bool run_changed(Runtime &rt, Context &ctx, std::uint32_t entry);
 void call_import(Runtime &rt, Context &ctx, ImportEntry &import);
 
-// Each runtime has a flag, set (from any host thread) when an interrupt may be due: the vblank ticker, a finished display
-// list. Generated code checks it on every backward branch (poll_interrupts, in runtime.hpp: it reads the flag inline),
-// so a busy-waiting guest loop still sees its interrupts, as on the real CPU.
+// Generated code checks the runtime's flag on every backward branch, inline, so a busy-waiting guest loop still sees its
+// interrupts, as on the real CPU.
 void service_interrupts(Runtime &rt);
-inline void poll_interrupts(Runtime &rt);
+inline void poll_interrupts(Runtime &rt) {
+    if (reinterpret_cast<const RuntimeHead &>(rt).interrupt_pending_.load(std::memory_order_relaxed)) [[unlikely]] service_interrupts(rt);
+}
 // Blocks the calling (guest) thread until an interrupt may be due, instead of spinning on poll_interrupts: for a guest
 // busy wait whose condition only an interrupt can change. The ticker raises the flag every few milliseconds.
 void wait_for_interrupt(Runtime &rt);

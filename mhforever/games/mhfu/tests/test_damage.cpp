@@ -3,6 +3,7 @@
 #include "damage/hud.hpp"
 #include "overlay/menu.hpp"
 #include "check.hpp"
+#include "choose_disc.hpp"
 #include <limits>
 
 namespace {
@@ -13,7 +14,7 @@ constexpr std::uint32_t a = 0x08910000u, b = a + 0x8000u, atk = a + 0x1000u, box
 Context compute(Memory &m, unsigned target, float hz, unsigned flags, unsigned raw = 37,
                 unsigned part = 0, float mult = 1.f, unsigned sum = 0, unsigned hp = 100) {
     Context c{};
-    c.gpr[31] = hit_return;
+    c.gpr[31] = hit_return();
     c.gpr[4] = c.gpr[21] = atk;
     c.gpr[5] = 32;
     c.gpr[17] = raw;
@@ -154,7 +155,7 @@ void modern_spacing_checks() {
 }
 
 void match_checks() {
-    static_assert(hit_return != 0u);
+    static_assert(mhf::psp::generated::mhfu_region_data::mh_damage_hit_return.has_value());
     Memory m;
     Pending p;
     const auto pos = classify(.45f, 0x88);
@@ -333,8 +334,8 @@ void source_checks() {
 void dispatch_checks() {
     using namespace mhf::psp;
     static_assert(Hud::mapped());
-    const Program sub{"mhfu_ovl_game_sub", 0, 0, {}, {}, hit_return - 16, hit_return + 32, 1};
-    const Program other{"different_scene", 0, 0, {}, {}, hit_return - 16, hit_return + 32, 2};
+    const Program sub{"mhfu_ovl_game_sub", 0, 0, {}, {}, hit_return() - 16, hit_return() + 32, 1};
+    const Program other{"different_scene", 0, 0, {}, {}, hit_return() - 16, hit_return() + 32, 2};
     Runtime rt;
     auto &m = rt.memory();
     rt.add_overlay(sub);
@@ -364,16 +365,238 @@ void dispatch_checks() {
     MHF_CHECK(draw() == 0);
     options[0].changed(1);
     MHF_CHECK(draw() == 3); // two digits and a critical marker
-    MHF_CHECK(m.load16(a + 0x2E4) == 100 && c.gpr[31] == hit_return && hp.gpr[2] == 63);
+    MHF_CHECK(m.load16(a + 0x2E4) == 100 && c.gpr[31] == hit_return() && hp.gpr[2] == 63);
     c.gpr[31] += 4;
     MHF_CHECK(draw() == 2); // unrelated caller, plain HP loss
-    c.gpr[31] = hit_return;
+    c.gpr[31] = hit_return();
     MHF_CHECK(rt.activate_overlay(other.overlay_id));
     MHF_CHECK(draw() == 2); // same address in a different scene
     options[1].changed(1);
     MHF_CHECK(draw() == 0); // unconfirmed source
     options[0].changed(0);
     MHF_CHECK(!test_hud.enabled);
+}
+
+void poison_checks() {
+    using namespace mhf::psp;
+    Runtime rt;
+    auto &m = rt.memory();
+    const auto probe = *map::mh_gathering_probe;
+    const Program task{"mhfu_ovl_game_task", 0, 0, {}, {}, probe - 16, probe + 32, 1};
+    rt.add_overlay(task);
+    MHF_CHECK(rt.activate_overlay(task.overlay_id));
+    Hud &test_hud = rt.state<Hud>();
+    register_hooks<0>(rt);
+    MHF_CHECK(!rt.find_hook("mh_poison_before") && !rt.find_hook("mh_poison_after"));
+    register_hooks<19>(rt);
+    const auto pre = rt.find_hook("mh_poison_before");
+    const auto post = rt.find_hook("mh_poison_after");
+    MHF_CHECK(pre && post);
+    if (!pre || !post) return;
+
+    constexpr auto sys = 0x09080000u;
+    const auto list = *map::mh_damage_monsters;
+    const auto cam = *map::mh_damage_camera;
+    m.store32(*map::mh_game_sys, sys);
+    m.store16(sys + 0x6af0e, 3);
+    m.store32(list + 4 * 19, a);
+    m.store8(a + 0x1e8, 6);
+    m.store16(a + 0x29a, 3);
+    m.store16(a + 0x41e, 800);
+    m.store16(a + 0x522, 4);
+    m.store32(a + 0x208, std::bit_cast<unsigned>(-500.f));
+    for (auto k : {0u, 5u, 10u, 15u}) m.store32(cam + 0xb80 + 4*k, std::bit_cast<unsigned>(1.f));
+    m.store32(cam + 0xc00, std::bit_cast<unsigned>(1.f));
+    m.store32(cam + 0xc14, std::bit_cast<unsigned>(1.7f));
+    m.store32(cam + 0xc2c, std::bit_cast<unsigned>(-1.f));
+    Context c{};
+    c.gpr[19] = a;
+    c.gpr[29] = 0x09f00000;
+    const auto start = [&] {
+        m.store16(a + 0x2e4, 500);
+        pre(rt, c);
+        m.store16(a + 0x2e4, 480);
+    };
+    // Font creation can outlast a pulse. Sample the animation at fixed ages.
+    Clock start_time{};
+    const auto draw = [&](Clock age = 0) {
+        std::vector<Sprite> out;
+        test_hud.track_poison(m);
+        test_hud.append(out, m, age ? start_time + age : rt.now_us(), cam, 1.8f, MHF_FONT_DIR);
+        return out;
+    };
+    test_hud.adjust(&Tuning::only_mine, 0);
+    start();
+    post(rt, c);
+    test_hud.enabled = true;
+    MHF_CHECK(draw().empty());
+    for (int style : {Tuning::classic_mode, Tuning::modern}) {
+        test_hud.adjust(&Tuning::style, style);
+        start();
+        post(rt, c);
+        post(rt, c); // consume once
+        start_time = rt.now_us();
+        const auto first = draw();
+        MHF_CHECK(first.size() == 2 && m.load16(a + 0x2e4) == 480);
+        if (first.size() != 2) continue;
+        if (style == Tuning::classic_mode) {
+            MHF_CHECK(first[0].pixels == classic::art().digits[2][2]);
+            MHF_CHECK(first[1].pixels == classic::art().digits[2][0]);
+        }
+        for (const auto &sprite : first)
+            MHF_CHECK(std::find(sprite.pixels->begin(), sprite.pixels->end(), 0xffff9bdfu) != sprite.pixels->end());
+        m.store32(a + 0x200, std::bit_cast<unsigned>(100.f));
+        const auto dim = draw(175500), bright = draw(351000);
+        MHF_CHECK(dim.size() == 2 && bright.size() == 2 && dim[0].alpha < .5f &&
+                  bright[0].alpha > .99f && bright[0].x > first[0].x);
+        m.store32(a + 0x208, std::bit_cast<unsigned>(500.f));
+        MHF_CHECK(draw(400000).empty());
+        m.store32(a + 0x208, std::bit_cast<unsigned>(-500.f));
+        m.store32(cam + 0xc00, 0);
+        MHF_CHECK(draw(420000).empty());
+        m.store32(cam + 0xc00, std::bit_cast<unsigned>(1.f));
+        MHF_CHECK(draw(440000).size() == 2);
+        m.store16(sys + 0x6af0e, 4);
+        MHF_CHECK(draw(500000).empty());
+        m.store16(sys + 0x6af0e, 3);
+        m.store32(a + 0x200, 0);
+        MHF_CHECK(draw(510000).empty());
+    }
+    test_hud.adjust(&Tuning::style, Tuning::classic_mode);
+    // Another player's game in between, in split screen: its write neither takes this one's sample nor shows a number here or there.
+    test_hud.clear();
+    Runtime other_game;
+    other_game.add_overlay(task);
+    MHF_CHECK(other_game.activate_overlay(task.overlay_id));
+    register_hooks<19>(other_game);
+    Hud &other_hud = other_game.state<Hud>();
+    other_hud.enabled = true;
+    other_hud.adjust(&Tuning::only_mine, 0);
+    start();
+    pre(other_game, c);
+    post(other_game, c);
+    MHF_CHECK(draw().empty());
+    post(rt, c);
+    MHF_CHECK(draw().size() == 2);
+    std::vector<Sprite> elsewhere;
+    other_hud.append(elsewhere, m, rt.now_us(), cam, 1.8f, MHF_FONT_DIR);
+    MHF_CHECK(elsewhere.empty());
+    test_hud.clear();
+    start();
+    Context other = c;
+    post(rt, other);
+    post(rt, c);
+    start();
+    c.gpr[29] -= 16;
+    post(rt, c);
+    start();
+    test_hud.clear();
+    post(rt, c);
+    start();
+    m.store8(a + 0x1e8, 7);
+    post(rt, c);
+    start();
+    m.store32(list + 4 * 19, 0);
+    post(rt, c);
+    start();
+    m.store32(list, a);
+    post(rt, c);
+    m.store8(sys + 0x10, 1);
+    start();
+    post(rt, c);
+    m.store8(sys + 0x10, 0);
+    for (unsigned hp : {500u, 600u, 801u}) {
+        start();
+        m.store16(a + 0x2e4, static_cast<std::uint16_t>(hp));
+        post(rt, c);
+    }
+    m.store16(a + 0x522, 2);
+    start();
+    post(rt, c);
+    MHF_CHECK(draw().empty());
+    m.store16(a + 0x522, 4);
+    test_hud.adjust(&Tuning::only_mine, 1);
+    start();
+    post(rt, c);
+    MHF_CHECK(draw().empty());
+    test_hud.adjust(&Tuning::only_mine, 0);
+    // A weapon hit on a poisoned monster keeps its own number, even in the same frame.
+    m.store16(a + 0x2e4, 530);
+    test_hud.capture(m, write_context(a, 30, 500), rt.now_us());
+    start();
+    post(rt, c);
+    const auto both = draw();
+    MHF_CHECK(both.size() == 4 && both[0].pixels == classic::art().digits[0][3] &&
+              both[2].pixels == classic::art().digits[2][2]);
+    m.store32(list, 0);
+    MHF_CHECK(draw().size() == 2);
+    test_hud.clear();
+    test_hud.enabled = false;
+    PoisonWrite pair;
+    m.store32(list, a);
+    m.store16(a + 0x2e4, 6);
+    pair.begin(m, c, a, 100);
+    m.store16(a + 0x2e4, 0);
+    MHF_CHECK(!pair.finish(m, c, a, 50101));
+    m.store16(a + 0x2e4, 6);
+    pair.begin(m, c, a, 100);
+    m.store16(a + 0x2e4, 0);
+    const auto last = pair.finish(m, c, a, 101);
+    MHF_CHECK(last && last->amount == 6);
+}
+
+// A program that loads its code from a module finds the poisoned monster's register at the store itself.
+void module_poison_checks() {
+    using namespace mhf::psp;
+    Runtime rt;
+    auto &m = rt.memory();
+    const auto probe = *map::mh_gathering_probe;
+    const CallPatchEntry patches[] = {{probe + 8, "mh_poison_before"}, {probe + 12, "mh_poison_after"}};
+    const Program task{"mhfu_ovl_game_task", 0, 0, {}, {}, probe - 16, probe + 32, 1, patches};
+    const Program unpatched{"mhfu_ovl_game_task", 0, 0, {}, {}, probe - 16, probe + 32, 2};
+    rt.add_overlay(task);
+    rt.add_overlay(unpatched);
+    MHF_CHECK(poison_register(rt) == 0);
+    MHF_CHECK(rt.activate_overlay(unpatched.overlay_id) && poison_register(rt) == 0);
+    MHF_CHECK(rt.activate_overlay(task.overlay_id));
+    m.store32(probe + 8, 0xA6620000u | 0x2e4u); // sh v0, 0x2E4(s3)
+    MHF_CHECK(poison_register(rt) == 19);
+    m.store32(probe + 8, 0xA6620000u | 0x2e6u); // another field
+    MHF_CHECK(poison_register(rt) == 0);
+    m.store32(probe + 8, 0xA6620000u | 0x2e4u);
+
+    register_module_poison_hooks(rt);
+    const auto pre = rt.find_hook("mh_poison_before");
+    const auto post = rt.find_hook("mh_poison_after");
+    MHF_CHECK(pre && post);
+    if (!pre || !post) return;
+    constexpr auto sys = 0x09080000u;
+    m.store32(*map::mh_game_sys, sys);
+    m.store16(sys + 0x6af0e, 3);
+    m.store32(*map::mh_damage_monsters, a);
+    m.store16(a + 0x29a, 3);
+    m.store16(a + 0x41e, 800);
+    m.store16(a + 0x522, 4);
+    m.store32(a + 0x208, std::bit_cast<unsigned>(-500.f));
+    const auto cam = *map::mh_damage_camera;
+    for (auto k : {0u, 5u, 10u, 15u}) m.store32(cam + 0xb80 + 4*k, std::bit_cast<unsigned>(1.f));
+    m.store32(cam + 0xc00, std::bit_cast<unsigned>(1.f));
+    m.store32(cam + 0xc14, std::bit_cast<unsigned>(1.7f));
+    m.store32(cam + 0xc2c, std::bit_cast<unsigned>(-1.f));
+    Hud &hud = rt.state<Hud>();
+    hud.enabled = true;
+    hud.adjust(&Tuning::only_mine, 0);
+    Context c{};
+    c.gpr[19] = a;
+    c.gpr[29] = 0x09f00000;
+    m.store16(a + 0x2e4, 500);
+    pre(rt, c);
+    m.store16(a + 0x2e4, 480);
+    post(rt, c);
+    std::vector<Sprite> out;
+    hud.track_poison(m);
+    hud.append(out, m, rt.now_us(), cam, 1.8f, MHF_FONT_DIR);
+    MHF_CHECK(out.size() == 2);
 }
 
 void presentation_checks() {
@@ -478,8 +701,11 @@ void presentation_checks() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (!choose_disc(argc, argv)) return 2;
     dispatch_checks();
+    poison_checks();
+    module_poison_checks();
     presentation_checks();
     modern_spacing_checks();
     match_checks();

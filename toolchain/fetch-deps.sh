@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Fetches third_party/ (toolchain/THIRD_PARTY.md): each repository at its pinned commit, with this project's changes on
 # top (toolchain/patches/). What is there already is checked and left alone.
-#   toolchain/fetch-deps.sh
+#   toolchain/fetch-deps.sh         all of it
+#   toolchain/fetch-deps.sh sdk     only what the PS5 SDK is made from (enough for a game module)
 set -euo pipefail
+[[ $# == 0 || "$*" == sdk ]] || { echo "usage: toolchain/fetch-deps.sh [sdk]" >&2; exit 1; }
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; TP="$ROOT/third_party"; mkdir -p "$TP"
 MESA=01d70579b8d410d6a482e36c6f184798ae4c83ad
 VULKAN=27f6d6174891abf027ecb41cf44dfa91720ad215
@@ -28,9 +30,10 @@ fetch() { # <folder> <url> <commit to check out> [more commits]
   fi
 }
 rm -rf "$TP"/*.part # half fetched before
-fetch PS5_Mesa https://github.com/mpereiraesaa/PS5_Mesa "$MESA"
+[[ "${1:-}" == sdk ]] || fetch PS5_Mesa https://github.com/mpereiraesaa/PS5_Mesa "$MESA"
 fetch PS5_Vulkan https://github.com/mpereiraesaa/PS5_Vulkan "$VULKAN"
 fetch PS5_PayloadSDK https://github.com/mihawk-99/PS5_PayloadSDK "$SDK" "$SDK_BUILT"
+if [[ "${1:-}" == sdk ]]; then echo "the PS5 SDK's sources are complete"; exit 0; fi
 fetch RUFFLE5 https://github.com/TheUnwelcomed/RUFFLE5 "$KIT"
 
 # Our change to Mesa as one commit; its dates and names are fixed, so everybody gets the same commit.

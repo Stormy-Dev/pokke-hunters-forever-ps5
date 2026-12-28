@@ -4,7 +4,7 @@
 // here; the menu's switch turns the pack off and on again. A second pack, as MHForever's built-in textures, replaces
 // another. A page of text with two glyphs the runtime noted is drawn at eight times its size (the glyphs from their
 // coverage, not from the game's texels), and drawn again where the game's page changed. The targets are read back into
-// VRAM (MHF_GL_READBACK, MHF_VK_READBACK). No game data: every texture and image is made here. Runs off screen in CI
+// VRAM (MHF_GL_READBACK, MHF_VK_READBACK). With Vulkan also the enhanced fires where a pack replaces the flames. No game data: every texture and image is made here. Runs off screen in CI
 // (SDL's offscreen video driver, Mesa's llvmpipe and lavapipe); exits with code 77 (CTest SKIP_RETURN_CODE) only when
 // there is no OpenGL 3.3 or no Vulkan.
 
@@ -18,6 +18,7 @@
 
 #include <SDL3/SDL.h>
 #else
+#include "fire.hpp"
 #include "host/sdl_host.hpp"
 #include "vk_backend.hpp"
 #endif
@@ -52,6 +53,7 @@ constexpr std::uint32_t kTexture = 0x08200000u; // a 16x16 8888 texture
 constexpr std::uint32_t kOther = 0x08201000u;   // another, for the built-in pack
 constexpr std::uint32_t kPage = 0x08202000u;    // a 32x16 4-bit page of text
 constexpr std::uint32_t kClut = 0x08203000u;    // its palette
+constexpr std::uint32_t kTall = 0x08210000u;    // a 16x512 8888 texture, drawn down to row 256
 constexpr std::uint32_t kRed = 0xFF0000FFu, kGreen = 0xFF00FF00u, kBlue = 0xFFFF0000u, kYellow = 0xFF00FFFFu;
 constexpr std::uint32_t kBlack = 0xFF000000u, kGrey = 0xFF404040u, kWhite = 0xFFFFFFFFu;
 
@@ -111,6 +113,55 @@ public:
         backend_.draw_started(info);
         backend_.sprite(ge_, vertex(x1, y1, 0.0f, 0.0f), vertex(x2, y2, u2, v2));
     }
+    // Black everywhere, and the depth 0: the farthest, as the game has it.
+    void clear() {
+        const std::uint32_t words[] = {
+            0x9Cu << 24u, (0x9Du << 24u) | 512u, (0xD2u << 24u) | 3u, 0xD4u << 24u, (0xD5u << 24u) | 479u | (271u << 10u),
+            (0x12u << 24u) | (1u << 23u), (0xD3u << 24u) | 1u | 0x700u, 0x0Cu << 24u,
+        };
+        run(words, sizeof words);
+        DrawInfo info;
+        info.through = info.clear = true;
+        backend_.draw_started(info);
+        Vertex a = vertex(0, 0, 0, 0), b = vertex(480, 272, 0, 0);
+        for (Vertex *v : {&a, &b}) v->r = v->g = v->b = v->a = 0.0f;
+        backend_.sprite(ge_, a, b);
+        backend_.flush();
+        const std::uint32_t after[] = {0xD3u << 24u, 0x0Cu << 24u};
+        run(after, sizeof after);
+    }
+    // The first of 4 x 4 pictures of `texture` on an upright sheet in 3D, 500 from the eye, from 100,100 to 200,200 on the
+    // screen, added as light.
+    void fire_sheet(const Texture &texture) {
+        state(texture);
+        const std::uint32_t words[] = {
+            0x12u << 24u,                // not through mode
+            (0x21u << 24u) | 1u,         // blended:
+            (0xDFu << 24u) | 0x0A2u,     // source alpha, and all of what is there
+            (0xE1u << 24u) | 0xFFFFFFu,
+            (0xC9u << 24u) | 0x100u,     // times the colour, with its alpha
+            0x0Cu << 24u,
+        };
+        run(words, sizeof words);
+        DrawInfo info;
+        info.world = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -500};
+        info.view = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+        info.projection[0] = 1.5f, info.projection[5] = 2.6f, info.projection[10] = -1.02f, info.projection[11] = -1.0f, info.projection[14] = -40.0f;
+        info.viewport = {240.0f, -136.0f, -32000.0f, 2048.0f, 2048.0f, 32000.0f, 2048.0f - 240.0f, 2048.0f - 136.0f};
+        backend_.draw_started(info);
+        const auto corner = [](float x, float y, float u, float v) {
+            Vertex c = vertex(x, y, u, v);
+            c.z = 1920.0f;
+            c.w = 1.0f / 500.0f;
+            return c;
+        };
+        const Vertex a = corner(100, 100, 0, 0), b = corner(200, 100, 0.25f, 0), c = corner(100, 200, 0, 0.25f), d = corner(200, 200, 0.25f, 0.25f);
+        backend_.triangle(ge_, a, b, c);
+        backend_.triangle(ge_, b, d, c);
+        const std::uint32_t after[] = {0x21u << 24u, 0x0Cu << 24u}; // not blended
+        backend_.flush();
+        run(after, sizeof after);
+    }
     [[nodiscard]] std::uint32_t vram(std::uint32_t x, std::uint32_t y) const {
         std::uint32_t c = 0;
         std::memcpy(&c, memory_.raw_pointer(psprecomp::GuestMemory::kVramPhysicalBase + (y * 512u + x) * 4u, 4), 4);
@@ -118,6 +169,11 @@ public:
     }
 
 private:
+    void run(const std::uint32_t *words, std::size_t bytes) {
+        std::memcpy(memory_.raw_pointer(kList, static_cast<std::uint32_t>(bytes)), words, bytes);
+        ge_.run(kList, 0, {});
+    }
+
     psprecomp::GuestMemory &memory_;
     mhf::psp::gpu::Ge ge_;
     mhf::psp::gpu::Backend &backend_;
@@ -129,9 +185,9 @@ void fill(psprecomp::GuestMemory &memory, std::uint32_t address, std::uint32_t w
 }
 
 // A pack in `folder` whose textures.ini names `image` (a size x size PNG of `colour`) for the 16x16 8888 texture at
-// `address`, keyed as the renderer keys it (the quick hash).
+// `address`, keyed as the renderer keys it (the quick hash). `tall`: also one for the 16x512 texture, down to row 256.
 void make_pack(psprecomp::GuestMemory &memory, const fs::path &folder, std::uint32_t address, std::uint32_t size,
-               std::uint32_t colour) {
+               std::uint32_t colour, bool tall = false) {
     fs::create_directories(folder);
     textures::TextureFacts facts;
     facts.address = address;
@@ -147,6 +203,18 @@ void make_pack(psprecomp::GuestMemory &memory, const fs::path &folder, std::uint
                                                              << textures::format_key(key) << " = replacement.png\n";
     const std::vector<std::uint32_t> pixels(std::size_t(size) * size, colour);
     MHF_CHECK(textures::write_png(folder / "replacement.png", size, size, pixels.data()));
+    if (!tall) return;
+    // Only its upper half is replaced, a texture in itself to the key.
+    facts.address = kTall;
+    facts.height = 256;
+    facts.dimension = 4u | (9u << 8u); // the texture's own size
+    MHF_CHECK(textures::Pack::keys_only()->key_of(facts, reader, key, covered_w, covered_h));
+    char range[64];
+    std::snprintf(range, sizeof range, "0x%08X,16,512 = 16,256\n", static_cast<unsigned>(kTall));
+    std::ofstream(folder / "textures.ini", std::ios::binary | std::ios::app) << textures::format_key(key) << " = tall.png\n\n[hashranges]\n" << range;
+    // Large, so that it is not there at once.
+    const std::vector<std::uint32_t> large(2048u * 2048u, colour);
+    MHF_CHECK(textures::write_png(folder / "tall.png", 2048, 2048, large.data()));
 }
 
 using MakeBackend = std::function<std::unique_ptr<mhf::psp::gpu::Backend>(psprecomp::GuestMemory &, mhf::psp::LiveSettings &)>;
@@ -156,7 +224,9 @@ int exercise(const MakeBackend &make_backend, const fs::path &scratch) {
     psprecomp::GuestMemory memory(32u * 1024u * 1024u);
     fill(memory, kTexture, 16u * 16u, kRed);
     fill(memory, kOther, 16u * 16u, kBlue);
-    make_pack(memory, scratch / "pack", kTexture, 64, kGreen);
+    fill(memory, kTall, 16u * 256u, kRed);
+    fill(memory, kTall + 16u * 256u * 4u, 16u * 256u, kBlue); // what no draw shows
+    make_pack(memory, scratch / "pack", kTexture, 64, kGreen, true);
     make_pack(memory, scratch / "builtin", kOther, 32, kYellow);
     // The page: every texel 1 (grey), the palette black, grey, ..., white; two glyphs side by side, each covering its
     // half at eight times the size (as the runtime notes them when the game draws text).
@@ -242,10 +312,111 @@ int exercise(const MakeBackend &make_backend, const fs::path &scratch) {
     MHF_CHECK(until([&] { return scene.vram(132, 132) == kGreen && scene.vram(204, 104) == kGreen; }));
     live.texture_pack_anisotropy = 4;
     MHF_CHECK(until([&] { return scene.vram(204, 104) == kGreen; }));
+
+    // An image for the upper half of a texture: until it is there, the game's own upper half is drawn, not all of the texture.
+    bool below = false, own = false;
+    MHF_CHECK(until([&] {
+        scene.state({kTall, 3, 4, 9, 16});
+        scene.sprite(400, 0, 416, 256, 16, 256);
+        backend->flush();
+        const std::uint32_t c = scene.vram(408, 200);
+        backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+        below = below || c == kBlue;
+        own = own || c == kRed;
+        return c == kGreen;
+    }));
+    MHF_CHECK(!below);
+    std::printf("the game's own drawn first: %s\n", own ? "yes" : "no");
     backend.reset();
     font_glyphs::forget(memory);
     return mhf::test::finish(kSuite);
 }
+
+#if !defined(MHF_TEST_OPENGL)
+
+// The enhanced fires with a pack that replaces the game's flames and candles (found by the texels alone, as packs do it): at
+// Original the pack's are drawn, at Enhanced the flame worked out by the renderer, never the pack's, and the pack's candles blended.
+void exercise_fire(const MakeBackend &make_backend, const fs::path &scratch) {
+    using namespace mhf::psp;
+    constexpr std::uint32_t kFire = 0x08204000u, kDark = 0x08205000u; // a 32x32 4-bit texture, a black 16x16 8888 one
+    psprecomp::GuestMemory memory(32u * 1024u * 1024u);
+    fill(memory, kFire, 32u * 32u / 8u, 0x11111111u);
+    fill(memory, kDark, 16u * 16u, kBlack);
+    std::uint32_t palette[16];
+    for (std::uint32_t &c : palette) c = kGrey;
+    std::memcpy(memory.raw_pointer(kClut, sizeof palette), palette, sizeof palette);
+    {
+        fs::create_directories(scratch / "fire");
+        textures::TextureFacts facts;
+        facts.address = kFire;
+        facts.buffer_width = 32;
+        facts.format = 4;
+        facts.width = facts.height = 32;
+        facts.dimension = 5u | (5u << 8u);
+        facts.clut_format_word = (0xC5u << 24u) | 3u | (0xFFu << 8u);
+        facts.clut = reinterpret_cast<const std::uint8_t *>(palette);
+        facts.clut_last_bytes = facts.clut_max_bytes = sizeof palette;
+        textures::Key key;
+        std::uint32_t covered_w = 0, covered_h = 0;
+        const auto reader = [&memory](std::uint32_t at, std::uint32_t bytes) -> const std::uint8_t * { return memory.raw_pointer(at, bytes); };
+        MHF_CHECK(textures::Pack::keys_only()->key_of(facts, reader, key, covered_w, covered_h));
+        std::ofstream(scratch / "fire" / "textures.ini", std::ios::binary) << "[options]\nversion = 1\nhash = quick\n\n[hashes]\n0000000000000000"
+                                                                           << textures::format_key(key).substr(16) << " = fire.png\n";
+        const std::vector<std::uint32_t> pixels(64u * 64u, kGreen);
+        MHF_CHECK(textures::write_png(scratch / "fire" / "fire.png", 64, 64, pixels.data()));
+    }
+    const std::vector<std::uint32_t> shown(32u * 32u, kGrey); // what the game's texture shows
+
+    for (const fire::Kind kind : {fire::Kind::Flames, fire::Kind::Candles}) {
+        fire::stand_in = {fire::picture_hash(shown), kind};
+        LiveSettings live;
+        live.texture_pack_folder = textures::utf8(scratch / "fire");
+        auto backend = make_backend(memory, live);
+        MHF_CHECK(backend != nullptr);
+        if (!backend) return;
+        Scene scene(memory, *backend);
+        const Texture dark{kDark, 3, 4, 4, 16}, burning{kFire, 4, 5, 5, 32};
+        // A flip: black and the depth the farthest, the fire's sheet in 3D (100 to 200 each way, 500 from the eye), and a little 2D over it.
+        const auto flip = [&] {
+            scene.clear();
+            scene.fire_sheet(burning);
+            scene.state(dark);
+            scene.sprite(470, 2, 474, 6, 16, 16);
+            backend->flush();
+            backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+        };
+        const auto count = [&](const std::function<bool(int, int, int)> &is) {
+            int n = 0;
+            for (std::uint32_t y = 102; y < 198; ++y) {
+                for (std::uint32_t x = 102; x < 198; ++x) {
+                    const std::uint32_t c = scene.vram(x, y);
+                    if (is(static_cast<int>(c & 0xFFu), static_cast<int>(c >> 8u & 0xFFu), static_cast<int>(c >> 16u & 0xFFu))) ++n;
+                }
+            }
+            return n;
+        };
+        const auto pack = [](int r, int g, int b) { return g > 100 && r < 8 && b < 8; };
+        const auto flame = [](int r, int g, int b) { return r > 60 && r > g && g >= b; };
+        constexpr int kAll = 96 * 96;
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do {
+            flip();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } while (count(pack) != kAll && std::chrono::steady_clock::now() < give_up);
+        MHF_CHECK(count(pack) == kAll); // Original: the pack's
+        live.fire = true;
+        for (int i = 0; i < 3; ++i) flip();
+        std::printf("enhanced: %d of the pack's, %d of the flame's of %d pixels\n", count(pack), count(flame), kAll);
+        if (kind == fire::Kind::Flames) MHF_CHECK(count(pack) == 0 && count(flame) > kAll / 20);
+        else MHF_CHECK(count(pack) == kAll);
+        live.fire = false;
+        for (int i = 0; i < 2; ++i) flip();
+        MHF_CHECK(count(pack) == kAll);
+    }
+    fire::stand_in = {};
+}
+
+#endif
 
 fs::path scratch_folder() {
     std::error_code ec;
@@ -322,9 +493,11 @@ int main() {
         return kSkipCode;
     }
     const fs::path scratch = scratch_folder();
-    const int result = exercise([&](psprecomp::GuestMemory &memory, mhf::psp::LiveSettings &live) {
+    const auto make = [&](psprecomp::GuestMemory &memory, mhf::psp::LiveSettings &live) {
         return mhf::psp::make_vulkan_backend(*context, nullptr, 1, memory, mhf::psp::TextureFilter::Auto, nullptr, &live);
-    }, scratch);
+    };
+    exercise_fire(make, scratch);
+    const int result = exercise(make, scratch);
     std::error_code ec;
     fs::remove_all(scratch, ec);
     return result;

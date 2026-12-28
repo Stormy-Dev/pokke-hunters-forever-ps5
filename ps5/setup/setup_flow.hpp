@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+// From the player's files, wherever they are, to a game that can start: looks for the disc image and texture packs, asks
+// what only the player can decide, checks the disc and has its code made. MHForever's platforms/psp/setup does each of
+// these; this is their order, and what the setup screen shows meanwhile. No game data and no file name goes into the log.
+
+#include "setup_model.hpp"
+
+#include "disc.hpp"
+#include "places.hpp"
+#include "search.hpp"
+
+#include <chrono>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace mhf::ps5 {
+
+class SetupArtBox;
+
+// Makes the game's code from the checked disc. The one place that knows how; the setup only calls it.
+class GameCode {
+public:
+    virtual ~GameCode() = default;
+    // Whether the code in `folder` is this app's, whole, and made from this executable: then nothing has to be made.
+    [[nodiscard]] virtual bool ready(const std::string &disc_id, const std::filesystem::path &folder, const std::filesystem::path &executable) = 0;
+    // The steps make() reports, in their order. It is the one that calls extract_disc(), so extract is the first.
+    [[nodiscard]] virtual std::vector<SetupStep> steps() const = 0;
+    // On the work's thread, for every image that is not the one of the last start, also when ready() says yes: that does not read the
+    // image, so only this can tell whether its code overlays are the ones the code was made from. If so it keeps the code, and reports
+    // only the first step. The executable is already in `folder`. Whole or not at all: a file only gets its name once it is complete.
+    [[nodiscard]] virtual SetupError make(const std::filesystem::path &image, const psp::setup::PreparedDisc &disc, const std::filesystem::path &folder,
+                                          const psp::setup::Control &control) = 0;
+    // Whether make() makes the code itself, so that it can be thrown away and made again; forget() removes it, and only it.
+    [[nodiscard]] virtual bool can_be_made_again() const { return false; }
+    virtual void forget(const std::filesystem::path &) {}
+};
+
+struct SetupDrives {
+    std::vector<psp::setup::Drive> drives;
+    bool visible{true}; // false: the console shows this app no drives (ShadowMountPlus is missing or old)
+};
+
+struct SetupOptions {
+    std::filesystem::path data;         // the app's folder: games/<disc>/, textures/<disc>/, disc.txt, setup.txt (what was used last)
+    std::filesystem::path package_data; // files a store put into the app; may be empty
+    std::vector<std::string> discs;     // the releases this app plays
+    std::string asked;                  // a disc named for this run only ("ULES01213", "EU")
+    bool afresh{};                      // as if no disc had been set up yet (for tests on the console)
+    bool count_places{};                // log how much lies in each place the search goes through (takes as long again, and more)
+    std::function<SetupDrives()> drives;
+    std::function<void(const std::string &)> log;
+    std::chrono::milliseconds pause{2000}; // between two searches
+    // The disc's part, for tests without one.
+    std::function<SetupError(const std::filesystem::path &, psp::setup::PreparedDisc &, const psp::setup::Control &)> prepare = psp::setup::prepare_disc;
+};
+
+struct ReadyGame {
+    std::string disc;
+    std::filesystem::path image, folder, executable;
+    std::filesystem::path textures; // a folder or a ZIP file; empty: without a pack
+    bool textures_gone{};           // the chosen pack is not there now (its drive is not connected)
+    psp::setup::SetupErrorCode textures_problem = psp::setup::SetupErrorCode::none; // why the player's pack is not used
+};
+
+// The disc a text names, by its number or its region ("ules-01213", "EU"); empty for none of `discs`.
+[[nodiscard]] std::string named_disc(std::string_view text, const std::vector<std::string> &discs);
+
+class SetupFlow {
+public:
+    SetupFlow(SetupOptions options, GameCode &code);
+
+    // The usual start: the same disc image as last time, its code there, and nothing new to ask. Takes no screen.
+    [[nodiscard]] std::optional<ReadyGame> quick();
+    // Everything else, on a thread of its own with the screen on `model`. `choose`: ask again for the disc and the texture
+    // pack. False: the player closed the app.
+    [[nodiscard]] bool run(SetupModel &model, SetupArtBox &art, bool choose, ReadyGame &game);
+
+private:
+    enum class Outcome { done, again, stopped };
+    struct Chosen {
+        std::filesystem::path file;
+        std::string disc;
+        psp::setup::Medium medium = psp::setup::Medium::internal;
+        std::uint64_t size{};
+    };
+
+    [[nodiscard]] bool plays(const std::string &disc) const;
+    [[nodiscard]] std::string wanted() const; // by `asked`, else disc.txt
+    [[nodiscard]] psp::setup::Findings look(bool wide, const psp::setup::SearchLimits &limits, const std::atomic<bool> *stop,
+                                            psp::setup::Search::Clock::time_point now = psp::setup::Search::Clock::now());
+    [[nodiscard]] psp::setup::Findings first_look(bool choose, const std::atomic<bool> *stop);
+    void count_places(const std::atomic<bool> *stop) const;
+    [[nodiscard]] std::vector<psp::setup::PackHit> packs_for(const psp::setup::Findings &found, const std::string &disc) const;
+    [[nodiscard]] bool new_pack(const std::vector<psp::setup::PackHit> &packs, const std::string &disc) const;
+    // Why a pack for this disc cannot be used, when none can be.
+    [[nodiscard]] psp::setup::SetupErrorCode pack_problem(const psp::setup::Findings &found, const std::string &disc) const;
+    void take_pack(const std::string &disc, const psp::setup::Findings &found, ReadyGame &game);
+    [[nodiscard]] Outcome choose_disc(SetupModel &model, const psp::setup::Findings &found, bool choose, Chosen &chosen);
+    [[nodiscard]] Outcome choose_pack(SetupModel &model, const psp::setup::Findings &found, bool choose, const std::string &disc);
+    [[nodiscard]] Outcome copy_from_usb(SetupModel &model, Chosen &chosen);
+    [[nodiscard]] Outcome set_up(SetupModel &model, SetupArtBox &art, const Chosen &chosen);
+    [[nodiscard]] Outcome tell(SetupModel &model, const SetupError &error, const std::filesystem::path &file);
+    void show_what_is_missing(SetupModel &model, const psp::setup::Findings &found);
+    [[nodiscard]] bool wait(const SetupModel &model, std::chrono::milliseconds time) const; // false: stopped
+    [[nodiscard]] ReadyGame game_of(const Chosen &chosen, const psp::setup::Findings &found);
+    void log(const std::string &line) const;
+
+    SetupOptions options_;
+    GameCode &code_;
+    psp::setup::Search search_;
+    psp::setup::Remembered remembered_;
+    SetupDrives drives_;
+    std::set<std::filesystem::path> declined_, bad_; // of this run: not to be copied, and not the disc's
+    bool asked_disc_{};
+    std::string last_seen_;
+};
+
+} // namespace mhf::ps5

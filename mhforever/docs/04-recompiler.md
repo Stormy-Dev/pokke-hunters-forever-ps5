@@ -193,7 +193,8 @@ Original design notes:
   `mhf::psp::generated::<name>_region_data`, one `inline constexpr std::optional<std::uint32_t>` per `[data]` name
   that any region map next to the active one lists (`std::nullopt` where the active region does not map it). Host code
   names the entries directly: a misspelled name fails the build, and code for an entry only some releases map still
-  builds for all.
+  builds for all. For a program that plays several releases `emit_region_choice` writes the same header with every
+  disc's values (`docs/24-game-module.md`).
 - N64Recomp technique: compile patched functions into a library linked **before** the original output, so the linker prefers the
   patch. Useful to iterate without regenerating everything.
 

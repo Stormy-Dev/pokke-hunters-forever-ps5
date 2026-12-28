@@ -5,6 +5,7 @@
 #include "mhf/psp/runtime.hpp"
 
 #include "mhf/psp/host_threads.hpp"
+#include "mhf/psp/late_flips.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,14 +14,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <vector>
+#include <chrono>
 #include <filesystem>
 #include <span>
 #include <string>
 
 namespace mhf::psp::adhoc {
 class Adhocctl;
+}
+
+namespace mhf::psp {
+struct DataInstall; // data_install.hpp
 }
 
 namespace mhf::psp::hle {
@@ -50,6 +57,18 @@ inline void ret64(Context &ctx, std::uint64_t value) {
 // With mods on, the game's data install ("ULES01213DAT" on the memory stick) is as if it were not there: it holds copies
 // of the original files, which the game would read instead of the disc's.
 [[nodiscard]] bool hidden_by_mods(const Runtime &rt, const std::filesystem::path &memstick_path);
+// Whether this path on the memory stick is the data install's folder, or in it, and RuntimeOptions::data_install_from_disc
+// stands in for it: the real one is not to be touched then. `files` is null while the disc has not been read for it yet.
+// Reads nothing itself (savedata requests run on a thread of their own).
+struct ServedInstall {
+    bool here{};
+    const DataInstall *files{};
+};
+[[nodiscard]] ServedInstall data_install_at(Runtime &rt, const std::filesystem::path &memstick_path);
+// How long after a failed try the disc is asked again for its data install, doubled each time (a test waits less).
+inline std::chrono::milliseconds data_install_retry{2000};
+// How long a read of the disc waits for the image to come back before the game ends (a test waits less).
+inline std::chrono::milliseconds disc_patience{5000};
 // Sets the current directory used for relative PSP paths (IoFileMgr).
 void set_working_directory(Runtime &rt, const std::string &psp_path);
 [[nodiscard]] std::string working_directory(Runtime &rt);
@@ -66,6 +85,8 @@ void net_trace(const char *line);
 // `chosen` is the slot the player picked in the list dialog (list modes); without it the request's own selection
 // is used.
 std::uint32_t execute_savedata(Runtime &rt, std::uint32_t params, const std::optional<std::string> &chosen = {});
+// Waits until the request that is being carried out off the game thread (hle_utility.cpp), if any, is done.
+void finish_save(Runtime &rt);
 
 // What the savedata dialog should show before running a request (hle_utility.cpp draws it).
 struct SavedataSlot {
@@ -100,6 +121,7 @@ struct Perf {
     // Hitches: the last frame's host time and the game thread's CPU time then (a frame far longer than the game's own
     // pace is logged with how much of it the game's thread computed).
     std::uint64_t last_frame{}, last_frame_cpu{};
+    const std::unique_ptr<gpu::LateFlips> late = gpu::LateFlips::on() ? std::make_unique<gpu::LateFlips>() : nullptr; // MHF_LATE_FLIPS
 };
 [[nodiscard]] Perf &perf(Runtime &rt);
 

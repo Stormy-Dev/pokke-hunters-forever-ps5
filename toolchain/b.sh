@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Builds in the container. Usage: toolchain/b.sh base | image | radv | pc | pc-test | asan | asan-test | vk-validate | ps5-config | ps5 | host-test | ps5-pc-check | title <diag|…> | shell
+# Builds in the container. Usage: toolchain/b.sh base | image | radv | sdk | pc | pc-test | asan | asan-test | vk-validate | ps5-config | ps5 | host-test | ps5-pc-check | title <diag|…> | module <DISC_ID> | shell
 #   pc:      MHForever Linux reference build (linux-clang, no launcher) → mhforever/build/linux-clang
+#   title:   MHF_DISC=<DISC_ID> its release; MHF_MODULE=1 without recompiled code: the app translates the player's disc itself
+#            (with MHF_DISC for that release, without it for both)
+#   sdk:     the PS5 SDK alone, for `module` (radv makes it too)
 #   pc-test: ctest of that build, as it is: run pc first, it builds nothing itself
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; IMG="${MHF_IMG:-mhforever-ps5-build:3}"; BASE="${MHF_BASE_IMG:-mhforever-ps5-base:b0}"
@@ -23,6 +26,8 @@ case "${1:-}" in
           -e PS5_VULKAN_DIR=/work/third_party/PS5_Vulkan -e JOBS="${JOBS:-8}" -w /work/third_party/PS5_Vulkan "$BASE" bash -c '
           n=$(command -v ninja || echo "$HOME/.local/bin/ninja"); printf "#!/bin/sh\nexec %s -j%s \"\$@\"\n" "$n" "$JOBS" > /tmp/ninja && chmod +x /tmp/ninja && export NINJA=/tmp/ninja
           bash tools/setup-native-dependencies.sh && bash tools/build-radv.sh release' ;;
+  sdk) docker run --rm --security-opt label=disable --platform linux/amd64 -v "$TP":/work/third_party -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+         -w /work/third_party/PS5_Vulkan "$BASE" bash tools/setup-native-dependencies.sh ;;
   pc) run 'cmake --preset linux-clang -DMHF_BUILD_LAUNCHER=OFF && cmake --build build/linux-clang -j$JOBS' ;;
   pc-test) run 'cd build/linux-clang && SDL_VIDEO_DRIVER=offscreen ctest -j8 --output-on-failure -LE requires_game_data' ;;
   # The options file has its sum in its name: ninja links again when it changed.
@@ -43,15 +48,17 @@ case "${1:-}" in
   ps5) run 'cmake --build build/ps5 -j8 ${TARGETS:+--target $TARGETS} -- -k 0' ;;
   # (Two folders in there are written to: the title kit builds its converter once, radv-link.sh writes a symbol map.)
   title) mkdir -p "$TP/RUFFLE5/ps5-rust-title/host" "$TP/PS5_Vulkan/build"
-         docker run --rm --security-opt label=disable --platform linux/amd64 -v "$ROOT":/work -v "$TP":/om:ro -v "$TP/RUFFLE5/ps5-rust-title/host":/om/RUFFLE5/ps5-rust-title/host -v "$TP/PS5_Vulkan/build":/om/PS5_Vulkan/build -e PS5_VULKAN_DIR=/om/PS5_Vulkan -e MHF_CMAKE_ARGS -e MHF_DISC -e MHF_BUILD_ID \
+         docker run --rm --security-opt label=disable --platform linux/amd64 -v "$ROOT":/work -v "$TP":/om:ro -v "$TP/RUFFLE5/ps5-rust-title/host":/om/RUFFLE5/ps5-rust-title/host -v "$TP/PS5_Vulkan/build":/om/PS5_Vulkan/build -e PS5_VULKAN_DIR=/om/PS5_Vulkan -e MHF_CMAKE_ARGS -e MHF_DISC -e MHF_MODULE -e MHF_BUILD_ID -e MHF_LOG_HOST -e MHF_TITLE_ID \
           -e PS5_PAYLOAD_SDK=/om/PS5_Vulkan/.deps/native/ps5-payload-sdk -e LLVM_CONFIG=/usr/bin/llvm-config -e JOBS="${JOBS:-8}" -e PART \
           -w /work "$IMG" bash ps5/tools/build-title.sh "ps5/$2" ;;
+  # The player's game module, from mhforever/user_data/generated/<DISC_ID> → ps5/build-code-<DISC_ID>/mhfu-<DISC_ID>.so.
+  module) case "${2:-}" in ULUS10391|ULES01213) run "bash /work/ps5/tools/build-module.sh $2" ;; *) echo "usage: toolchain/b.sh module <ULUS10391|ULES01213>" >&2; exit 1 ;; esac ;;
   host-test) run 'mkdir -p /work/build/host-test && cd /work/build/host-test && clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-missing-field-initializers \
           -I/work/ps5/host -I/work/mhforever/core /work/ps5/host/tests/test_ps5_host_parts.cpp /work/ps5/host/pad_map.cpp /work/ps5/host/pad_seats.cpp \
           /work/ps5/host/audio_queue.cpp /work/ps5/host/vk_presenter.cpp /work/ps5/host/frame_pump.cpp -lvulkan -o test_ps5_host_parts && VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) ./test_ps5_host_parts' ;;
   ps5-pc-check) run 'cmake -G Ninja -S /work/ps5 -B /work/build/pc-check -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ && cmake --build /work/build/pc-check -j$JOBS && cd /work/build/pc-check && VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) ctest --output-on-failure' ;;
   shell) docker run --rm --security-opt label=disable -it --platform linux/amd64 -v "$ROOT":/work -v "$TP":/om:ro -w /work/mhforever "$IMG" bash ;;
-  *) sed -n 2,5p "$0"; exit 1 ;;
+  *) sed -n 2,8p "$0"; exit 1 ;;
 esac
 exit
 }

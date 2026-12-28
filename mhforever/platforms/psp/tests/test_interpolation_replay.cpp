@@ -393,6 +393,21 @@ int main() {
             }
             replay.place_at(1.0f);
             if (replay.placed(0).size() == 27) MHF_CHECK(near(replay.placed(0)[24].x, 240.0f + 9.0f / 100.0f * 240.0f, 0.05f));
+            // A wall beside the camera with one corner low and close to the eye (the one of test_ge_vertices.cpp): left out
+            // whole in the PSP's space, kept in a wide picture's, and clipped as ever once the corner is behind the near plane.
+            for (const float close : {2.0f, 0.5f}) {
+                std::vector<RawTriangle> walled = second;
+                const float corners[3][3] = {{-2.0f, -50.0f, -close}, {-40.0f, 40.0f, -100.0f}, {30.0f, -10.0f, -100.0f}};
+                for (int i = 0; i < 3; ++i) std::copy(corners[i], corners[i] + 3, walled[0].v[i].world);
+                const std::vector<Batch> wall = {{{false}, true, walled}};
+                for (const float times : {1.0f, 4.0f}) {
+                    replay.guard_band = gpu::wider_band(times);
+                    replay.prepare(views_of(wall), views_of(before));
+                    replay.place_at(1.0f);
+                    MHF_CHECK(replay.placed(0).size() == (close < 1.0f ? 30u : times > 1.0f ? 27u : 24u));
+                }
+            }
+            replay.guard_band = {};
             // A third flip where everything jumped far: a cut, not blended.
             (void)record_flip(replay, 10.0f, 5000.0f);
             replay.match(0);

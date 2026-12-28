@@ -8,6 +8,7 @@ add_library(mhf_psp_runtime STATIC
     src/adhocctl.cpp
     src/dns_lookup.cpp
     src/code_mods.cpp
+    src/data_install.cpp
     src/fiber.cpp
     src/frame_dump.cpp
     src/hle_display.cpp

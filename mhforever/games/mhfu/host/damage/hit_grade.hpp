@@ -16,7 +16,8 @@ using psp::damage_display::Clock;
 using psp::damage_display::Grade;
 using psp::damage_display::Zone;
 using psp::damage_display::Roll;
-inline constexpr auto hit_return = psp::generated::mhfu_region_data::mh_damage_hit_return.value_or(0);
+// Where the combat call returns to; 0 when the release does not map it.
+inline std::uint32_t hit_return() { return psp::generated::mhfu_region_data::mh_damage_hit_return.value_or(0); }
 inline constexpr Clock max_delay = 250'000;
 inline Grade classify(float hz, unsigned flags) {
     const auto zone = !std::isfinite(hz) || hz < 0.f || hz > 4.f ? Zone::unknown
@@ -81,7 +82,7 @@ class Pending {
 public:
     void clear() { live_ = {}; }
     void read(const Memory &m, const psp::Context &c, Clock now, std::uint32_t local = 0) {
-        if (!hit_return || c.gpr[31] != hit_return) return;
+        if (!hit_return() || c.gpr[31] != hit_return()) return;
         const auto target = c.gpr[19], attack = c.gpr[21], box = c.gpr[18];
         const int total = static_cast<std::int16_t>(c.gpr[17] & 0xFFFFu);
         const bool args_ok = c.gpr[4] == attack && c.gpr[5] == 0x20u;

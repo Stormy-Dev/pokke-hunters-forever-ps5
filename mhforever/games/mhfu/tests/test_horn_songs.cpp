@@ -4,12 +4,14 @@
 #include "horn_songs.hpp"
 
 #include "check.hpp"
+#include "choose_disc.hpp"
 
 #include <vector>
 
 using namespace mhf::mhfu;
 
-int main() {
+int main(int argc, char **argv) {
+    if (!choose_disc(argc, argv)) return 2;
     // Playing order is the reverse of the stored order; "not" bytes and the zeros after the first note are not notes.
     MHF_CHECK((song_notes_in_order({4, 6, 0, 0}) == std::vector<std::uint8_t>{6, 4}));
     MHF_CHECK((song_notes_in_order({3, 3, 0x83, 0}) == std::vector<std::uint8_t>{3, 3}));

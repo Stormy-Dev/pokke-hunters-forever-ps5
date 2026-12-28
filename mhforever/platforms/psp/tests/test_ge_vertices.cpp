@@ -18,6 +18,9 @@ namespace {
 
 struct Recorder final : gpu::Backend {
     std::vector<float> got;
+    gpu::GuardBand band;
+    std::size_t places[3]{}; // the corners' places seen
+    [[nodiscard]] gpu::GuardBand guard_band() const override { return band; }
     void add(const gpu::Vertex &v) {
         got.insert(got.end(), {v.x, v.y, v.z, v.w, v.u, v.v, v.r, v.g, v.b, v.a, v.sr, v.sg, v.sb, v.fog, v.world[0], v.world[1],
                                v.world[2], v.has_world ? 1.0f : 0.0f, static_cast<float>(v.source & 0xFFFFFu)});
@@ -25,6 +28,16 @@ struct Recorder final : gpu::Backend {
     void mark(float what) { got.push_back(what); }
     void triangle(const gpu::Ge &, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) override { mark(1); add(a); add(b); add(c); }
     void triangle_unclipped(const gpu::Ge &, const gpu::Vertex &a, const gpu::Vertex &b, const gpu::Vertex &c) override { mark(2); add(a); add(b); add(c); }
+    // Where the corners land, as a backend that takes a whole command gets them; the triangles then follow one by one.
+    bool triangles(gpu::Ge &, const gpu::Vertex *, const gpu::ScreenPoint *points, const std::uint32_t *corners, std::size_t count) override {
+        mark(4);
+        for (std::size_t i = 0; i < 3u * count; ++i) {
+            const gpu::ScreenPoint &p = points[corners[i]];
+            got.insert(got.end(), {p.x, p.y, p.z, p.inv_w, static_cast<float>(p.place)});
+            ++places[p.place];
+        }
+        return false;
+    }
     void sprite(const gpu::Ge &, const gpu::Vertex &a, const gpu::Vertex &b) override { mark(3); add(a); add(b); }
     void block_transfer(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
                         std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) override {}
@@ -33,6 +46,68 @@ struct Recorder final : gpu::Backend {
 };
 
 constexpr std::uint32_t kList = 0x08800000u, kVertices = 0x08900000u, kIndices = 0x08980000u;
+
+// A wall beside the camera, one corner low and close to the eye: how many triangles reach the screen. The same corners are
+// in test_interpolation_replay.cpp (near plane at depth 1, the picture 480x272 around the middle of the space).
+std::size_t wall_drawn(psprecomp::GuestMemory &memory, gpu::GuardBand band, bool one_by_one, float close) {
+    const float corners[3][3] = {{-2.0f, -50.0f, -close}, {-40.0f, 40.0f, -100.0f}, {30.0f, -10.0f, -100.0f}};
+    for (std::uint32_t i = 0; i < 9; ++i) memory.store32(kVertices + i * 4u, std::bit_cast<std::uint32_t>(corners[i / 3u][i % 3u]));
+    std::uint32_t pc = kList;
+    const auto put = [&](std::uint32_t command, std::uint32_t data) {
+        memory.store32(pc, (command << 24u) | (data & 0xFFFFFFu));
+        pc += 4u;
+    };
+    const auto put_float = [&](std::uint32_t command, float v) { put(command, std::bit_cast<std::uint32_t>(v) >> 8u); };
+    for (const std::uint32_t command : {0x3Au, 0x3Cu}) { // world and view: as it is
+        put(command, 0);
+        for (unsigned i = 0; i < 12; ++i) put_float(command + 1u, i == 0 || i == 4 || i == 8 ? 1.0f : 0.0f);
+    }
+    put(0x3E, 0);
+    for (const float v : {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, -1.0f, 0.0f, 0.0f, -2.0f, 0.0f}) put_float(0x3F, v);
+    put_float(0x42, 240.0f);
+    put_float(0x43, -136.0f);
+    put_float(0x44, 32767.0f);
+    put_float(0x45, 2048.0f);
+    put_float(0x46, 2048.0f);
+    put_float(0x47, 32767.0f);
+    put(0x4C, (2048u - 240u) << 4u);
+    put(0x4D, (2048u - 136u) << 4u);
+    put(0x12, 3u << 7u); // positions alone, as floats
+    put(0x10, (kVertices >> 8u) & 0xFF0000u);
+    put(0x01, kVertices & 0xFFFFFFu);
+    put(0x04, (3u << 16u) | 3u);
+    put(0x0F, 0);
+    put(0x0C, 0);
+    struct Count final : gpu::Backend {
+        gpu::GuardBand band;
+        std::size_t drawn = 0;
+        [[nodiscard]] gpu::GuardBand guard_band() const override { return band; }
+        void triangle(const gpu::Ge &, const gpu::Vertex &, const gpu::Vertex &, const gpu::Vertex &) override { ++drawn; }
+        void sprite(const gpu::Ge &, const gpu::Vertex &, const gpu::Vertex &) override {}
+        void block_transfer(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                            std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) override {}
+        void flush() override {}
+        void present(std::uint32_t, std::uint32_t, std::uint32_t) override {}
+        // As the Vulkan renderer: by the corners' places.
+        bool whole = false;
+        bool triangles(gpu::Ge &ge, const gpu::Vertex *v, const gpu::ScreenPoint *points, const std::uint32_t *c, std::size_t count) override {
+            if (!whole) return false;
+            for (std::size_t k = 0; k < count; ++k, c += 3) {
+                const auto place = points[c[0]].place | points[c[1]].place | points[c[2]].place;
+                if (place == gpu::ScreenPoint::Held) ++drawn;
+                else if ((place & gpu::ScreenPoint::Outside) == 0) ge.clip_triangle(v[c[0]], v[c[1]], v[c[2]]);
+            }
+            return true;
+        }
+    } count;
+    count.band = band;
+    count.whole = !one_by_one;
+    gpu::Ge ge(memory);
+    ge.set_backend(&count);
+    ge.set_reference_vertices(one_by_one);
+    (void)ge.run(kList, 0, [](bool, std::uint32_t) {});
+    return count.drawn;
+}
 
 bool same(const std::vector<float> &a, const std::vector<float> &b) {
     if (a.size() != b.size()) return false;
@@ -134,6 +209,7 @@ int main() {
         put(0x0F, 0);
         put(0x0C, 0);
 
+        plain.band = fast.band = below(2) == 0 ? gpu::GuardBand{} : gpu::wider_band(4.0f);
         plain.got.clear();
         fast.got.clear();
         (void)plain_ge.run(kList, 0, [](bool, std::uint32_t) {});
@@ -143,9 +219,28 @@ int main() {
             MHF_CHECK(false);
         }
         compared += plain.got.size();
-        clipped_draws += !plain.got.empty() && plain.got.front() == 2.0f ? 1u : 0u;
+        clipped_draws += !plain.got.empty() && plain.got.front() == 4.0f ? 1u : 0u;
     }
     std::printf("%zu values compared, %zu 3D draws\n", compared, clipped_draws);
     MHF_CHECK(compared > 1'000'000u && clipped_draws > 500u);
-    return 0;
+    for (const std::size_t seen : fast.places) MHF_CHECK(seen > 1000u);
+
+    // The guard band: the PSP leaves a triangle out whole for a corner outside its space, a wide picture keeps it.
+    MHF_CHECK(gpu::guard_band_for(1.0f) == gpu::GuardBand{});
+    MHF_CHECK(gpu::guard_band_for((16.0f / 9.0f) / (480.0f / 272.0f)) == gpu::GuardBand{}); // near enough the PSP's shape
+    MHF_CHECK(gpu::guard_band_for(2.0f) == gpu::wider_band(16.0f));
+    MHF_CHECK(gpu::wider_band(1.0f) == gpu::GuardBand{});
+    for (const bool one_by_one : {false, true}) {
+        MHF_CHECK(wall_drawn(memory, {}, one_by_one, 2.0f) == 0);
+        MHF_CHECK(wall_drawn(memory, gpu::wider_band(4.0f), one_by_one, 2.0f) == 1);
+        // Behind the near plane the same corner is clipped: drawn either way.
+        MHF_CHECK(wall_drawn(memory, {}, one_by_one, 0.5f) == 2);
+        MHF_CHECK(wall_drawn(memory, gpu::wider_band(4.0f), one_by_one, 0.5f) == 2);
+    }
+    // What the count of MHF_GUARD_BAND_LOG goes by: the wall belongs in the picture, one off to the side does not.
+    MHF_CHECK(gpu::area_in_picture({{{-2.0f, -50.0f, 0.0f, 2.0f}, {-40.0f, 40.0f, 98.0f, 100.0f}, {30.0f, -10.0f, 98.0f, 100.0f}}}) > 1000.0f);
+    MHF_CHECK(gpu::area_in_picture({{{-20.0f, -50.0f, 0.0f, 2.0f}, {-400.0f, 40.0f, 98.0f, 100.0f}, {-300.0f, -10.0f, 98.0f, 100.0f}}}) == 0.0f);
+    // The whole picture: 480 by 272, half of it a triangle.
+    MHF_CHECK(std::abs(gpu::area_in_picture({{{-1.0f, -1.0f, 0.0f, 1.0f}, {1.0f, -1.0f, 0.0f, 1.0f}, {-1.0f, 1.0f, 0.0f, 1.0f}}}) - 65280.0f) < 1.0f);
+    return mhf::test::finish("psp_ge_vertices");
 }

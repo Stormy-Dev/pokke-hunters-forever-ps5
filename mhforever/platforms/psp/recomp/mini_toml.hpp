@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <istream>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -28,9 +29,8 @@ inline std::string trim(const std::string &s) {
     return s.substr(b, e - b + 1);
 }
 
-inline Document parse_file(const std::filesystem::path &path) {
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("cannot open " + path.string());
+// `source`: what an error calls the text.
+inline Document parse(std::istream &in, const std::string &source) {
     Document doc;
     Table *current = &doc.tables[""];
     std::string line;
@@ -59,13 +59,19 @@ inline Document parse_file(const std::filesystem::path &path) {
         }
         const auto eq = line.find('=');
         if (eq == std::string::npos) {
-            throw std::runtime_error(path.string() + ":" + std::to_string(number) + ": expected key = value");
+            throw std::runtime_error(source + ":" + std::to_string(number) + ": expected key = value");
         }
         std::string value = trim(line.substr(eq + 1));
         if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
         (*current)[trim(line.substr(0, eq))] = value;
     }
     return doc;
+}
+
+inline Document parse_file(const std::filesystem::path &path) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("cannot open " + path.string());
+    return parse(in, path.string());
 }
 
 inline std::uint64_t to_integer(const std::string &text) {

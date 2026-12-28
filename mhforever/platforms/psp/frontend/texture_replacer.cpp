@@ -91,8 +91,12 @@ void Replacer::look_up(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, std:
     const auto memory = [&ge](std::uint32_t address, std::uint32_t size) { return ge.guest_bytes(address, size); };
     const Pack *from = nullptr;
     Match m;
-    if (pack_on && pack_ && pack_->key_of(texture_facts(ge, info, max_seen_v), memory, key, covered_w, covered_h)) {
-        m = pack_->find(key);
+    if (pack_on && pack_) {
+        m = pack_->match(texture_facts(ge, info, max_seen_v), memory, key);
+        if (m.covered_width != 0) {
+            covered_w = m.covered_width;
+            covered_h = m.covered_height;
+        }
         from = pack_.get();
     }
     // The textures MHForever ships, for one the player's pack leaves to the game. Their images are named apart from

@@ -94,6 +94,11 @@ void Frontend::set_shadow_zones(std::vector<std::string> names, std::vector<std:
     s.live.shadow_zone_textures = std::move(textures);
 }
 
+void Frontend::set_backdrops(std::vector<std::pair<std::uint64_t, Backdrop>> textures) {
+    const char *on = std::getenv("MHF_WIDE_BACKDROPS");
+    if (on == nullptr || on[0] != '0') session().live.backdrops = std::move(textures);
+}
+
 void Frontend::set_hud(int size) { session().live.hud_size = std::clamp(size, 50, 100); }
 
 void Frontend::set_widescreen(bool on) {
@@ -134,6 +139,8 @@ void Frontend::set_shadows(bool on, bool whole_map, int quality, int darkness, b
     s.shadows_known = true;
     s.shadows_offered = true;
 }
+
+void Frontend::set_fire(bool enhanced) { session().live.fire = enhanced; }
 
 void Frontend::set_song_spot(overlay::SongSpot spot) { session().song_spot = spot; }
 

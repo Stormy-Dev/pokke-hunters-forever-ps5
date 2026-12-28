@@ -16,6 +16,8 @@ inline constexpr float kWidestScene = 16.0f / 9.0f;
 // kGameNear (along the view) is cut away, and in the corners that is 1.45 times as far from the eye. A wider picture's corners
 // reach further to the sides (2.2 times at 32:9, half a screen of a split one), so they cut into a rock beside the camera and
 // showed what is behind it (seen 2026-12-26). This nearer plane has its corners as far from the eye as the PSP's.
+// Nearer also means that a wall's corner just in front of it lands further out on the screen, past the space the GE keeps
+// triangles in, and the whole triangle was gone for a picture or two: a wide picture has a larger space (gpu/guard_band.hpp).
 inline constexpr float kGameNear = 30.0f;
 inline float near_for(float aspect) {
     constexpr float kPsp = 480.0f / 272.0f;

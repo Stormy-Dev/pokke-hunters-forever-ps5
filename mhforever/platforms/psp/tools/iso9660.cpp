@@ -24,7 +24,7 @@ constexpr std::uint32_t kMaxDirectory = 4u << 20; // a hundred thousand files; a
 
 } // namespace
 
-IsoImage::IsoImage(const std::filesystem::path& path) : file_(path, std::ios::binary) {
+IsoImage::IsoImage(const std::filesystem::path& path) : path_(path), file_(path, std::ios::binary) {
     if (!file_) {
         throw std::runtime_error("cannot open image: " + path.string());
     }
@@ -37,6 +37,7 @@ IsoImage::IsoImage(const std::filesystem::path& path) : file_(path, std::ios::bi
     }
     const std::uint8_t* root = pvd.data() + 156;
     walk_directory(read_le32(root + 2), read_le32(root + 10), "", 0);
+    descriptor_ = pvd;
 
     entries_by_path_.reserve(entries_.size());
     for (std::size_t i = 0; i < entries_.size(); ++i) {
@@ -107,13 +108,33 @@ std::vector<std::uint8_t> IsoImage::read_bytes(std::uint64_t offset, std::size_t
         throw std::runtime_error("read past the end of the image");
     }
     std::vector<std::uint8_t> buffer(size);
-    file_.clear();
-    file_.seekg(static_cast<std::streamoff>(offset));
-    file_.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(size));
-    if (!file_) {
-        throw std::runtime_error("I/O error while reading the image");
+    if (!try_read(offset, buffer) && !(reopen() && try_read(offset, buffer))) {
+        throw ImageReadError("I/O error while reading the image");
     }
     return buffer;
+}
+
+bool IsoImage::try_read(std::uint64_t offset, std::vector<std::uint8_t>& buffer) {
+    file_.clear();
+    file_.seekg(static_cast<std::streamoff>(offset));
+    file_.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+    return static_cast<bool>(file_);
+}
+
+bool IsoImage::reopen() {
+    file_.close();
+    std::error_code ec;
+    if (descriptor_.empty() || std::filesystem::file_size(path_, ec) != image_size_ || ec) {
+        return false;
+    }
+    file_.clear();
+    file_.open(path_, std::ios::binary);
+    std::vector<std::uint8_t> descriptor(kSectorSize);
+    if (file_ && try_read(16ull * kSectorSize, descriptor) && descriptor == descriptor_) {
+        return true;
+    }
+    file_.close();
+    return false;
 }
 
 std::vector<std::uint8_t> IsoImage::read_file(const Entry& entry, std::uint64_t offset, std::size_t size) {

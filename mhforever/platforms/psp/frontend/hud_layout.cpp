@@ -241,6 +241,13 @@ void HudLayout::shown(std::uint32_t target) {
 }
 
 // HUD size and widescreen for the 2D batch about to be drawn: where it goes (see above).
+void HudLayout::log_draw(const Box &box, const Batch2d &batch, std::size_t vertices, const char *note, const char *what) const {
+    std::fprintf(stderr, "[hud] 2D layer=%u target=%06X tex=%s %gx%g verts=%zu box=(%.0f,%.0f)-(%.0f,%.0f) scissor=%u,%u-%u,%u blend=%u %s%s\n",
+                 static_cast<unsigned>(batch.layer), static_cast<unsigned>(batch.target), batch.textured ? "yes" : "no", batch.tex_width, batch.tex_height, vertices,
+                 box.x1, box.y1, box.x2, box.y2, batch.scissor1 & 0x3FFu, (batch.scissor1 >> 10u) & 0x3FFu,
+                 batch.scissor2 & 0x3FFu, (batch.scissor2 >> 10u) & 0x3FFu, batch.blend & 1u, note, what);
+}
+
 HudLayout::Placement HudLayout::place(const Box &box, const Batch2d &batch, int hud_size, std::size_t vertices, bool names) {
     const char *skip = nullptr;
     if (batch.clear) skip = "clear";
@@ -340,12 +347,7 @@ HudLayout::Placement HudLayout::place(const Box &box, const Batch2d &batch, int 
         corner_seen_ = corner_seen_ || hud_in_clock_corner(box);
     }
     if (log_flip_) {
-        std::fprintf(stderr, "[hud] 2D layer=%u target=%06X tex=%s %gx%g verts=%zu box=(%.0f,%.0f)-(%.0f,%.0f) scissor=%u,%u-%u,%u blend=%u ",
-                     static_cast<unsigned>(layer), static_cast<unsigned>(batch.target), batch.textured ? "yes" : "no", batch.tex_width, batch.tex_height, vertices,
-                     box.x1, box.y1, box.x2, box.y2, batch.scissor1 & 0x3FFu, (batch.scissor1 >> 10u) & 0x3FFu,
-                     batch.scissor2 & 0x3FFu, (batch.scissor2 >> 10u) & 0x3FFu, batch.blend & 1u);
-        if (skip != nullptr) std::fprintf(stderr, "skip: %s\n", skip);
-        else std::fprintf(stderr, "%s\n", what);
+        log_draw(box, batch, vertices, skip != nullptr ? "skip: " : "", skip != nullptr ? skip : what);
     }
     const float s = skip == nullptr && sized && hud_size > 0 && hud_size < 100 ? static_cast<float>(hud_size) / 100.0f : 1.0f;
     // Widescreen: over a 3D picture that will be stretched to the window, 2D is narrowed by as much, so it keeps its
@@ -353,9 +355,11 @@ HudLayout::Placement HudLayout::place(const Box &box, const Batch2d &batch, int 
     // to the right), everything else toward the middle. What covers the whole screen (fades, backgrounds) is stretched
     // with the picture, and so is all 2D on screens without 3D (menus, which are then shown at the PSP's shape).
     float narrow = 1.0f, toward = 240.0f;
-    if (skip == nullptr && (frame_has_3d_ || last_flip_had_3d_) && frame_stretch_ > 1.0f) {
+    if (skip == nullptr && (frame_has_3d_ || last_flip_had_3d_ || backdrop_ != Backdrop::none) && frame_stretch_ > 1.0f) {
         narrow = 1.0f / frame_stretch_;
-        if (icon) toward = ax;                                      // it stays over the hunter
+        narrowed_ = true;
+        if (backdrop_ != Backdrop::none) toward = 240.0f; // all of a menu alike, a model before it or not
+        else if (icon) toward = ax;                                      // it stays over the hunter
         else if (what[0] == 'h') toward = 0.0f;                     // health: the clock's layer
         else if (what[0] == 'm' || what[0] == 'i') toward = 480.0f; // minimap, items, items (cursor)
         else if (what[0] == 'n') toward = quest_tag_anchor(box.x1, box.x2, box.y2); // a name over a hunter
@@ -377,6 +381,26 @@ HudLayout::Placement HudLayout::place(const Box &box, const Batch2d &batch, int 
         p.keep_scissor = p.names || p.text || what[0] == 'n';
     }
     return p;
+}
+
+bool HudLayout::hung_on_camera(const std::array<float, 12> &world, const std::array<float, 12> &view, float world_scale) {
+    if (world[1] == 0.0f && world[2] == 0.0f && world[3] == 0.0f && world[5] == 0.0f && world[6] == 0.0f && world[7] == 0.0f) return false;
+    // Row `row` of the view times a column (an axis, or the place) of the model's matrix.
+    const auto eye = [&](std::size_t column, std::size_t row) {
+        return view[row] * world[column] + view[3u + row] * world[column + 1u] + view[6u + row] * world[column + 2u];
+    };
+    // Its place first: few draws are that near. The GE's matrices hold 24-bit floats, so in a map 20000 units wide a
+    // place is off by a unit or so.
+    const float x = (eye(9, 0) + view[9]) * world_scale, y = (eye(9, 1) + view[10]) * world_scale, z = (eye(9, 2) + view[11]) * world_scale;
+    if (!(std::fabs(x) <= 4.0f && std::fabs(y) <= 16.0f && z <= 4.0f && z >= -45.0f)) return false;
+    for (std::size_t axis = 0; axis < 3u; ++axis) { // along the eye's own axes, whatever the scale
+        const float along = eye(axis * 3u, axis);
+        if (!(along > 0.0f)) return false;
+        for (std::size_t row = 0; row < 3u; ++row) {
+            if (row != axis && !(std::fabs(eye(axis * 3u, row)) <= 0.01f * along)) return false;
+        }
+    }
+    return true;
 }
 
 // At the flip: the next flip's 2D draws start the HUD's run again.
@@ -409,8 +433,11 @@ bool HudLayout::finish_flip(std::uint64_t frame) {
     hud_icon_.reset();
     drawn_ = after_3d_ = 0;
 
+    last_lit_ = lit_ && !fading_;
+    blacked_ = lit_ = fading_ = false;
     last_flip_had_3d_ = frame_has_3d_;
-    frame_has_3d_ = false;
+    frame_has_3d_ = narrowed_ = under_way_ = false;
+    backdrop_ = Backdrop::none;
     figure_draws_.clear();
     last_tags_ = std::move(tags_);
     tags_.clear();

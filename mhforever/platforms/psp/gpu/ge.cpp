@@ -49,7 +49,7 @@ enum : std::uint32_t {
 constexpr std::uint32_t kVram = 0x04000000u;
 
 std::uint32_t pack(float r, float g, float b, float a) {
-    auto c = [](float v) { return static_cast<std::uint32_t>(std::clamp(v, 0.0f, 255.0f) + 0.5f) & 0xFFu; };
+    auto c = [](float v) { return static_cast<std::uint32_t>((v > 0.0f ? std::min(v, 255.0f) : 0.0f) + 0.5f) & 0xFFu; }; // not a number: 0
     return c(r) | (c(g) << 8u) | (c(b) << 16u) | (c(a) << 24u);
 }
 
@@ -150,6 +150,7 @@ Ge::ListResult Ge::run(std::uint32_t pc, std::uint32_t stall, const ListEvent &o
     const ListResult result = run_commands(pc, stall, on_event);
     changing();
     if (backend_ != nullptr) backend_->flush();
+    if (LeftOut::on()) left_out_.picture_done();
     return result;
 }
 
@@ -789,7 +790,7 @@ ScreenPoint Ge::screen_point(const Vertex &v) const {
     p.inv_w = s.w;
     p.color = pack(v.r, v.g, v.b, v.a);
     p.specular = pack(v.sr, v.sg, v.sb, 0.0f);
-    const bool held = sx >= 0.0f && sx < 4096.0f && sy >= 0.0f && sy < 4096.0f;
+    const bool held = guard_band_.holds(sx, sy);
     p.place = !(v.z > -v.w && v.w > 0.0f) ? ScreenPoint::Behind : held ? ScreenPoint::Held : ScreenPoint::Outside;
     return p;
 }
@@ -820,6 +821,7 @@ void Ge::draw_gathered() {
     // Timing the drawing commands costs two clock reads each (a system call on some consoles): only with MHF_GE_TIMES.
     static const bool timed = std::getenv("MHF_GE_TIMES") != nullptr;
     const auto t_start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    guard_band_ = backend_ != nullptr ? backend_->guard_band() : GuardBand{};
     prepare_transform(); // once for all of them (see TransformSetup and LightSetup)
     if (!through && transform_setup_.lighting) prepare_lighting();
     const Layout layout = layout_for(vt);
@@ -829,6 +831,7 @@ void Ge::draw_gathered() {
         for (std::size_t k = 0; k < made_; ++k) {
             verts_[k] = transform(decoded_[k]);
             verts_[k].source = sources_[k];
+            if (!through && backend_ != nullptr) points_[k] = screen_point(verts_[k]);
         }
     } else {
         transform_lanes(decoded_.data(), sources_.data(), static_cast<unsigned>(made_), verts_.data(), backend_ != nullptr ? points_.data() : nullptr);
@@ -948,7 +951,8 @@ void Ge::draw_bezier_or_spline(std::uint32_t cmd, std::uint32_t) {
 }
 
 // Like the PSP: a triangle is clipped only against the near plane (clip-space z = -w); any other vertex must land
-// inside the GE's 4096x4096 screen coordinate space (before the screen offset), or the whole triangle is dropped.
+// inside the GE's 4096x4096 screen coordinate space (before the screen offset), or the whole triangle is dropped. A backend
+// that draws a wider picture has a larger space (guard_band.hpp).
 // Games rely on this culling: the alternative (clipping at w ~ 0) produces huge stretched triangles.
 void Ge::draw_triangle(const Vertex &a, const Vertex &b, const Vertex &c) {
     if (backend_ != nullptr) backend_->triangle_unclipped(*this, a, b, c);
@@ -970,7 +974,7 @@ void Ge::clip_triangle(const Vertex &a, const Vertex &b, const Vertex &c) {
         }
         screen[i] = to_screen(v);
         const float sx = screen[i].x + offset_x, sy = screen[i].y + offset_y;
-        if (!(sx >= 0.0f && sx < 4096.0f && sy >= 0.0f && sy < 4096.0f)) return; // outside the guard band
+        if (!guard_band_.holds(sx, sy)) return left_out(a, b, c);
     }
     if (!any_clipped) {
         draw_triangle_screen(screen[0], screen[1], screen[2]);

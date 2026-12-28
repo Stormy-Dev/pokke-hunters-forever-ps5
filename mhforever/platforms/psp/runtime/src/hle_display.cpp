@@ -75,9 +75,10 @@ void DisplaySetFrameBuf(Runtime &rt, Context &ctx) {
         // A frame of more than 100 ms (the game runs at 30 or 60): the game's thread computed for `cpu` of it (loading,
         // decompressing, code run by the interpreter) or waited (files, a lock, the host).
         const std::uint64_t cpu = host_thread_cpu_us();
+        const std::string &tag = rt.options().log_tag;
+        const Kernel::LongWait w = rt.kernel().take_longest_wait();
+        if (p.late) p.late->flip(tag, now, cpu, Kernel::wait_name(w.type), w.object, w.us);
         if (p.last_frame != 0 && now - p.last_frame > 100'000u) {
-            const std::string &tag = rt.options().log_tag;
-            const Kernel::LongWait w = rt.kernel().take_longest_wait();
             // The busiest system calls in it (a game polling something in a loop).
             Runtime::HotCalls &calls = rt.hot_calls();
             std::string busiest;
@@ -97,8 +98,6 @@ void DisplaySetFrameBuf(Runtime &rt, Context &ctx) {
                          tag.empty() ? "" : " ", tag.c_str(), static_cast<double>(now - p.last_frame) / 1000.0,
                          static_cast<double>(cpu - p.last_frame_cpu) / 1000.0, static_cast<double>(w.us) / 1000.0,
                          w.thread.c_str(), Kernel::wait_name(w.type), w.object.c_str(), busiest.c_str());
-        } else {
-            (void)rt.kernel().take_longest_wait();
         }
         rt.hot_calls().clear();
         p.last_frame = now;

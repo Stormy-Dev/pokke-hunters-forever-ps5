@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <span>
@@ -109,6 +110,14 @@ using PageSets = std::array<std::optional<StoredSet>, kSetsPerPage>;
 // sets now) is exactly another page's copy, and not the shown page's. nullopt when the sets are the shown page's, are
 // all empty, or match no page.
 std::optional<std::size_t> unsaved_page(const Loadouts &loadouts, const PageSets &current);
+
+// The file of a hunter (`hunter`: the name in hex) on `disc`: <folder>/<disc>/hunter-<hunter>.txt. A hunter of the same name on
+// another disc is another save, with other equipment: its page and stored sets are not this one's. A disc whose number cannot be
+// read has a folder of its own too, "unknown-disc": never the file the discs once shared.
+std::filesystem::path loadouts_file(const std::filesystem::path &folder, const std::string &disc, const std::string &hunter);
+// What that file holds. Until there is one, the file from when the discs shared it, <folder>/hunter-<hunter>.txt, which is
+// only read and stays as it is: nobody can tell any more which disc's it was.
+std::string read_loadouts(const std::filesystem::path &folder, const std::string &disc, const std::string &hunter);
 
 std::string format_loadouts(const Loadouts &loadouts);
 Loadouts parse_loadouts(const std::string &text);

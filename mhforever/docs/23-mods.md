@@ -57,6 +57,7 @@ replaced file is:
 - A code overlay is only replaced by another version of itself (the same id and address), and then its changed functions run as
   section 4 says.
 - An installed copy of the game data (the games' *data install*) is hidden while a mod is on: it has the original files.
+  `--data-install-from-disc` (`06`) has no effect then, and holds the game's option for it off.
 
 A model much larger than the game's own can end the game, which sets aside a fixed amount of memory. The launcher says so when
 a piece is larger than every one of its kind.

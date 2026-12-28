@@ -1,0 +1,10 @@
+# Functions the host may hook at their start (Runtime::register_hook), by their names in the region maps' [functions]. Read by
+# tools/prepare.py and by direct/CMakeLists.txt: every way of recompiling the game gives its code the same ones.
+mh_overlay_prepare
+mh_supply_box_update
+mh_smithy_create_list_update
+mh_smithy_improve_list_update
+mh_smithy_panel_draw
+mh_smithy_model_update
+mh_draw_wait
+mh_intro_title_screen

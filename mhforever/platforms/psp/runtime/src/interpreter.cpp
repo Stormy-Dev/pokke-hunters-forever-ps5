@@ -7,6 +7,7 @@
 
 #include "code_mods.hpp"
 #include "kernel.hpp"
+#include "mhf/psp/late_flips.hpp"
 
 #include "mhf/psp/abi.hpp"
 #include "mhf/psp/resume.hpp"
@@ -359,12 +360,19 @@ std::uint32_t interpreter_last_backward_branch(Runtime &rt) {
 }
 
 void interpret_call(Runtime &rt, Context &ctx, std::uint32_t address) {
+    gpu::LateFlips::count(gpu::LateFlips::kInterpreted);
     InterpreterState &state = rt.state<InterpreterState>();
     if (state.reported.insert(address).second) {
         std::fprintf(stderr, "[interp] interpreting %08X (called from $ra=%08X): not reached by the static analysis\n",
                      address, ctx.gpr[31]);
     }
     Interpreter{rt, ctx, rt.memory(), state.last_backward}.run(address & 0x3FFFFFFFu, ctx.gpr[31], ctx.gpr[29]);
+}
+
+void interpret_instruction(Runtime &rt, Context &ctx, const DecodedInstruction &d) {
+    // The VFPU's first: nearly all of them are.
+    if (d.kind >= K::Viim && d.kind <= K::Vcmov && interpret_vfpu(ctx, rt.memory(), d, 0u)) return;
+    Interpreter{rt, ctx, rt.memory(), rt.state<InterpreterState>().last_backward}.exec(d, 0u);
 }
 
 void abi::resume(Runtime &rt, Context &ctx, std::span<const std::uint32_t> continuations, std::uint32_t caller,

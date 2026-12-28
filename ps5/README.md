@@ -1,57 +1,65 @@
 # Pokke Hunters Forever: an unofficial offshoot of MHForever for the PS5
 
 An unofficial port of [MHForever](https://github.com/Mango77x/MHForever) (GPL-3) to a jailbroken PS5 as a native
-homebrew title. It is not MHForever's own build: report problems here, not to MHForever. No game data is in this
-repository or in any package: the game code is recompiled from your own disc image on your own machine.
+homebrew title. It is not MHForever's own build: report problems here, not to MHForever. No game data and no game code is in this
+repository or in the app: you put your own disc image on the console, and the app translates the game there, once.
 
-Status: Monster Hunter Freedom Unite (US `ULUS10391` and EU `ULES01213`, one title built for the disc you own), Vulkan renderer at 4K with frame
+Status: Monster Hunter Freedom Unite (US `ULUS10391` and EU `ULES01213`, one app for both), Vulkan renderer at 4K with frame
 interpolation to 120 pictures per second, split screen for up to four players on one console.
 
 ## What you need
 
 - A PS5 with a working jailbreak (tested: PS5 Digital, firmware 13.60, kstuff-lite + ELF loader), a loader that puts the
-  titles in `/data/homebrew` on the home screen (ours: ShadowMountPlus) and an FTP server payload (port 2121). The Payload Manager (port 8084) is only for the test tools.
+  titles in `/data/homebrew` on the home screen (ours: ShadowMountPlus; for USB drives and an M.2, 1.7beta4 or newer) and an FTP server payload (port 2121).
+  The Payload Manager (port 8084) is only for the test tools.
 - Your own disc image of Monster Hunter Freedom Unite: Europe (`ULES01213`) or North America (`ULUS10391`),
   version 1.01, as a plain `.iso`: not compressed (CSO, ZSO), not patched (no translation).
-- A Mac with Docker, git, curl and python3 (Linux should work and is not tested, nor is Windows with WSL2), about 30 GB of free disk and 8 GB of memory for Docker. The first build downloads
-  the build tools; after that it took about 35 minutes on our Apple Silicon Mac.
+- To build the app: a Mac with Docker, git, curl and python3 (Linux should work and is not tested, nor is Windows with WSL2), about 30 GB of
+  free disk and 8 GB of memory for Docker. The first build downloads the build tools and takes a while.
 
-## Build
+This kit does not jailbreak your console. The jailbreak, the FTP payload and the title loader must already run; after a restart of the
+PS5, start them again first.
 
-**Before you start.** This kit does not jailbreak your console. The jailbreak, the FTP payload and the title loader must already
-run; after a restart of the PS5, start them again first.
-
-**Windows** (not tested): use WSL2 (Ubuntu) with Docker Desktop's WSL integration on. Clone inside Linux (`cd ~`), not under `/mnt/c`.
-Your image may stay on C: `/mnt/c/Users/<you>/game.iso`.
+## Build the app
 
 ```sh
-toolchain/make-app.sh <your image.iso>
+toolchain/make-app.sh
 ```
 
 It makes the build images, fetches the dependencies at their pinned versions (`toolchain/THIRD_PARTY.md`), builds the
-graphics driver, prepares and recompiles the game from your disc and packs the app. Nothing is uploaded. An interrupted
+graphics driver and packs the app. It needs no disc image, and nothing is uploaded. An interrupted
 run goes on where it stopped; each step's output is in `build/log/make-<step>.log`; a step may be quiet for 20 minutes. If a compiler is "killed", Docker has
-too little memory: `JOBS=2 toolchain/make-app.sh ...`.
+too little memory: `JOBS=2 toolchain/make-app.sh`.
 
-**The app holds code made from your disc. Keep it to yourself**: share this kit, never the app, the image or anything
-under `mhforever/user_data/`, `build/` or `ps5/game/build*`.
+**Windows** (not tested): use WSL2 (Ubuntu) with Docker Desktop's WSL integration on. Clone inside Linux (`cd ~`), not under `/mnt/c`.
 
 ## Install
 
-Copy `tools/local.env.example` to `tools/local.env` and put your console's address in (PS5: Settings > Network > View Connection
-Status; both must be in the same network). Then run the two
-commands `make-app.sh` printed at its end:
+1. **The app.** Copy `tools/local.env.example` to `tools/local.env` and put your console's address in (PS5: Settings > Network > View
+   Connection Status; both must be in the same network). Then:
 
-```sh
-ps5/tools/push-game.sh ULUS10391 <image.iso> build/player/games/ULUS10391/executable.elf   # your files, to /data/mhforever/games/
-MHF_DISC=ULUS10391 ps5/tools/deploy.sh ps5/game                                           # the app, to /data/homebrew/
-```
+   ```sh
+   MHF_MODULE=1 ps5/tools/deploy.sh ps5/game      # to /data/homebrew/
+   ```
 
-Both check every file's size on the console. The title shows up on the home screen after the
-loader's next scan; start it there. Not there? Start the loader again.
+2. **Your disc image.** Put the `.iso` on the console, under any name, in one of these ways:
+   - `ps5/tools/push-game.sh <your image.iso>`
+   - any FTP program, to `/data/mhforever/games/`
+   - a USB drive: the app finds the image there and offers to copy it to the console.
 
-**Update.** Close the game, then `git pull`, `toolchain/make-app.sh <your image.iso>` and the `deploy.sh` command it prints. Only what
-changed is built again. Saves and settings stay: they are in `/data/mhforever/`, not in the app.
+   A texture pack (optional) goes in the same places, as a folder or a ZIP file: the app finds it and asks whether to use it.
+3. **Start it** from the home screen (it shows up after the loader's next scan; if not, start the loader again). The first
+   start checks the disc and translates the game, about 12 seconds on our PS5, with a screen that says what it does. Later starts go straight into the game.
+
+If something is missing or wrong with the image, the screen says what, and goes on by itself once it is there.
+With both discs on the console it asks which one to play; hold L1 at the start to choose again.
+
+**Yours alone.** The app may be shared under the GPL-3. What it makes on your console (`/data/mhforever/games/`) comes from your disc, like the image itself:
+keep it to yourself.
+
+**Update.** Close the game, then `git pull`, `toolchain/make-app.sh` and the `deploy.sh` command it prints. Only what
+changed is built again. Saves and settings stay: they are in `/data/mhforever/`, not in the app. After some updates the first start translates the game once more.
+Coming from the kit of 27 December 2026, which built the app from your image: do the same; your image on the console is found where it is.
 
 **Remove.** Over FTP delete `/data/homebrew/PPSA20011/`. Your game files and **saves** are in `/data/mhforever/`: copy `memstick/` and
 `users/` first if you want to keep them. On the computer delete this folder (Linux: `sudo rm -rf`, Docker's files belong to root) and
@@ -61,17 +69,27 @@ run `docker rmi mhforever-ps5-build:3 mhforever-ps5-base:b0`.
 
 `toolchain/b.sh` runs the single steps (`base`, `image`, `radv`, `pc`, `pc-test`, `ps5-pc-check`, `title game`; its first
 lines say what each does). Before a PS5 build, the PC side must be green: `toolchain/b.sh pc && toolchain/b.sh pc-test`
-and `toolchain/b.sh ps5-pc-check`. `MHF_DISC=ULES01213 toolchain/b.sh title game` builds one release again.
+and `toolchain/b.sh ps5-pc-check`. `MHF_MODULE=1 toolchain/b.sh title game` builds the app again.
+
+**The translated game** is `games/<DISC_ID>/mhfu-<DISC_ID>.code`. When that file is damaged, of another version of the app or from a disc with other code it is
+made again; after two starts that ended within 20 seconds the app asks whether to. Saves are never touched by this.
+With `MHF_CMAKE_ARGS=-DMHF_PS5_DEV_MODULE=ON` as well (for development only) the code comes from a game module made on a PC instead:
+`toolchain/make-app.sh --module <your image.iso>` makes it, without the graphics driver and the app, and prints the two commands that
+copy your files. It must fit the app and the `executable.elf` it was made from; the log says so if it does not. It is made from your disc: keep it to
+yourself.
 
 ## Files on the console
 
 | Path | What |
 |---|---|
-| `/data/mhforever/games/<DISC_ID>/` | `image.iso` and `executable.elf` (yours) |
+| your disc image | an `.iso` with any name, in `/data/mhforever/games/` or anywhere sensible on the console or a drive; the app finds it, and offers to copy it from a USB drive |
+| `/data/mhforever/games/<DISC_ID>/` | what the app makes from it (`executable.elf`, `mhfu-<DISC_ID>.code`, and `starts.txt` while a start has not proven good), and an image it copied from USB; for a development build without recompiled code also `mhfu-<DISC_ID>.so` |
+| `/data/mhforever/setup.txt` | the disc image and texture pack used last; delete it to have the app look for everything again |
+| `/data/mhforever/disc.txt` | only with both discs there: the one to start, `US` or `EU`. The app asks once and writes it; hold L1 at the start to choose again |
 | `/data/mhforever/memstick/` | the saves of the player who starts the game |
 | `/data/mhforever/users/user-<id>/memstick/` | the saves of every other PS5 user who joins |
 | `/data/mhforever/game_controls.txt` | what you changed in the in-game menu (bindings, volumes, camera, ...), read at every start; delete it for the defaults |
-| `/data/mhforever/textures/<disc>/` | optional texture pack for that release (e.g. `textures/ULUS10391/` with its `textures.ini`, as in PPSSPP); the menu's Video tab turns it off and on, renaming the folder leaves it out |
+| `/data/mhforever/textures/<disc>/` | optional texture pack for that release (e.g. `textures/ULUS10391/` with its `textures.ini`, as in PPSSPP). A pack elsewhere is found too, as a folder or as a ZIP file (without a password; it need not be unpacked), and the app asks whether to use it; the menu's Video tab turns it off and on |
 | `/data/mhforever/args.txt` | extra arguments, one per line (`--scale 8`, `--fps 60`, `--software`, ...); they come after the menu's settings and win |
 | `/data/mhforever/log_host.txt` | optional: an IPv4 address the game also sends its log to over UDP (port 9930); `ps5/tools/ps5run.py` writes it |
 | `/data/mhforever/game.log` | the last run's log (the one before: `game.log.1`) |

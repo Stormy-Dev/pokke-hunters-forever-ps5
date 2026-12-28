@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -11,6 +12,12 @@
 #include <vector>
 
 namespace mhf::psp {
+
+// The drive gives an error or the image is gone, as opposed to an image with something wrong in it.
+class ImageReadError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 // Minimal read-only ISO9660 reader for PSP UMD images (2048-byte sectors, no Joliet/UDF).
 class IsoImage {
@@ -39,7 +46,8 @@ public:
     // Case-insensitive lookup of a file by absolute path.
     [[nodiscard]] std::optional<Entry> find(std::string_view path) const;
 
-    // Reads `size` bytes starting at byte `offset` from the beginning of the image.
+    // Reads `size` bytes starting at byte `offset` from the beginning of the image. When the file fails (a drive that was
+    // taken away and is back) it is opened again if it is still the same image; else throws ImageReadError.
     [[nodiscard]] std::vector<std::uint8_t> read_bytes(std::uint64_t offset, std::size_t size);
 
     // Reads `size` bytes at `offset` inside a file entry. The range must be within the file.
@@ -48,7 +56,12 @@ public:
 private:
     void walk_directory(std::uint32_t lba, std::uint32_t size, const std::string& prefix, int depth);
 
+    bool try_read(std::uint64_t offset, std::vector<std::uint8_t>& buffer);
+    bool reopen();
+
+    std::filesystem::path path_;
     std::ifstream file_;
+    std::vector<std::uint8_t> descriptor_; // the volume's, to know the image again
     std::uint64_t image_size_{}, needed_size_{};
     std::unordered_set<std::uint32_t> walked_; // the directories read, by where they are
     std::vector<Entry> entries_;

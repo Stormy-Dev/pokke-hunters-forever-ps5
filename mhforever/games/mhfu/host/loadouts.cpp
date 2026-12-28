@@ -67,6 +67,7 @@ struct State {
     std::atomic<bool> on{false};
     Runtime *rt = nullptr;
     std::filesystem::path folder;
+    std::string disc;
     MenuTextLoader load_text;
     std::vector<std::vector<std::string>> text;
     bool text_loaded = false;
@@ -212,12 +213,12 @@ std::string hunter_key(std::uint32_t sys) {
     return key;
 }
 
-std::filesystem::path file_path() { return g().folder / ("hunter-" + g().hunter + ".txt"); }
+std::filesystem::path file_path() { return loadouts_file(g().folder, g().disc, g().hunter); }
 
 void save_file() {
     std::error_code ec;
-    std::filesystem::create_directories(g().folder, ec);
     const std::filesystem::path path = file_path(), temp = path.string() + ".tmp";
+    std::filesystem::create_directories(path.parent_path(), ec);
     {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         out << format_loadouts(g().sets);
@@ -242,10 +243,7 @@ bool ensure_loaded() {
     g().loaded = true;
     g().note.clear();
     g().cursor = g().top = {};
-    std::ifstream in(file_path(), std::ios::binary);
-    std::stringstream text;
-    text << in.rdbuf();
-    g().sets = parse_loadouts(text.str());
+    g().sets = parse_loadouts(read_loadouts(g().folder, g().disc, g().hunter));
     std::fprintf(stderr, "[loadouts] hunter %s: page %zu\n", g().hunter.substr(0, 16).c_str(), g().sets.page + 1);
     // The game was not saved after the page last changed: its sets are still the page before. Go back to that page,
     // so the next change keeps those sets as theirs (and not as the page the file names).
@@ -735,12 +733,13 @@ void on_box_menu_drawn(Runtime &rt, Context &ctx) {
 bool loadouts_mapped() { return kMapped; }
 void set_loadouts(Runtime &rt, bool on) { rt.state<State>().on = on; }
 
-void attach_loadouts(Runtime &rt, std::filesystem::path folder, MenuTextLoader text, bool on) {
+void attach_loadouts(Runtime &rt, std::filesystem::path folder, std::string disc, MenuTextLoader text, bool on) {
     enter(rt);
     g().on = on;
     if constexpr (kMapped) {
         g().rt = &rt;
         g().folder = std::move(folder);
+        g().disc = std::move(disc);
         g().load_text = std::move(text);
         // The guide line's text, in the language of the game's menus as far as the PSP's language says.
         static constexpr std::array<const char *, 6> kLabels = {"Item Sets", "Item Sets", "Sets d'objets", "Sets de objetos",
@@ -769,6 +768,7 @@ void attach_loadouts(Runtime &rt, std::filesystem::path folder, MenuTextLoader t
     } else {
         (void)rt;
         (void)folder;
+        (void)disc;
         (void)text;
     }
 }

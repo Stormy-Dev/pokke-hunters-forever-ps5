@@ -11,6 +11,7 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -231,14 +232,14 @@ void overlay_changed(Runtime &rt) {
     }
     s.gate.set_factor(factor);
     rt.set_vblank_rate(factor);
-    // lobby_task.ovl picks some animation speeds from a table in its data, loaded with it (2.0, 3.0, 4.0).
-    if constexpr (psp::generated::mhfu_region_data::mh_lobby_motion_speeds.has_value()) {
+    // lobby_task.ovl picks some animation speeds from a table in its data, loaded with it (2.0, 3.0, 4.0). Not mapped for
+    // every release: a program for several knows only at run time.
+    if (const std::optional<std::uint32_t> speeds = psp::generated::mhfu_region_data::mh_lobby_motion_speeds) {
         if (factor > 1 && task != nullptr && std::string_view(task->name).ends_with("_lobby_task")) {
-            const std::uint32_t table = *psp::generated::mhfu_region_data::mh_lobby_motion_speeds;
             for (std::uint32_t i = 0; i < 3; ++i) {
-                const float speed = std::bit_cast<float>(rt.memory().load32(table + i * 4));
+                const float speed = std::bit_cast<float>(rt.memory().load32(*speeds + i * 4));
                 if (speed == 2.0f + static_cast<float>(i)) {
-                    rt.memory().store32(table + i * 4, std::bit_cast<std::uint32_t>(divided(speed, factor)));
+                    rt.memory().store32(*speeds + i * 4, std::bit_cast<std::uint32_t>(divided(speed, factor)));
                 }
             }
         }

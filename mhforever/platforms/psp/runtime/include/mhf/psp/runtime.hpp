@@ -10,6 +10,7 @@
 #include "psprecomp/allegrex_context.hpp"
 #include "psprecomp/guest_memory.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -75,6 +76,9 @@ inline constexpr std::uint32_t kIoNoDevice = 0x80020321u;
 inline constexpr std::uint32_t kNotImplemented = 0x80020001u;
 } // namespace error
 
+// The exit code of a game that ended because its disc image is gone (a drive that was unplugged), for a front end to say so.
+constexpr int kExitDiscGone = 74;
+
 struct RuntimeOptions {
     std::uint32_t ram_size = 32u * 1024u * 1024u; // 64 MB for a PSP remaster (Portable 3rd HD Ver.)
     // The game reads a second analog stick, as the PS3 gives it to a PSP remaster: the host's right stick is that stick
@@ -94,6 +98,10 @@ struct RuntimeOptions {
     std::filesystem::path mods;
     // The prepared executable: it holds the table DATA.BIN is scrambled with.
     std::filesystem::path executable;
+    // Freedom Unite's data install ("ULES01213DAT" on the memory stick) is there without having been made: its files are
+    // answered from disc_image. Nothing is written for it, and one the player made stays as it is and is not read.
+    // Needs `executable`. Without effect while mods are on (docs/23-mods.md).
+    bool data_install_from_disc = false;
     // "host0:" is a debugging device: empty (the default) keeps it closed, so a game never reaches the host's files
     // outside the memory stick and the disc (docs/08-multiplayer.md section 4.6). Only developer tools set it.
     std::filesystem::path host_root;
@@ -144,7 +152,20 @@ struct RuntimeOptions {
 // executable (MHF_APP_DIR where the system cannot tell), as the runtime does with RuntimeOptions::font_directory.
 [[nodiscard]] std::filesystem::path find_font_directory(const std::filesystem::path &directory);
 
-class Runtime {
+class Runtime;
+// What RuntimeOptions::data_install_from_disc comes to.
+enum class DataInstallUse {
+    MemoryStick, // nothing: it is off, or the disc is not known; one the player made counts
+    Disc,        // the disc image stands in for it
+    Off,         // the game is to go without: mods are on, the disc image cannot be read just now, or the game refused a file
+};
+// To be asked every frame, on the game's thread, with the game's own option: found off after a file of the install was read,
+// that file is compared with the game's table, as the game does. If it differs (a changed disc image), the game turned the
+// option off with a message and would do so for every such file: Off from then on. The first call reads a few small files of
+// the disc; while that fails it is tried again now and then.
+[[nodiscard]] DataInstallUse data_install_use(Runtime &rt, bool option_on);
+
+class Runtime : public RuntimeHead {
 public:
     explicit Runtime(RuntimeOptions options = {});
     ~Runtime();
@@ -229,7 +250,7 @@ public:
     // Fatal error inside a guest call: report, then stop the whole program.
     [[noreturn]] void fatal(const std::string &message);
 
-    // Ends the program (sceKernelExitGame or fatal). Never returns to the caller's thread.
+    // Ends the program (sceKernelExitGame, fatal, kExitDiscGone). Never returns to the caller's thread.
     [[noreturn]] void exit_program(int code);
 
     void log_unimplemented(const ImportEntry &import);
@@ -374,7 +395,6 @@ private:
         std::unique_ptr<void, void (*)(void *)> object;
     };
     std::vector<State> states_; // in the order made
-    std::atomic<bool> interrupt_pending_{false};
     RuntimeOptions options_;
     bool sas_plays_music_ = false;
     MusicPlace music_place_ = MusicPlace::menus;
@@ -404,9 +424,16 @@ private:
     std::uint64_t overlay_activations_{};
 };
 
-inline void abi::poll_interrupts(Runtime &rt) {
-    if (rt.interrupt_flag().load(std::memory_order_relaxed)) [[unlikely]] service_interrupts(rt);
-}
+// abi::poll_interrupts reads a Runtime as its RuntimeHead without knowing more of it.
+static_assert(!std::is_polymorphic_v<Runtime>);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof" // of a class with private members: every compiler we use knows it
+#endif
+static_assert(offsetof(Runtime, interrupt_pending_) == 0);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 // Room codes (docs/14-rooms-and-friends.md section 3): "k7qf-29xm" -> "K7QF29XM", "" when not a valid code; a new
 // random one; and the way players read and type one, "K7QF-29XM".

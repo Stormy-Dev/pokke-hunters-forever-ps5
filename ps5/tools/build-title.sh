@@ -12,6 +12,8 @@
 #   PS5_RUST_KIT / PS5_RUST_M1   RUFFLE5's ps5-rust-title / ruffle-ps5-m1
 #   MHF_BUILD_ID     shown in the log (default: <prefix>-date-mhf.<rev>-ps5.<rev>)
 #   MHF_DISC         the game's release (ULUS10391, ULES01213), each in its own build folders (see below)
+#   MHF_MODULE=1     with MHF_DISC: the title without recompiled code, in folders of its own (build-module-<DISC_ID>); it
+#                    translates the player's disc itself. Default: the code is linked in, as the kit does
 #   ps5/tools/build-title.sh <title folder> [--clean]
 #     → <title>/build[-<DISC_ID>]/app/<titleId>/ and <title>/build[-<DISC_ID>]/<ZIP_NAME>-<id>.zip
 # A title folder holds sce_sys/ (param.json, icon0.png) and title.env (APP_NAME, LOG_NAME, ZIP_NAME, BUILD_PREFIX,
@@ -80,10 +82,16 @@ TFLAGS=(-fno-plt -fno-stack-protector -ffunction-sections -fdata-sections)
 
 PARAM="$HERE/sce_sys/param.json"
 TITLE_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["titleId"])' "$PARAM")"
+# MHF_TITLE_ID=<PPSAnnnnn>: another ID than param.json's (a release beside the developer's test title).
+PARAM_ID="$TITLE_ID"; TITLE_ID="${MHF_TITLE_ID:-$TITLE_ID}"
+[[ "$TITLE_ID" =~ ^[A-Z]{4}[0-9]{5}$ ]] || die "MHF_TITLE_ID=$TITLE_ID is not a title ID (PPSA12345)"
 # MHF_DISC=<DISC_ID> (ULUS10391, ULES01213): the game recompiled from that release (mhforever/user_data/generated/
 # <DISC_ID>), in its own build folders (ps5/build-<DISC_ID>, <title>/build-<DISC_ID>), so going from one release to the
 # other rebuilds nothing. Without it: ps5/build and <title>/build, with whatever MHF_CMAKE_ARGS configured there.
+# MHF_MODULE=1: no recompiled code in the title: it translates the player's disc itself (or loads a game module, -DMHF_PS5_DEV_MODULE=ON). With MHF_DISC for that release
+# (build-module-<DISC_ID>), without it for both, and the title takes the one whose files are on the console (build-module).
 SUFFIX=""
+[[ "${MHF_MODULE:-}" == 0 ]] && MHF_MODULE=""
 if [[ -n "${MHF_DISC:-}" ]]; then
     case "$MHF_DISC" in
         ULUS10391) PROGRAM=mhfu-us ;;
@@ -91,13 +99,23 @@ if [[ -n "${MHF_DISC:-}" ]]; then
         *) die "MHF_DISC=$MHF_DISC: not a release this port builds (ULUS10391, ULES01213)" ;;
     esac
     GENERATED="$(cd "$ROOT/.." && pwd)/mhforever/user_data/generated/$MHF_DISC"
-    need "$GENERATED" "no recompiled code at $GENERATED (games/mhfu/tools/prepare.py, BUILDING.md)"
+    [[ -n "${MHF_MODULE:-}" ]] || need "$GENERATED" "no recompiled code at $GENERATED (games/mhfu/tools/prepare.py, BUILDING.md)"
     SUFFIX="-$MHF_DISC"
-    MHF_CMAKE_ARGS="-DMHF_MHFU_GENERATED=$GENERATED -DMHF_MHFU_PROGRAM_NAME=$PROGRAM ${MHF_CMAKE_ARGS:-}"
+    if [[ -n "${MHF_MODULE:-}" ]]; then
+        SUFFIX="-module-$MHF_DISC"
+        REGION="$(bash "$ROOT/tools/region-data.sh" "$MHF_DISC")"
+        MHF_CMAKE_ARGS="-DMHF_PS5_DEV_MODULE=OFF -DMHF_MHFU_MODULE=ON -DMHF_MHFU_DISC=$MHF_DISC -DMHF_MHFU_REGION_DATA=$REGION -DMHF_MHFU_GENERATED= -DMHF_MHFU_PROGRAM_NAME=$PROGRAM ${MHF_CMAKE_ARGS:-}"
+    else
+        MHF_CMAKE_ARGS="-DMHF_MHFU_GENERATED=$GENERATED -DMHF_MHFU_PROGRAM_NAME=$PROGRAM ${MHF_CMAKE_ARGS:-}"
+    fi
+elif [[ -n "${MHF_MODULE:-}" ]]; then
+    SUFFIX="-module"
+    REGION="$(bash "$ROOT/tools/region-data.sh" ULUS10391 ULES01213)"
+    MHF_CMAKE_ARGS="-DMHF_PS5_DEV_MODULE=OFF -DMHF_MHFU_MODULE=ON -DMHF_MHFU_DISC=ULUS10391;ULES01213 -DMHF_MHFU_REGION_DATA=$REGION -DMHF_MHFU_GENERATED= -DMHF_MHFU_PROGRAM_NAME=mhfu ${MHF_CMAKE_ARGS:-}"
 fi
 BUILD="$HERE/build$SUFFIX"; APPDIR="$BUILD/app/$TITLE_ID"
 [[ $CLEAN == 1 ]] && rm -rf "$BUILD"
-rm -rf "$BUILD/obj" "$BUILD/stubs"; mkdir -p "$BUILD/obj" "$BUILD/stubs" "$BUILD/app"
+rm -rf "$BUILD/obj" "$BUILD/stubs" "$BUILD/setting.txt"; mkdir -p "$BUILD/obj" "$BUILD/stubs" "$BUILD/app"
 
 # --- 2. the title's C++ (CMake, ps5/CMakeLists.txt) ------------------------------------------------------
 [[ -f "$ROOT/../tools/local.env" ]] && source "$ROOT/../tools/local.env"
@@ -109,7 +127,7 @@ fi
 export MHF_BUILD_ID
 ok "build id $MHF_BUILD_ID"
 # The developer's own address (tools/local.env, not committed): only the test titles have it built in, never a release.
-LOG_HOST=""; [[ "$BUILD_PREFIX" == diag || "$BUILD_PREFIX" == probe ]] && LOG_HOST="${MM2_LOG_HOST:-}"
+LOG_HOST=""; [[ "$BUILD_PREFIX" == diag || "$BUILD_PREFIX" == probe ]] && LOG_HOST="${MHF_LOG_HOST:-}"
 CM="$ROOT/build$SUFFIX"
 cmake -G Ninja -S "$ROOT" -B "$CM" -DCMAKE_TOOLCHAIN_FILE="$ROOT/../toolchain/ps5.cmake" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DMHF_BUILD_ID="$MHF_BUILD_ID" -DMHF_LOG_HOST="$LOG_HOST" -DMHF_PS5_TITLE_DIR="/data/homebrew/$TITLE_ID" ${MHF_CMAKE_ARGS:-} >/dev/null
@@ -264,6 +282,12 @@ if "$READELF" -d "$BUILD/llvm-pie.elf" | grep NEEDED | grep -E 'libkernel_|Posix
 fi
 "$READELF" -d "$BUILD/llvm-pie.elf" | grep NEEDED | sed 's/^ */   /'
 if "$READELF" -l "$BUILD/llvm-pie.elf" | grep -q 'TLS'; then die "the ELF has a TLS segment"; fi
+# The title that goes without recompiled code must really have none (mhf_gen is the namespace of every generated function).
+if [[ -n "${MHF_MODULE:-}" ]]; then
+    generated="$("$NM" "$BUILD/llvm-pie.elf" | grep -c '_ZN7mhf_gen' || true)"
+    [[ "$generated" == 0 ]] || die "$generated symbols of recompiled code in a title that must have none"
+    ok "no recompiled code in the image"
+fi
 # every import must be something a library THIS title links exports: the SDK stubs (minus the
 # kernel variants) and the generated AGC stubs
 "$NM" -D --defined-only "${SDK_STUBS[@]}" "${PRX_STUB_SOS[@]}" 2>/dev/null | awk 'NF==3{print $3}' | sort -u > "$BUILD/sdk-exports.txt"
@@ -290,12 +314,12 @@ CONV_STUB_ARGS=(); for so in "${PRX_STUB_SOS[@]}"; do CONV_STUB_ARGS+=(--stub "$
     --module-sdk "$MODULE_SDK" --companion-sdk "$COMPANION_SDK" --file-name eboot.elf
 rm -rf -- "$APPDIR"; mkdir -p "$APPDIR/sce_sys" "$APPDIR/sce_module"
 "$TOOL" self --sign --in "$BUILD/eboot.elf" --out "$APPDIR/eboot.bin" --magic "$FSELF_MAGIC"
-cp "$PARAM" "$APPDIR/sce_sys/param.json"
+sed "s/$PARAM_ID/$TITLE_ID/g; s/\"conceptId\": \"${PARAM_ID:4}\"/\"conceptId\": \"${TITLE_ID:4}\"/" "$PARAM" > "$APPDIR/sce_sys/param.json"
 cp "$LIBC_PRX" "$APPDIR/sce_module/libc.prx"
 for asset in icon0.png pic0.png pic1.png pic0.dds pic1.dds; do
     [[ -f "$HERE/sce_sys/$asset" ]] && cp "$HERE/sce_sys/$asset" "$APPDIR/sce_sys/"
 done
-grep -q "\"titleId\": \"$TITLE_ID\"" "$PARAM" || die "param.json titleId is not $TITLE_ID"
+grep -q "\"titleId\": \"$TITLE_ID\"" "$APPDIR/sce_sys/param.json" || die "param.json titleId is not $TITLE_ID"
 echo "$MHF_BUILD_ID" > "$APPDIR/build-id.txt"
 # test data the title's tests read (ps5/diag/CMakeLists.txt: testdata.txt)
 TD="$(find "$CM" -name testdata.txt -path "*${HERE##*/}*" | head -1)"
@@ -316,6 +340,7 @@ lic FFmpeg-SOURCE.txt "$MHF_SRC/third_party/ffmpeg/FFmpeg-SOURCE.txt"
 lic basisu-LICENSE.txt "$MHF_SRC/third_party/basisu/LICENSE"
 lic xxhash-LICENSE.txt "$MHF_SRC/third_party/xxhash/LICENSE"
 lic smaa-LICENSE.txt "$MHF_SRC/third_party/smaa/LICENSE.txt"
+if [[ -n "${MHF_MODULE:-}" ]]; then lic la-ps5-LICENSE.txt "$MHF_SRC/third_party/la_ps5/LICENSE"; fi
 lic LiberationSans-LICENSE.txt "$MHF_SRC/third_party/fonts/liberation-sans/LICENSE"
 lic NotoSansJP-LICENSE.txt "$MHF_SRC/third_party/fonts/noto-sans-jp/LICENSE"
 # ENet (MIT) keeps its notice in its header only; cityhash (MIT) in its source.
@@ -335,9 +360,24 @@ python3 "$ROOT/tools/libc_licenses.py" "$BUILD/libc-title" "$(dirname "$VK")/PS5
 sed '1,/^License-Text:/d' "$MESA_SRC/licenses/Apache-2.0" | cat - "$ROOT/licenses/LLVM-exception.txt" > "$L/LLVM-runtime-LICENSE.txt"
 [[ -s "$L/enet-LICENSE.txt" && -s "$L/cityhash-LICENSE.txt" ]] || die "ENet or cityhash licence not found"
 "$TOOL" self --inspect --file "$APPDIR/eboot.bin" | grep -E "integrity|digest" | sed 's/^/   /' || true
+cat > "$L/SOURCES.txt" <<END
+$APP_NAME, build $MHF_BUILD_ID
+
+The complete source of this program, and the scripts that build it: https://github.com/Stormy-Dev/pokke-hunters-forever-ps5
+(kit-version.txt there has the build's name; every release is a commit of that repository). GPL-3.0, see LICENSE-GPL-3.0.txt.
+
+It is a modified version, made by Stormy-Dev, of MHForever (https://github.com/Mango77x/MHForever, GPL-3.0), and not their build.
+
+What it is built with, each at the commit in the repository's toolchain/THIRD_PARTY.md:
+  RADV (Mesa)               https://github.com/mpereiraesaa/PS5_Mesa, with toolchain/patches/PS5_Mesa.patch
+  PS5_Vulkan                https://github.com/mpereiraesaa/PS5_Vulkan
+  PS5 payload SDK, libc     https://github.com/mihawk-99/PS5_PayloadSDK
+  title tools, libc.prx     https://github.com/TheUnwelcomed/RUFFLE5
+END
 ZIP="$BUILD/$ZIP_NAME-$MHF_BUILD_ID.zip"; rm -f "$BUILD/$ZIP_NAME"-*.zip
 (cd "$BUILD/app" && zip -qr "$ZIP" "$TITLE_ID")
 ( cd "$APPDIR" && find . -type f -print0 | sort -z | xargs -0 sha256sum ) > "$BUILD/SHA256SUMS.txt"
+echo "module=${MHF_MODULE:+1} disc=${MHF_DISC:-}" > "$BUILD/setting.txt" # deploy.sh compares it
 log "done: $APPDIR"
 echo "   $(du -sh "$APPDIR/eboot.bin" | cut -f1) eboot.bin · build $MHF_BUILD_ID · zip: $ZIP"
-echo "   deploy: ps5/tools/deploy.sh ps5/${HERE##*/} (FTP to /data/homebrew/$TITLE_ID/); log: tools/logrecv.py"
+echo "   deploy: ${MHF_MODULE:+MHF_MODULE=1 }${MHF_DISC:+MHF_DISC=$MHF_DISC }ps5/tools/deploy.sh ps5/${HERE##*/} (FTP to /data/homebrew/$TITLE_ID/); log: tools/logrecv.py"

@@ -705,7 +705,7 @@ void update_dialogs(Session &impl, Runtime &rt) {
 
 enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFps, kFullscreen, kTextureFilter, kSmaa, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
-    kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kAmbientOcclusion, kWidescreen,
+    kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kAmbientOcclusion, kFire, kWidescreen,
     kMeasureFramePacing, kCopyFramePacing, kCopyFramePacingCsv, kTouchEdit, kGuideBack, kChatWrite, kFpsCounter
 };
 constexpr int kGuideBase = 5000; // the Guide section's page buttons: kGuideBase + an index into Session::guide
@@ -1228,6 +1228,12 @@ overlay::MenuView menu_main(const Session &impl, std::vector<overlay::MenuTab> *
         dark.detail = "Adjusts how dark shadows are.";
         video.push_back(dark);
     }
+    if (impl.live.fire_available) {
+        overlay::MenuItem fires = menu_item(Kind::Choice, kFire, "Fire", impl.live.fire ? 1 : 0);
+        fires.options = {"Original", "Enhanced"};
+        fires.detail = "Softer firelight and finer flames.";
+        video.push_back(fires);
+    }
     const TextureFilter filter = impl.live.texture_filter.load();
     overlay::MenuItem tex_filter = menu_item(Kind::Choice, kTextureFilter, "Texture filtering", static_cast<int>(filter));
     tex_filter.options = {"Auto", "Linear", "Nearest"};
@@ -1364,6 +1370,7 @@ void save_controls(const Session &impl) {
         if (impl.widescreen_known) out << "option.widescreen=" << (impl.live.widescreen ? "true" : "false") << "\n";
         if (impl.smaa_known) out << "option.smaa=" << (impl.live.smaa ? "true" : "false") << "\n";
         if (impl.fps_counter_offered) out << "option.fpsCounter=" << (impl.live.fps_counter ? "true" : "false") << "\n";
+        if (impl.live.fire_available) out << "option.fire=" << (impl.live.fire ? "enhanced" : "original") << "\n";
         if (impl.texture_filter_changed) {
             out << "option.textureFilter=" << texture_filter_name(impl.live.texture_filter.load()) << "\n";
         }
@@ -1860,6 +1867,10 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
         case kShadowQuality:
             impl.live.shadow_quality = std::clamp(e.value, 0, 2);
             impl.shadows_known = true;
+            save_controls(impl);
+            break;
+        case kFire:
+            impl.live.fire = e.value != 0;
             save_controls(impl);
             break;
         case kAmbientOcclusion:
@@ -2621,7 +2632,7 @@ void Session::attach(Runtime &rt, std::function<void()> extra) {
             // PSP's 480:272 up to 32:9). Only the GPU renderers stretch the picture; a view narrower than 480:272 keeps the
             // game as it is.
             {
-                float aspect = 0.0f;
+                float aspect = 0.0f, view = 0.0f;
                 int pixel_w = 0, pixel_h = 0;
                 impl->io.view_pixel_size(pixel_w, pixel_h);
                 if (impl->live.widescreen.load(std::memory_order_relaxed) && impl->gpu_state == 1 && pixel_w > 0 &&
@@ -2629,8 +2640,12 @@ void Session::attach(Runtime &rt, std::function<void()> extra) {
                     const float window = static_cast<float>(pixel_w) / static_cast<float>(pixel_h);
                     const float place = impl->live.widest.load(std::memory_order_relaxed);
                     const float widest = place > 0.0f ? std::clamp(place, 480.0f / 272.0f, 32.0f / 9.0f) : 32.0f / 9.0f;
-                    if (window > 480.0f / 272.0f * 1.01f) aspect = std::min(window, widest);
+                    if (window > 480.0f / 272.0f * 1.01f) {
+                        aspect = std::min(window, widest);
+                        view = std::min(window, 32.0f / 9.0f);
+                    }
                 }
+                impl->live.view_aspect.store(view, std::memory_order_relaxed);
                 impl->live.wide_aspect.store(aspect, std::memory_order_relaxed);
             }
             if (menu_script->on()) menu_script->poll(*impl, *console);

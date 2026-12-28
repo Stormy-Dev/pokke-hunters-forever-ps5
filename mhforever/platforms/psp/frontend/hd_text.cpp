@@ -2,6 +2,7 @@
 
 #include "texture_images.hpp"
 #include "texture_pack.hpp"
+#include "zip_archive.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -75,7 +76,7 @@ std::shared_ptr<const HdText::SheetGlyph> HdText::sheet_glyph(const font_glyphs:
         std::snprintf(name, sizeof name, "glyphs-%04X.png", static_cast<unsigned>(block));
         std::filesystem::path path;
         std::error_code ec;
-        if (pack_folder != nullptr && std::filesystem::exists(*pack_folder / name, ec)) path = *pack_folder / name;
+        if (pack_folder != nullptr && textures::file_there(*pack_folder / name)) path = *pack_folder / name;
         else if (!builtin_folder_.empty() && std::filesystem::exists(textures::from_utf8(builtin_folder_) / name, ec)) {
             path = textures::from_utf8(builtin_folder_) / name;
         }

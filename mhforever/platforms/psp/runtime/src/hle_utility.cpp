@@ -787,6 +787,8 @@ const HleFunction kFunctions[] = {
 
 } // namespace
 
+void finish_save(Runtime &rt) { rt.state<SaveJob>().finish(rt, true); }
+
 std::span<const HleFunction> utility_functions() { return kFunctions; }
 
 } // namespace mhf::psp::hle

@@ -43,7 +43,7 @@ struct ScreenPoint {
     float x{}, y{}, z{}, inv_w{1};
     std::uint32_t color{}, specular{};
     enum Place : std::uint32_t {
-        Held,    // in front of the near plane and within the GE's 4096x4096 screen coordinate space
+        Held,    // in front of the near plane and within the GE's screen coordinate space (guard_band.hpp)
         Behind,  // not in front of the near plane: its triangles are clipped
         Outside, // past the coordinate space: its triangles are dropped
     } place{Held};
@@ -127,6 +127,10 @@ public:
     // A 3D triangle (clip space) that has to be clipped, or that a backend does not take as it is: clips it against the
     // near plane and hands what reaches the screen to Backend::triangle.
     void clip_triangle(const Vertex &a, const Vertex &b, const Vertex &c);
+    // A 3D triangle (clip space) with a corner Outside was not drawn (MHF_GUARD_BAND_LOG counts them).
+    void left_out(const Vertex &a, const Vertex &b, const Vertex &c) {
+        if (LeftOut::on()) left_out_.add({{{a.x, a.y, a.z, a.w}, {b.x, b.y, b.z, b.w}, {c.x, c.y, c.z, c.w}}});
+    }
 
 private:
     bool decode_texture_fast(const TextureInfo &t, std::uint32_t *out) const;
@@ -223,6 +227,8 @@ private:
 
 
     Backend *backend_{};
+    GuardBand guard_band_; // the backend's, for the commands being worked out
+    LeftOut left_out_{"the game's own pictures (by display list)"};
     std::uint64_t clut_generation_{};
     mutable std::array<std::uint64_t, 4> palette_hash_{}; // palette_hash's last answer and what it was worked out from
     std::uint32_t clut_last_bytes_{}, clut_max_bytes_{};

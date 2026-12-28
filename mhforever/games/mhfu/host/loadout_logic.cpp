@@ -1,7 +1,9 @@
 #include "loadout_logic.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <fstream>
 #include <sstream>
 
 namespace mhf::mhfu {
@@ -239,6 +241,21 @@ std::optional<std::size_t> unsaved_page(const Loadouts &loadouts, const PageSets
     for (std::size_t p = 0; p < kEquipmentPages; ++p)
         if (p != loadouts.page && loadouts.stored[p] == current) return p;
     return std::nullopt;
+}
+
+std::filesystem::path loadouts_file(const std::filesystem::path &folder, const std::string &disc, const std::string &hunter) {
+    const bool known = !disc.empty() && std::ranges::all_of(disc, [](unsigned char c) { return std::isalnum(c) != 0; });
+    return folder / (known ? disc : "unknown-disc") / ("hunter-" + hunter + ".txt");
+}
+
+std::string read_loadouts(const std::filesystem::path &folder, const std::string &disc, const std::string &hunter) {
+    std::error_code ec;
+    std::filesystem::path path = loadouts_file(folder, disc, hunter);
+    if (!std::filesystem::exists(path, ec)) path = folder / ("hunter-" + hunter + ".txt");
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
 }
 
 std::string format_loadouts(const Loadouts &l) {

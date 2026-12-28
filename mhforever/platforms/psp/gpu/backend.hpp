@@ -7,6 +7,8 @@
 // primitives go to the backend instead of the software rasterizer; the backend reads the rest of the draw state
 // (textures, blending, tests, framebuffer) from the GE registers through the Ge it is given.
 
+#include "guard_band.hpp"
+
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -70,6 +72,8 @@ public:
         (void)count;
         return false;
     }
+    // The space the corners of a 3D triangle have to land in for it to be drawn, asked before each group of commands.
+    [[nodiscard]] virtual GuardBand guard_band() const { return {}; }
     // A drawing command starts (called even when nothing of it reaches the screen).
     virtual void draw_started(const DrawInfo &draw) { (void)draw; }
     // Axis-aligned rectangle between two corners; color, depth and fog come from `b`.

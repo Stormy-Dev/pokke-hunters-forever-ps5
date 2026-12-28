@@ -26,6 +26,8 @@
 
 namespace mhf::psp::textures {
 
+class ZipArchive;
+
 enum class HashKind { Quick, Xxh32, Xxh64 };
 
 struct Options {
@@ -114,6 +116,8 @@ public:
     // Opens the pack in `folder` for the release `game_id` ("ULES01213"; empty: any). The ini is the one whose [games]
     // lists the release, else one named for its region (textures_FU_EU.ini, *_US*, *_JP*), else textures.ini. Returns
     // nullptr with `error` set when there is none, it cannot be read, or its [games] names only other titles.
+    // `folder` may also be a ZIP archive, or a folder in one ("/usb/pack.zip/MAIN"): the pack is found in it at any depth and
+    // read where it is, without unpacking it (zip_archive.hpp).
     static std::unique_ptr<Pack> open(const std::filesystem::path &folder, const std::string &game_id, std::string &error);
 
     // The folder holding a pack inside `chosen`: itself, or a single sub-folder that holds an ini (a pack's MAIN), or
@@ -141,6 +145,8 @@ public:
                 std::uint32_t &covered_height) const;
     // The entry for a key, trying the wildcard forms PPSSPP tries (no address, no palette, no data hash...).
     [[nodiscard]] Match find(const Key &key) const;
+    // Both for a texture, and what a pack made for one release names by address found in the others too. `key`: the texture's.
+    [[nodiscard]] Match match(const TextureFacts &facts, const MemoryReader &memory, Key &key) const;
     // An image file of the pack: the path to read (the name as the ini spells it, or found again in another case).
     [[nodiscard]] std::filesystem::path path_of(const std::string &image) const;
 
@@ -150,14 +156,23 @@ private:
     };
     template <typename T>
     const T *lookup(const std::unordered_map<Key, T, KeyHash> &map, const Key &key) const;
+    using Size = std::pair<std::uint32_t, std::uint32_t>;
+    static std::uint32_t buffer_width_of(const TextureFacts &facts);
+    // `range`: the part of the texture to hash, nullptr for all of it.
+    bool key_of(const TextureFacts &facts, const MemoryReader &memory, const Size *range, Key &key, std::uint32_t &covered_width,
+                std::uint32_t &covered_height) const;
     bool parse(const std::filesystem::path &ini, std::string &error);
     void add_named_images();
+    bool open_archive(const std::filesystem::path &chosen, const std::string &game_id, std::string &error);
+    [[nodiscard]] std::vector<std::string> top_files() const; // the names of the files in the pack's folder itself
 
     std::filesystem::path folder_, ini_;
+    std::shared_ptr<const ZipArchive> zip_; // the archive the pack is in, or nullptr
+    std::string inside_;                    // and its folder there: "" or "MAIN/"
     Options options_;
     std::unordered_map<Key, Entry, KeyHash> entries_;
     std::unordered_map<Key, Filter, KeyHash> filters_;
-    std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>> hash_ranges_; // addr << 32 | w << 16 | h
+    std::unordered_map<std::uint64_t, Size> hash_ranges_; // addr << 32 | w << 16 | h
     std::unordered_map<std::uint32_t, float> reduce_ranges_;                                   // w << 16 | h
     std::vector<std::string> games_, warnings_;
     // Lower-case relative path -> as on disk, built the first time a name is not found as spelled (Linux is

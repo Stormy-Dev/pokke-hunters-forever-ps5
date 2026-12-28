@@ -164,14 +164,24 @@ public:
         world({1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.5f, 0});
         {
             const std::uint32_t at = vertex_bytes();
-            const float a = 150.0f, h = 400.0f;
-            quad(kBox, {-a, 0, a}, {a, 0, a}, {a, h, a}, {-a, h, a});     // front
-            quad(kBox, {a, 0, -a}, {-a, 0, -a}, {-a, h, -a}, {a, h, -a}); // back
-            quad(kBox, {a, 0, a}, {a, 0, -a}, {a, h, -a}, {a, h, a});     // right
-            quad(kBox, {-a, 0, -a}, {-a, 0, a}, {-a, h, a}, {-a, h, -a}); // left
-            quad(kBox, {-a, h, a}, {a, h, a}, {a, h, -a}, {-a, h, -a});   // top
-            quad(kBox, {-a, 0, -a}, {a, 0, -a}, {a, 0, a}, {-a, 0, a});   // bottom
+            box(kBox, 150.0f, 400.0f);
             draw(at, 3u, 36u);
+        }
+        if (figures_) {
+            // Characters (skinned, one bone that leaves them as they are): the hunter, with the most triangles, and another.
+            put(0x2Au << 24u);
+            for (const float v : {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}) put(float_command(0x2Bu, v));
+            put((0x12u << 24u) | (7u << 2u) | (3u << 7u) | (1u << 9u)); // and an 8-bit weight
+            for (const int who : {0, 1}) {
+                world({1, 0, 0, 0, 1, 0, 0, 0, 1, who == 0 ? 800.0f : figure_x_, 0.0f, who == 0 ? 200.0f : kFigureZ});
+                const std::uint32_t at = vertex_bytes();
+                weighted_ = true;
+                const int rounds = who == 0 ? 3 : 1;
+                for (int i = 0; i < rounds; ++i) box(kBox, 40.0f, 170.0f);
+                weighted_ = false;
+                draw(at, 3u, static_cast<std::uint32_t>(rounds) * 36u);
+            }
+            put((0x12u << 24u) | (7u << 2u) | (3u << 7u));
         }
         if (effect_) {
             // A see-through sheet (white, half its alpha) hanging 60 over the ground, between the camera and the box's shadow,
@@ -201,6 +211,11 @@ public:
         ge_.run(kList, 0, {});
     }
     void set_effect(bool on) { effect_ = on; }
+    void set_figures(bool on, float x = 0.0f) {
+        figures_ = on;
+        figure_x_ = x;
+    }
+    static constexpr float kFigureZ = 1400.0f;
     void set_lens(float lens) { lens_ = lens; }
     [[nodiscard]] std::uint32_t vram(std::uint32_t x, std::uint32_t y) const {
         std::uint32_t c = 0;
@@ -242,7 +257,19 @@ private:
         const std::uint16_t pad = 0;
         bytes(&pad, 2);
     }
+    void box(std::uint32_t colour, float a, float h) { // 2a wide, h tall
+        quad(colour, {-a, 0, a}, {a, 0, a}, {a, h, a}, {-a, h, a});     // front
+        quad(colour, {a, 0, -a}, {-a, 0, -a}, {-a, h, -a}, {a, h, -a}); // back
+        quad(colour, {a, 0, a}, {a, 0, -a}, {a, h, -a}, {a, h, a});     // right
+        quad(colour, {-a, 0, -a}, {-a, 0, a}, {-a, h, a}, {-a, h, -a}); // left
+        quad(colour, {-a, h, a}, {a, h, a}, {a, h, -a}, {-a, h, -a});   // top
+        quad(colour, {-a, 0, -a}, {a, 0, -a}, {a, 0, a}, {-a, 0, a});   // bottom
+    }
     void put_vertex(std::uint32_t colour, const std::array<float, 3> &p) {
+        if (weighted_) {
+            const std::uint32_t weight = 0x80u; // 1, and three bytes up to the colour
+            bytes(&weight, 4);
+        }
         bytes(&colour, 4);
         bytes(p.data(), 12);
     }
@@ -263,7 +290,8 @@ private:
 
     psprecomp::GuestMemory &memory_;
     mhf::psp::gpu::Ge ge_;
-    bool effect_{};
+    bool effect_{}, figures_{}, weighted_{};
+    float figure_x_{};
     float lens_ = kLens;
     std::vector<std::uint32_t> list_;
     std::vector<std::uint8_t> vertices_;
@@ -568,6 +596,134 @@ void check_zoom(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) 
     }
 }
 
+// A character that is not the hunter (shadow_figures.hpp): its shadow is as dark with a small map of its own as in the big map
+// alone, and sharper; it never gets lighter or darker while it goes from one to the other, nor when it moves, and the
+// in-between pictures have it between the flips.
+void check_figures(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) {
+    using namespace mhf::psp;
+    constexpr std::uint32_t kW = 1920, kH = 1088;
+    auto view = vk::ViewTarget::create(context, kW, kH);
+    MHF_CHECK(view != nullptr);
+    if (!view) return;
+    LiveSettings live;
+    live.shadow = true;
+    live.shadow_quality = 0;
+    live.ambient_occlusion = false; // it would count as the shadow's edge
+    auto backend = make_vulkan_backend(context, view.get(), 4, memory, TextureFilter::Auto, nullptr, &live, 60);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    std::vector<std::uint32_t> picture;
+    std::uint32_t w = 0, h = 0;
+    const auto fields = [](bool on) {
+#if defined(_WIN32)
+        _putenv_s("MHF_SHADOW_FIGURES", on ? "1" : "0");
+#else
+        setenv("MHF_SHADOW_FIGURES", on ? "1" : "0", 1);
+#endif
+    };
+    // The ground around the character's shadow, which falls to the left: how dark at the darkest, how many pixels are about as
+    // dark as that, how many lie at the edge between, and where the shadow is across.
+    struct Seen {
+        int core = 255, dark = 0, edge = 0;
+        double x = 0.0;
+    };
+    const auto look = [&](float from, float to) {
+        Seen seen;
+        MHF_CHECK(view->read(picture, w, h) && w == kW && h == kH);
+        if (picture.size() != std::size_t{kW} * kH) return seen;
+        float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        const float a[3] = {from, 0.0f, Scene::kFigureZ - 130.0f}, b[3] = {to, 0.0f, Scene::kFigureZ + 130.0f};
+        screen_of(a, x0, y0);
+        screen_of(b, x1, y1);
+        const auto at = [](float v, std::uint32_t most) { return std::min(static_cast<std::uint32_t>(std::max(v, 0.0f) * 4.0f), most - 1u); };
+        std::vector<std::pair<std::uint32_t, int>> ground;
+        for (std::uint32_t y = at(y0, kH); y < at(y1, kH); ++y) {
+            for (std::uint32_t x = at(x0, kW); x < at(x1, kW); ++x) {
+                const std::uint32_t c = picture[y * w + x];
+                if ((c & 0xFFu) != (c >> 8u & 0xFFu) || (c & 0xFFu) != (c >> 16u & 0xFFu)) continue; // not the ground
+                ground.emplace_back(x, grey(c));
+                seen.core = std::min(seen.core, grey(c));
+            }
+        }
+        const int light = grey(kGround), step = std::max((light - seen.core) / 6, 1);
+        for (const auto &[x, g] : ground) {
+            if (g <= seen.core + step) ++seen.dark;
+            else if (g < light - step) ++seen.edge;
+            seen.x += g < light - step ? static_cast<double>(x) : 0.0;
+        }
+        seen.x /= std::max(seen.dark + seen.edge, 1);
+        return seen;
+    };
+    std::vector<Seen> all; // every picture of a stretch
+    float from = -260.0f, to = 60.0f;
+    const auto flips = [&](int n, float x0, float x1) {
+        all.clear();
+        for (int i = 0; i < n; ++i) {
+            scene.set_figures(true, i % 2 == 0 ? x0 : x1);
+            scene.picture(i % 2 == 0 ? 460.0f : 470.0f);
+            backend->flush();
+            backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+            while (backend->next_wakeup()) {
+                backend->tick();
+                all.push_back(look(from, to));
+            }
+        }
+    };
+    const auto save = [&](const char *name) { // MHF_TEST_SHADOW_DUMP=<folder>, for looking at it
+        const char *folder = std::getenv("MHF_TEST_SHADOW_DUMP");
+        if (folder == nullptr) return;
+        if (std::FILE *f = std::fopen((std::string(folder) + "/" + name + ".ppm").c_str(), "wb")) {
+            std::fprintf(f, "P6\n%u %u\n255\n", w, h);
+            for (const std::uint32_t c : picture) {
+                const unsigned char rgb[3] = {static_cast<unsigned char>(c), static_cast<unsigned char>(c >> 8u), static_cast<unsigned char>(c >> 16u)};
+                std::fwrite(rgb, 1, 3, f);
+            }
+            std::fclose(f);
+        }
+    };
+    const auto tell = [](const char *name, const Seen &s) { std::printf("%s: core %d, dark %d, edge %d, at %.1f\n", name, s.core, s.dark, s.edge, s.x); };
+    fields(false);
+    flips(8, 0.0f, 0.0f);
+    const Seen big = all.back();
+    tell("character, big map", big);
+    save("figure_big_map");
+    MHF_CHECK(big.core < grey(kGround) - 30 && big.dark > 100);
+    // It gets a field: from as soft as it was to sharp, and as dark in every picture.
+    fields(true);
+    flips(20, 0.0f, 0.0f);
+    int lightest = 0, darkest = 255;
+    for (const Seen &s : all) lightest = std::max(lightest, s.core), darkest = std::min(darkest, s.core);
+    const Seen fine = all.back();
+    tell("character, first picture with a field", all.front());
+    tell("character, its own field", fine);
+    save("figure_own_field");
+    std::printf("on its way: the core %d to %d\n", darkest, lightest);
+    MHF_CHECK(lightest <= big.core + 6 && darkest >= big.core - 6); // never gone, never twice as dark
+    MHF_CHECK(fine.edge * 10 < big.edge * 6);
+    MHF_CHECK(all.front().edge * 10 > fine.edge * 13);
+    // It moves to and fro: each in-between picture has it in one place between the two, as dark and as sharp.
+    from = -320.0f, to = 120.0f;
+    flips(8, -50.0f, 50.0f);
+    const Seen right = all.back();
+    double least = 1e9, most = 0.0;
+    int soft = 0;
+    for (std::size_t i = all.size() / 2; i < all.size(); ++i) {
+        least = std::min(least, all[i].x), most = std::max(most, all[i].x);
+        MHF_CHECK(all[i].core <= big.core + 6 && all[i].core >= big.core - 6);
+        soft += all[i].edge * 10 > fine.edge * 15 ? 1 : 0;
+    }
+    int halfway = 0;
+    for (std::size_t i = all.size() / 2; i < all.size(); ++i) halfway += all[i].x > least + 0.3 * (most - least) && all[i].x < least + 0.7 * (most - least) ? 1 : 0;
+    std::printf("character moving: from %.1f to %.1f, last at %.1f, %d pictures halfway, %d soft\n", least, most, right.x, halfway, soft);
+    MHF_CHECK(most - least > 20.0 && halfway > 0 && soft == 0);
+#if defined(_WIN32)
+    _putenv_s("MHF_SHADOW_FIGURES", "");
+#else
+    unsetenv("MHF_SHADOW_FIGURES");
+#endif
+}
+
 // The internal resolution changed while in-between pictures with everything on (shadows, occlusion, smoothing) are shown and
 // the menu is open over them, step by step down to the PSP's own and in leaps: the pictures stay right at each. (The game went
 // away on the PS5 seconds after 8x to 1x, 2026-12-24.) Under the validation layer nothing may be told either.
@@ -616,6 +772,68 @@ void check_scale(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory)
         MHF_CHECK(pixel(at.shade) < grey(kGround) - 30);
         MHF_CHECK(pixel(at.sun) >= grey(kGround) - 3);
     }
+}
+
+// Two players: the shade at the picture's full size, and at half of it once the GPU is said to have no time left (ShadowLoad).
+void check_load(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) {
+    using namespace mhf::psp;
+    auto view = vk::ViewTarget::create(context, 480, 272);
+    MHF_CHECK(view != nullptr);
+    if (!view) return;
+    LiveSettings live;
+    live.shadow = true;
+    live.views = 2;
+    auto backend = make_vulkan_backend(context, view.get(), 2, memory, TextureFilter::Auto, nullptr, &live, 60);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    const Probes at = probes();
+    std::vector<std::uint32_t> picture;
+    std::uint32_t w = 0, h = 0;
+    const auto look = [&](const char *name) {
+        MHF_CHECK(view->read(picture, w, h) && w == 480u && h == 272u);
+        if (picture.size() != 480u * 272u) return;
+        const auto pixel = [&](const std::uint32_t *p) { return grey(picture[p[1] * w + p[0]]); };
+        std::printf("%s: shade %d, sun %d\n", name, pixel(at.shade), pixel(at.sun));
+        MHF_CHECK(pixel(at.shade) < grey(kGround) - 30);
+        MHF_CHECK(pixel(at.sun) >= grey(kGround) - 3);
+    };
+    // Always an even number of flips, so the marker is in the same place in every picture looked at.
+    const auto flips = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            scene.picture(i % 2 == 0 ? 460.0f : 470.0f);
+            backend->flush();
+            backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+            for (int ticks = 0; ticks < 3 && backend->next_wakeup(); ++ticks) backend->tick();
+        }
+    };
+    const auto differing = [](const std::vector<std::uint32_t> &a, const std::vector<std::uint32_t> &b) {
+        int n = 0;
+        for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) n += ((a[i] ^ b[i]) & 0xFFFFFFu) != 0 ? 1 : 0;
+        return n;
+    };
+    flips(6);
+    look("two players, full size");
+    const std::vector<std::uint32_t> full = picture;
+    flips(4);
+    look("two players, full size still");
+    const int still = differing(full, picture);
+    // Another view that keeps the GPU busy all of the time.
+    const int other = 0;
+    context.shadow_load.view(&other, 120.0, 1920.0 * 1088.0, true, false);
+    for (int i = 0; i < 400; ++i) context.shadow_load.frame(1e12 + 2.0 * i, 1e12 + 2.0 * i + 2.0, true);
+    MHF_CHECK(context.shadow_load.half());
+    flips(4);
+    look("two players, half size");
+    // The shadows' edges are coarser: without a difference the half size was never drawn.
+    const int coarser = differing(full, picture);
+    std::printf("pixels that differ: %d at full size, %d at half\n", still, coarser);
+    MHF_CHECK(coarser > 2 * still + 20);
+    context.shadow_load.leave(&other);
+    live.views = 1;
+    flips(4);
+    look("one player again");
+    MHF_CHECK(!context.shadow_load.half());
 }
 
 // No memory: images over a size are refused, as on a console whose memory is full.
@@ -857,7 +1075,9 @@ int main() {
     psprecomp::GuestMemory memory(32u * 1024u * 1024u);
     check_between(*context, memory);
     check_zoom(*context, memory);
+    check_figures(*context, memory);
     check_scale(*context, memory);
+    check_load(*context, memory);
     check_rate(*context, memory);
     check_no_memory(*context, memory);
     check_quality(*context, memory);

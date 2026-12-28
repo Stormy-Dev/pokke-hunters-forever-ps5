@@ -312,7 +312,7 @@ struct VkPresenter::Impl {
             say("[vk]   mode %ux%u @ %u mHz", p.visibleRegion.width, p.visibleRegion.height, p.refreshRate);
             infos.push_back({static_cast<int>(p.visibleRegion.width), static_cast<int>(p.visibleRegion.height), p.refreshRate});
         }
-        const VkDisplayModePropertiesKHR *chosen = &modes[static_cast<std::size_t>(choose_mode(infos, options.target_w, options.target_h))];
+        const VkDisplayModePropertiesKHR *chosen = &modes[static_cast<std::size_t>(choose_mode(infos, options.target_w, options.target_h, options.want_mhz))];
         extent = chosen->parameters.visibleRegion;
         refresh = chosen->parameters.refreshRate;
         std::uint32_t plane_count = 0;

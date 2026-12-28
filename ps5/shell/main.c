@@ -213,6 +213,19 @@ void ps5_heapinfo(char *buf, size_t len)
              s.arenas, s.libc_fallbacks);
 }
 
+/* The memory left to this process, before and after something large. The console tells of direct memory only its largest free block. */
+extern int32_t sceKernelAvailableDirectMemorySize(int64_t from, int64_t to, size_t alignment, int64_t *start, size_t *bytes);
+void ps5_meminfo(char *buf, size_t len)
+{
+    size_t flexible = 0, direct = 0;
+    int64_t start = 0;
+    char heap[200];
+    int32_t rf = sceKernelAvailableFlexibleMemorySize(&flexible);
+    int32_t rd = sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 16384, &start, &direct);
+    ps5_heapinfo(heap, sizeof heap);
+    snprintf(buf, len, "flexible free %zu MiB (0x%x), direct free %zu MiB in one piece (0x%x); %s", flexible >> 20, (unsigned)rf, direct >> 20, (unsigned)rd, heap);
+}
+
 /* Every import of the eboot, as build-title.sh generated it: the loader binds an import the console
  * does not export to NULL without a word; logged here, before anything calls one. */
 int ps5_import_count(void);

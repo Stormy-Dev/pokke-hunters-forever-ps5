@@ -25,22 +25,24 @@ constexpr std::uint32_t kDynamicNodes = 20, kDynamicNodeSize = 32, kStaticNodeSi
 constexpr std::uint32_t kInventorySlots = 25, kCircle = 0x2000;
 // What a held Square needs (games/shared/hold_to_gather.hpp). Pokke Farm's part was found 2026-12-07 with PPSSPP's
 // debugger, at the farm.
-constexpr HoldLayout kHoldLayout{.game_sys = region::mh_game_sys.value_or(0),
-                                 .player_manager = region::mh_player_manager.value_or(0),
-                                 .cockpit = region::mh_cockpit.value_or(0),
-                                 .pad_pressed = region::mh_pad_pressed.value_or(0),
-                                 .stage_manager = region::mh_stage_manager.value_or(0),
-                                 .stage_nodes = region::mh_stage_gathering_nodes.value_or(0),
-                                 .dynamic_nodes = region::mh_gathering_dynamic_nodes.value_or(0),
-                                 .farm_control = region::mh_farm_control.value_or(0),
-                                 .cockpit_menu = kCockpitMenu,
-                                 .inventory = 0x6AEA6,
-                                 .selected_item = kPlayerSelectedItem,
-                                 .dynamic_node_size = kDynamicNodeSize,
-                                 .farm = 0x6A238,
-                                 .farm_spot = 0x554,
-                                 .pickaxes = {0x90, 0x91, 0x92, 0x4C9},
-                                 .bug_nets = {0x94, 0x95, 0x96, 0x4CA}};
+HoldLayout hold_layout() {
+    return {.game_sys = region::mh_game_sys.value_or(0),
+            .player_manager = region::mh_player_manager.value_or(0),
+            .cockpit = region::mh_cockpit.value_or(0),
+            .pad_pressed = region::mh_pad_pressed.value_or(0),
+            .stage_manager = region::mh_stage_manager.value_or(0),
+            .stage_nodes = region::mh_stage_gathering_nodes.value_or(0),
+            .dynamic_nodes = region::mh_gathering_dynamic_nodes.value_or(0),
+            .farm_control = region::mh_farm_control.value_or(0),
+            .cockpit_menu = kCockpitMenu,
+            .inventory = 0x6AEA6,
+            .selected_item = kPlayerSelectedItem,
+            .dynamic_node_size = kDynamicNodeSize,
+            .farm = 0x6A238,
+            .farm_spot = 0x554,
+            .pickaxes = {0x90, 0x91, 0x92, 0x4C9},
+            .bug_nets = {0x94, 0x95, 0x96, 0x4CA}};
+}
 constexpr std::uint8_t kMiningAction = 0x51, kBugAction = 0x52;
 constexpr std::uint64_t kHintLifetimeUs = 150'000;
 
@@ -282,7 +284,7 @@ void Gathering::update(psp::Runtime &rt, psp::Context &ctx) {
 }
 void Gathering::pad_updated(psp::Runtime &rt, const psp::Context &ctx) {
     if (!square_) {
-        square_.emplace(kHoldLayout);
+        square_.emplace(hold_layout());
         square_->circle = false; // update() repeats Circle, with the tools it chooses
     }
     square_->on = hold_to_gather;

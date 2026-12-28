@@ -873,7 +873,7 @@ void Replay::prepare_draw(std::uint32_t n) {
 }
 
 // Interpolation v2: the batch's triangles before clipping, each moved by its draw's transform at this moment
-// (transforms_), clipped against the near plane, dropped when a point leaves the GE's 4096x4096 space, and placed on
+// (transforms_), clipped against the near plane, dropped when a point leaves the GE's space (guard_band), and placed on
 // the screen through its draw's viewport, as Ge::draw_triangle does for the flip itself.
 // From u to the fog, a RawVertex and a ScreenVertex are the same.
 constexpr std::size_t kLook = sizeof(RawVertex) - offsetof(RawVertex, u);
@@ -895,6 +895,11 @@ std::size_t Replay::place_batch(std::size_t batch, const BatchView &entry, std::
         for (int k = 0; k < 3; ++k) c.spec[k] = l(p.spec[k], q.spec[k]);
         return c;
     };
+    const auto left_out = [this](const Lanes4 (&p)[3]) {
+        std::array<std::array<float, 4>, 3> corners;
+        for (std::size_t i = 0; i < 3; ++i) corners[i] = {p[i][0], p[i][1], p[i][2], p[i][3]};
+        left_out_.add(corners);
+    };
     std::size_t count = 0;
     // The draw of the triangles before (a draw's triangles follow one another): its transform and viewport copied, so
     // that writing the vertices out does not make them read again.
@@ -905,6 +910,7 @@ std::size_t Replay::place_batch(std::size_t batch, const BatchView &entry, std::
     const Draw *draw = nullptr;
     const RawTriangle *const raw = entry.raw->data();
     const DeformTriangle *const deform = deform_points_.data();
+    const gpu::GuardBand band = guard_band;
     for (std::size_t k = from; k < to; ++k) {
         const RawTriangle &tri = raw[k];
         if (tri.draw != current) {
@@ -960,9 +966,12 @@ std::size_t Replay::place_batch(std::size_t batch, const BatchView &entry, std::
             for (int i = 0; i < 3; ++i) {
                 inv_w[i] = 1.0f / at[i][3];
                 on[i] = at[i] * inv_w[i] * scale + centre;
-                outside |= !(on[i][0] >= 0.0f && on[i][0] < 4096.0f && on[i][1] >= 0.0f && on[i][1] < 4096.0f);
+                outside |= !band.holds(on[i][0], on[i][1]);
             }
-            if (outside) continue;
+            if (outside) {
+                if (gpu::LeftOut::on()) left_out(at);
+                continue;
+            }
             for (int i = 0; i < 3; ++i) {
                 ScreenVertex &g = out[count++];
                 g.x = on[i][0] - vp[6];
@@ -1010,12 +1019,15 @@ std::size_t Replay::place_batch(std::size_t batch, const BatchView &entry, std::
             }
             const float inv_w = 1.0f / c.w;
             const float sx = c.x * inv_w * vp[0] + vp[3], sy = c.y * inv_w * vp[1] + vp[4];
-            if (!(sx >= 0.0f && sx < 4096.0f && sy >= 0.0f && sy < 4096.0f)) {
+            if (!band.holds(sx, sy)) {
                 outside = true;
                 break;
             }
         }
-        if (outside) continue;
+        if (outside) {
+            if (gpu::LeftOut::on()) left_out(at);
+            continue;
+        }
         if (!any_clipped) {
             for (const Clip &c : in) to_screen(c, out[count++]);
             continue;
@@ -1096,6 +1108,7 @@ Matrix Replay::place_at(float t) {
     };
     in_shares(tasks_, group_draw_.size(), 512, transform_draws);
     in_shares(tasks_, chunks.size(), 1, place_chunks);
+    if (gpu::LeftOut::on()) left_out_.picture_done();
     return camera_t;
 }
 
@@ -1342,30 +1355,34 @@ int affordable_factor(int factor, int current, double cost_ms, double interval_m
     return 1;
 }
 
-int LateFlips::limit(double gap_ms, int factor, bool all_made) {
+bool LateFlips::late(double gap_ms, int factor, bool all_made) {
     constexpr double late_ms = 35.5, pause_ms = 200.0; // the game's two blanks are 33.4; a loading screen says nothing
     constexpr double blank_late_ms = 50.1;             // one blank late, the most a single flip counts for
-    constexpr int first_hold = 150, longest_hold = 900, calm_enough = 450;
+    constexpr int first_hold = 150, calm_enough = 450;
+    resting_ = hold_ > 0;
     if (factor <= 2 && hold_ == 0) {
         gap_ = short_ = 0.0;
-        return factor;
+        return false;
     }
     if (hold_ > 0) {
         if (--hold_ == 0) gap_ = short_ = 0.0, calm_ = 0;
-        return std::min(factor, 2);
+        return false;
     }
     // A single long gap (a zone loading, a hitch) is no pace: it counts as one late flip. Only flips late again and again do.
     if (gap_ms < pause_ms) gap_ = (gap_ <= 0.0 ? 33.4 : gap_) * 0.97 + std::min(gap_ms, blank_late_ms) * 0.03;
     if (gap_ms < pause_ms) short_ = short_ * 0.97 + (all_made ? 0.0 : 0.03);
-    if (gap_ > late_ms || short_ > 0.4) {
-        static const bool log = std::getenv("MHF_PLAN_LOG") != nullptr;
-        if (log) std::fprintf(stderr, "[plan] half the pictures for %d flips: gap %.1f ms, not all made %.0f %%, calm for %d\n", next_hold_, gap_, short_ * 100.0, calm_);
-        hold_ = next_hold_;
-        next_hold_ = std::min(next_hold_ * 2, longest_hold);
-        return 2;
-    }
+    if (gap_ > late_ms || short_ > 0.4) return true;
     if (++calm_ >= calm_enough) next_hold_ = first_hold;
-    return factor;
+    return false;
+}
+
+int LateFlips::hold(int factor) {
+    constexpr int longest_hold = 900;
+    static const bool log = std::getenv("MHF_PLAN_LOG") != nullptr;
+    if (log) std::fprintf(stderr, "[plan] half the pictures for %d flips: gap %.1f ms, not all made %.0f %%, calm for %d\n", next_hold_, gap_, short_ * 100.0, calm_);
+    hold_ = next_hold_;
+    next_hold_ = std::min(next_hold_ * 2, longest_hold);
+    return std::min(factor, 2);
 }
 
 void InterpolationLog::flip(int factor, const FramePacingTotals &totals, std::uint64_t shown, std::chrono::steady_clock::time_point now,

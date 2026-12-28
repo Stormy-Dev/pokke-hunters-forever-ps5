@@ -25,6 +25,7 @@
 //
 // No Vulkan and no window here: tested with a fake host (platforms/psp/tests/test_seat_hub.cpp).
 
+#include "join_invites.hpp"
 #include "session_io.hpp"
 #include "split_layout.hpp"
 
@@ -128,6 +129,7 @@ public:
         };
         std::vector<Player> seats;
         std::vector<std::string> waiting;
+        std::vector<std::string> invited; // those of them the hint over the game names now (join_invites.hpp)
         bool operator==(const Roster &) const = default;
     };
     [[nodiscard]] Roster roster() const;
@@ -211,6 +213,8 @@ private:
     std::array<std::atomic<bool>, host::kMaxSeats> leaving_{};
     bool drop_in_{}; // run_games', set before its threads start
     std::vector<std::string> waiting_; // roster(): the controllers without a seat
+    std::vector<std::string> invited_; // and those the hint names
+    JoinInvites invites_;              // the main thread's
 };
 
 // A player's SessionIO in split screen: its seat of the SeatHub. Everything is called on the session's thread.

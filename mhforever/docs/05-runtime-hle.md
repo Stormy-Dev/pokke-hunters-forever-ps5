@@ -82,7 +82,9 @@ are deterministic, cheap and avoid OS scheduling jitter. The scheduler stays beh
 
 **Implemented so far**: `IoFileMgrForUser` and `StdioForUser` over host folders (`ms0:`, `disc0:`/`umd0:`, `host0:`), with
 path normalization that cannot escape the device root; asynchronous calls complete immediately and keep their result for
-`sceIoWaitAsync`/`sceIoPollAsync`; `disc0:` is served straight from the player's ISO.
+`sceIoWaitAsync`/`sceIoPollAsync`; `disc0:` is served straight from the player's ISO. When reading it fails, the file is opened
+again (a drive that was away in rest mode); if it is not back within 5 seconds the program says so and ends with exit code 74
+(`kExitDiscGone`), after a save being written is done. Only the thread that reads waits meanwhile.
 
 - `disc0:/PSP_GAME/...` → read directly from the player's ISO through the ISO9660 reader.
 - Sector reads (`umd0:` / LBA): use the LBA manifest built when indexing.
@@ -247,6 +249,17 @@ is still missing beyond it (`neededKB`, and `overwriteKB` over the save already 
 Unite's data install (183 files, about 580 MB) reads anything else as "not enough free space"; until 2026-11-22 the total
 size went there and the install always stopped.
 
+**The data install without making it** (`RuntimeOptions::data_install_from_disc`, `runtime/src/data_install.hpp`; off by default).
+The files of Freedom Unite's data install are pieces of `DATA.BIN` as they lie on the disc: all of its 6657 files except 318 (the
+code overlays among them), one after another in whole blocks, in files of at most 0x370000 bytes. Which ones the game knows from
+a table in its executable, the SHA-1 of each file unscrambled and zeros for those left out; the runtime finds the table by the
+digests of a few small files. With the option, opening `<disc id>DAT\00000012` on the memory stick reads those pieces from the
+image, the list of the folder's files (mode 12) names all 183 and the three files of the system that the game asks for, and requests
+that would write or delete there succeed without doing anything. An install the player made is not read and not touched. An unknown
+disc leaves everything to the memory stick; one that cannot be read for the moment is asked again later. The game compares every
+file it reads from the install with its table. On a changed disc image one can differ: the game says so, turns its option off and
+reads from the disc. The runtime then compares the file it gave last itself, and has the option left off until the next start. While mods are on there is no data install, as before (`23-mods.md`).
+
 **Save encryption (2026-10-22).** The original system encrypts the data file with a 16-byte key that the game passes in the
 request (offset 0x5DC of `SceUtilitySavedataParam`; one key per version of the game: the European and American releases
 differ), and keeps AES-CMAC hashes of it in `PARAM.SFO` (`SAVEDATA_FILE_LIST` for the file, `SAVEDATA_PARAMS` for the rest).
@@ -309,6 +322,14 @@ mipmaps, bounding-box branches, face culling (its orientation rule is `[VERIFY]`
 space). There is no left/right/top/bottom clipping; instead, a triangle is discarded whole when any vertex in front of
 the near plane maps (screen position + screen offset) outside the 4096×4096 drawing space. Clipping against w ≈ 0
 instead produced giant stretched triangles in game scenes; translucent ones (haze layers) that write depth also hid the characters behind them for single frames, which looked like characters popping in and out.
+In a picture wider than the PSP's (*Widescreen* below) that space is sixteen times as wide and as high about its middle
+(`gpu/guard_band.hpp`, one rule for the GE and the in-between pictures of both GPU renderers; 2026-12-27). Freedom Unite's
+wide pictures are drawn from a nearer plane (20 instead of 30 at 32:9, `games/mhfu/host/wide_place.hpp`), and a corner
+between the two planes lands outside the PSP's space as soon as it is 158 units above or below the eye instead of 235: a wall
+beside the camera lost a whole triangle for a picture or two (seen in the Old Swamp), and one saw through it. The PSP's own
+shape and 16:9 keep the PSP's space, and with it what the game itself loses there. `MHF_GUARD_BAND=<times>` sets another
+size for wide pictures (1: the PSP's, as before), `MHF_GUARD_BAND_LOG=1` counts once a second the triangles left out
+although a part of them belongs in the picture (also those something nearer covers, or whose back it is).
 Because it writes real VRAM, render-to-texture and framebuffer reads work by construction; the Vulkan backend will keep
 the same state model and use the software path as its reference in tests.
 
@@ -322,6 +343,12 @@ loop, as a real interrupt would. `MHF_GE_SYNC=1` restores synchronous lists for 
 writes guest memory through direct pointers (no per-pixel bounds checks). Measured on a 2-core cloud VM in the
 opening scene: 18 → 25 fps; the software renderer is now the bottleneck (~28 ms per frame), hence the GPU backend.
 `[perf]` lines in the log report frames per second and display-list time every 5 s.
+`MHF_LATE_FLIPS=1` prints a `[late]` line for each of the game's pictures that came more than 40 ms after the one before
+(`MHF_LATE_FLIPS=<ms>`: another limit), for every player's game, two seconds after it: how long after the screen was last
+covered (a zone change) and how far a fade covers it (255: all of it), the game thread's CPU time, its longest wait, disc
+reads, overlays, calls of the interpreter and its wait for the drawing; then the drawing thread's gap, CPU time and steps (display lists, the
+shadows' plan, textures, pipelines, waits for the GPU and for the queue the players share), each with how often. Steps can
+lie within others. Each thread fills its own ring without a lock; without the variable nothing is timed.
 
 **Hardware renderer, OpenGL 3.3 (2026-10-17)**: `platforms/psp/frontend/gl_backend.cpp`, behind the
 `gpu::Backend` interface (`platforms/psp/gpu/backend.hpp`). The Ge keeps list processing, vertex decoding, T&L and
@@ -418,7 +445,7 @@ one ubershader (texture functions, fog, alpha test, depth range) and fixed-funct
   `homebrew_motiontest3d_interpolation_{v2,v1}[_vulkan]` check the same motion in 3D (`homebrew/motiontest3d`: quads
   with their own world matrices over still scenery) by both designs in both renderers at 60 and 120 fps.
   `MHF_VK_DUMP=<dir>` (+ `MHF_VK_DUMP_EVERY=n`) writes every picture shown, in-between ones included.
-- *Widescreen* (enhancement, off by default; `--widescreen`, the Video tab changes it while playing; 2026-11-11): in a window wider than 480:272 the game draws its 3D at the window's shape (up to 32:9; the camera hooks in `06-mhfu-module.md` §9) and a picture with 3D in it is stretched to the window. The game can ask for a narrower picture where it is (`Frontend::set_widest`, sides black; Freedom Unite 2026-12-25, `games/mhfu/host/wide_place.hpp`, looked at with the US version): the village's scenery ends beside the PSP's picture, so the village, its houses, the halls and the farm go up to 21:9 (64:27), and the village's camera flights keep to 16:9; quests have no limit. `MHF_WIDE_LOG=1` logs it. 2D drawn over such a picture is narrowed by as much, so it keeps its shape: the quest HUD toward the edge it sits at (the clock's layer to the left, the minimap and the item panel to the right, as the HUD scale places them), everything else toward the middle; what covers the whole screen (fades, backgrounds) is stretched with the picture. A narrowed draw is filtered and its texture coordinates pulled in by half a texel, as a sized HUD piece. A screen without 3D (menus, movies, loading) is shown at 480:272. The hunting horn's songs are drawn over the stretched picture, by the HUD at the left edge (top middle and the player's own spot stay around the middle). The in-game menu and the system dialogs keep 480:272. A window no wider than 480:272 and the software renderer change nothing. Both GPU renderers place the 2D with the same code (`frontend/hud_layout.*`, `HudLayout`; `psp_hud_layout` checks it with made-up draws). Name tags over hunters are 2D the game places where the head is (a weapon icon and a draw per letter): a small piece whose bottom sits on the top of a skinned 3D draw (a head or hood) is narrowed toward that draw's middle instead, and the other pieces of the same tag take the same anchor, so the tag stays over the head wherever the hunter is on screen. In a quest the names come another way, without the weapon icon (2026-12-17): Freedom 2 and Freedom Unite draw them letter by letter (8x14 each) in the clock's layer, after the name plates; Portable 3rd draws them all in one go in the layer before its HUD's. They are told apart by that size and place (`quest_tag_letter`, `each_quest_name`) and each is narrowed toward its own middle, so a name stays with its hunter also far away or behind a hill; the HUD size does not touch them either. Before, they counted as a part of the HUD and moved toward the left edge (wide window) or the top left corner (HUD size under 100 %), far from their hunter. Debugging: `MHF_WINDOW_SIZE=2560x1080` opens the window at that size and `MHF_WINDOW_HIDDEN=1` keeps it hidden (with `MHF_GL_DUMP`, wide pictures can be checked without a wide screen).
+- *Widescreen* (enhancement, off by default; `--widescreen`, the Video tab changes it while playing; 2026-11-11): in a window wider than 480:272 the game draws its 3D at the window's shape (up to 32:9; the camera hooks in `06-mhfu-module.md` §9) and a picture with 3D in it is stretched to the window. The game can ask for a narrower picture where it is (`Frontend::set_widest`, sides black; Freedom Unite 2026-12-25, `games/mhfu/host/wide_place.hpp`, looked at with the US version): the village's scenery ends beside the PSP's picture, so the village, its houses, the halls and the farm go up to 21:9 (64:27), and the village's camera flights keep to 16:9; quests have no limit. `MHF_WIDE_LOG=1` logs it. 2D drawn over such a picture is narrowed by as much, so it keeps its shape: the quest HUD toward the edge it sits at (the clock's layer to the left, the minimap and the item panel to the right, as the HUD scale places them), everything else toward the middle; what covers the whole screen (fades, backgrounds) is stretched with the picture. A see-through sheet the game hangs on the camera, sized to the PSP's picture, is widened with the picture (`HudLayout::note_3d`): a snowstorm's darkening, and since 2026-12-27 finer ones too, such as Freedom Unite's haze in the forest and hills, areas 8 and 10 (a flat trapezoid of 64 triangles). They are told from beams and dust in the scene by being near, equally far all over, in the middle and over all of the height. Weather of other shapes (Freedom Unite's streaks of rain, which slant away from the camera in several depths, and mist along the ground) is told by its draw's matrices since 2026-12-27: the model turns with the camera and sits at the eye or right in front of it (`HudLayout::hung_on_camera`). Each such sheet is a batch of its own. It is widened where it reaches about as far as the PSP's picture to both sides but not to the wider picture's edges, and left alone where it covers them; particles never are; checked with the game's models and made-up draws, `[VERIFY in the game]`. A narrowed draw is filtered and its texture coordinates pulled in by half a texel, as a sized HUD piece. A screen without 3D (menus, movies, loading) is shown at 480:272. The hunting horn's songs are drawn over the stretched picture, by the HUD at the left edge (top middle and the player's own spot stay around the middle). The in-game menu and the system dialogs keep 480:272. A window no wider than 480:272 and the software renderer change nothing. Both GPU renderers place the 2D with the same code (`frontend/hud_layout.*`, `HudLayout`; `psp_hud_layout` checks it with made-up draws). Name tags over hunters are 2D the game places where the head is (a weapon icon and a draw per letter): a small piece whose bottom sits on the top of a skinned 3D draw (a head or hood) is narrowed toward that draw's middle instead, and the other pieces of the same tag take the same anchor, so the tag stays over the head wherever the hunter is on screen. In a quest the names come another way, without the weapon icon (2026-12-17): Freedom 2 and Freedom Unite draw them letter by letter (8x14 each) in the clock's layer, after the name plates; Portable 3rd draws them all in one go in the layer before its HUD's. They are told apart by that size and place (`quest_tag_letter`, `each_quest_name`) and each is narrowed toward its own middle, so a name stays with its hunter also far away or behind a hill; the HUD size does not touch them either. Before, they counted as a part of the HUD and moved toward the left edge (wide window) or the top left corner (HUD size under 100 %), far from their hunter. Debugging: `MHF_WINDOW_SIZE=2560x1080` opens the window at that size and `MHF_WINDOW_HIDDEN=1` keeps it hidden (with `MHF_GL_DUMP`, wide pictures can be checked without a wide screen).
 - *Projected shadows* (enhancement, off by default; `--projected-shadows` or `MHF_SHADOW=1` turns them on; both GPU renderers): the hunter,
   the monsters and, with Whole map shadows, the scenery cast shadows from the game's own light, and sides turned away from
   it go dark. The Video tab of the in-game menu turns them on and off and sets Whole map shadows (`--no-whole-map-shadows`),
@@ -439,6 +466,13 @@ implementation possible later without touching the Ge.
 picks it (mhfu, mhf1, mhf2, mhp3 and the homebrew runner), `--renderer gl` is the default; Vulkan is experimental and
 OpenGL stays the default for now: the Vulkan renderer has every enhancement the OpenGL one has (2026-12-13), and stays opt-in
 until it has been played enough. What it does:
+  Two players' shadows are worked out at their pictures' full size (one player's, and three or four's, at half of it each way).
+  When the GPU has no time left for that, both views' go down to half (`frontend/shadow_load.hpp`, `ShadowLoad`, one for all
+  views of a GPU; `psp_shadow_load`): where pictures are shown on time (a console) once it was busy 90 % of half a second, else
+  when flips come late while it is busy. Only if that is not enough, in-between pictures are left out. The full size comes back when it would
+  leave a fifth of the time free: right after a zone has loaded for
+  both players, or after 20 s of that, longer when it was too early. The
+  ambient occlusion keeps its size. Each change is logged; `MHF_SHADOW_DOWN=1` or `2` keeps one size.
 - *Window*: SDL makes the window with `SDL_WINDOW_VULKAN` and hands over the loader (`SDL_Vulkan_GetVkGetInstanceProcAddr`)
   and the surface (`SDL_Vulkan_CreateSurface`, `SdlHost::vulkan_window`). Every function is loaded through it
   (`frontend/vk_api.hpp`); nothing links against a Vulkan library, so a machine without Vulkan still runs OpenGL. The
@@ -486,6 +520,20 @@ until it has been played enough. What it does:
   interpolation: each session works out `wide_aspect` from its own view (`SessionIO::view_pixel_size`), so in split
   screen every player's picture has the shape of their part of the window, and in-between pictures take the shape of
   their flip; a weather overlay is recorded as placed and widened whenever it is drawn.
+- *Screens without 3D in a wide view* (2026-12-28): what is behind the game's menus and loading screens is one texture over
+  the whole screen, with the headings, windows and letters drawn over it. A game names those that hold no text of their
+  own by their content (`backdrops.hpp`; Freedom Unite's are in `wide_backdrops.hpp`): such a picture fills the view in shape, its
+  top and bottom cut off, and the rest is placed as over 3D, whether a model stands there or not. The loading
+  screen's map keeps the hunting grounds in the view and the marks on it move with it; it also fills the view where a place's
+  scenery is kept narrower. With both GPU renderers. A picture nobody named (the title, the choice of the language, movies)
+  keeps its shape, and with Vulkan its outermost pixels run on beside it, soft and darker
+  (`VulkanBackend::sides`, `sides.frag`), instead of black bars. `MHF_WIDE_BACKDROPS=0` and `MHF_SOFT_SIDES=0` give the old look;
+  `MHF_HUD_LOG=1` lists the hash of every texture that could be such a picture (`[backdrop]`). Checked by `psp_hud_layout` and
+  `psp_post_vk` with made-up pictures.
+- *One black flip* (2026-12-28, Vulkan): changing zones, Freedom Unite clears the screen to black for one flip between the hunt and the
+  loading screen, a flash. When a flip is only cleared to black and the one before showed something and was not being faded out
+  (`HudLayout::cut_to_black`), the last picture stays for that flip; the next is shown whatever it is. `MHF_BRIDGE_BLACK=0`
+  shows the flash.
 - *SMAA and the menu's blur* (2026-12-12): as with OpenGL. SMAA 1x (the same `third_party/smaa/SMAA.hlsl` and preset,
   compiled for Vulkan by `vk_shaders/smaa_*` through `vk_shaders/smaa.glsl`) runs once a flip on the 3D drawn into a
   screen-sized target, when the 2D over it begins: the visible 480x272 at the internal resolution is copied out, its
@@ -516,20 +564,42 @@ until it has been played enough. What it does:
   (`frontend/shadow_planner.*`) decides what casts, the sun, the side shade, the kept scenery's map and the player's
   pieces in between, and both renderers draw what it decides with the same shaders (`vk_shaders/shadow_*`, ported line
   for line from `gl_shaders.hpp`; depth 0..1 where OpenGL's is -1..1). Two maps of the chosen size (2048, 4096 or 8192;
-  `D32_SFLOAT`, else `D16_UNORM`) with an R8 image of what is scenery, the player's own 1024 map, the kept scenery's map
+  `D32_SFLOAT`, else `D16_UNORM`) with an R8 image of what is scenery, the small maps (below), the kept scenery's map
   copied in by `vkCmdCopyImage`, the factor at the picture's size (at half or less of it each way from twice the PSP's
   resolution on), the side shade over it, then multiplied into the render target through a framebuffer of its colour
   alone while its depth is read: the render targets' depth is made sampled (the first of `D32_SFLOAT`, `X8_D24`,
   `D24S8`, `D16` that can be both attachment and sampled; none: no shadows, logged). The mask of see-through effects
   (`R32G32B32A32_SFLOAT` where it blends, else `R16G16B16A16_SFLOAT`) is drawn with the draw pipeline against the
-  target's depth. The passes' numbers go in one uniform block per draw (a dynamic offset into 64 KB per frame), a map's
+  target's depth. The passes' numbers go in one uniform block per draw (a dynamic offset into 128 KB per frame), a map's
   pieces in push constants. Effects are drawn without writing the depth, as with OpenGL; images a kept piece samples stay
-  four flips. In-between pictures redraw the player's map and look the flip's maps up through the scenery's motion, which
+  four flips. In-between pictures redraw the small maps and look the flip's maps up through the scenery's motion, which
   the biggest pieces vote on (`Replay::scene_motion`, the OpenGL renderer's votes); the choice of what is an effect looks at
   the flip's vertices of the batch, not the in-between ones. `psp_shadows_vk` and `psp_shadows_gl` (one source,
   `tests/test_shadows_draw.cpp`) draw a made-up box on a floor and check its shadow off and on, at each quality and at
   twice the resolution, the darkness, whole-map shadows off (the box is no character), a see-through sheet over the
   shadow (the mask) and, with Vulkan, in-between pictures at 60 fps.
+- *Small maps for the characters near the camera* (2026-12-28; Vulkan only): the big map covers 32000 units, 3.9 to 15.6 a
+  texel, and is drawn at each flip; the player's own has 1.56 and follows the in-between pictures. Next to it, in one atlas of
+  2048 x 2048, lie one large field (a monster: 1.56 or 3.1 units a texel) and eight small ones (villagers, cats, other
+  hunters: 1.56), four small ones alone with three or four views. `shadow::FigureFields` (`frontend/shadow_figures.hpp`)
+  gives them to the characters that are biggest in the picture and lets them keep them until another is 1.3 times as big; one
+  that changes maps does so softly. A character with a field is left out of the big map, and where several shadows meet
+  the darkest counts, so none is twice as dark. OpenGL asks for no fields and draws as before.
+  `MHF_SHADOW_FIGURES=0` turns them off, `=ab` in turns of three seconds (with `MHF_VK_GPU_TIME=1 MHF_VK_GPU_STEPS=1` the
+  GPU's steps of each turn are logged as `[lab] variant 1` with them, `0` without), `MHF_SHADOW_FIGURES_LOG=1` tells who has
+  which. `psp_shadow_figures`, `psp_shadows_vk` (`check_figures`).
+- *Fires* (enhancement, off by default; `--fire enhanced`, *Fire* in the Video tab; Freedom Unite): the light of a fire, whose
+  strength the game rolls anew for each of its 30 pictures a second (64 to 127), is led softly, each fire with a rhythm of
+  its own, and its flame is worked out in a shader in place of the 16 pictures of 16x16 pixels, with a glow and a little
+  warm light around it; the house's candles blend their two pictures. `frontend/fire.hpp` knows the textures by what they
+  show (the same on the US and the EU disc) and leads the time, which stands still when the game's fires do; the game itself
+  is not touched. The flames go over the 3D in one pass, where the 2D begins, hidden by the scene's depth; seen from
+  well above, a flame leans towards the eye (`View::lean`). A texture pack's own
+  flames show with the setting at Original; Enhanced draws its own in their place (and blends the pack's candles, leads its
+  light); with three or four players on a screen the glow and the warm light are left out.
+  `MHF_FIRE=original|light|flames|full` chooses a level, `MHF_FIRE_TURNS=<seconds>` shows them in turn (with
+  `MHF_VK_GPU_STEPS=1` the step `fire` is their time, told as `[lab] variant 0` to `3` with turns under 4 seconds; the shadows'
+  `ab` waits meanwhile). Tests: `psp_fire`, and with a texture pack `psp_texture_pack_vk`.
 - *The hunting horn's songs* (2026-12-13): as with OpenGL. The renderer tells the frontend at every flip whether it
   drew the quest HUD (`LiveSettings::quest_hud`, from `HudLayout::finish_flip`), and the frontend's card (with the
   sharpness gauge and the gathering hints, which wait for the HUD too) comes as the system dialogs do, in the overlay
@@ -575,6 +645,12 @@ its folder (`--texture-pack`, or `MHF_TEXTURE_PACK`).
   ini per release instead, the one named for the release's region (`textures_FU_EU.ini` for `ULES01213`, `*_US*`, `*_JP*`).
   `Pack::locate` finds the pack inside a chosen folder: itself, a single sub-folder with an ini (or `MAIN`), or PPSSPP's
   `PSP/TEXTURES/<id>`.
+- **In a ZIP archive.** `--texture-pack` also takes a ZIP file (`frontend/zip_archive.*`), read where it is: its list once, an
+  image when it is needed, by the loader's threads side by side. Stored and deflated files and ZIP64; the pack may lie in folders
+  of the archive, at any depth. One with a password, another compression or no end (half a copy) is refused with the reason;
+  names leading out of it are left out, and every file is checked against its checksum. An archive on a drive that was away is
+  opened again. Reading costs little beside decoding the PNGs: with 1400 images of a real pack, loading took as long as from
+  the folder with a ZIP that only stores them, a fifth longer with one that compresses them.
 - **Keys.** As PPSSPP makes them: the texture's address (28 bits) shifted up, its dimension word, and for CLUT formats
   XXH32 of the palette as the last load left it (plus the entries the index offset reaches, up to the most any load wrote)
   xored with the CLUT format command word; then the data hash (`quick`, `xxh32` or the low half of `xxh64`) of the texels
@@ -592,7 +668,8 @@ its folder (`--texture-pack`, or `MHF_TEXTURE_PACK`).
   `MHF_TEXTURE_PACK_MIPMAPS=1` makes them: `glGenerateMipmap`, or blits with Vulkan), with anisotropic filtering up to 16x (as PPSSPP;
   surfaces seen at a slant stay sharp; `--anisotropy 1|2|4|8|16`, 1 being off, caps it below what the GPU offers);
   `[filtering]` overrides the game's filter. A `[hashranges]` image covers part of the
-  texture, so its coordinates are scaled. Pack images on the GPU are kept within 1 GB (`MHF_TEXTURE_PACK_MEMORY` in MB):
+  texture, so its coordinates are scaled; it is given by an address, so for the game's other releases the same bytes are also
+  looked for at any address in a texture whose rows are as wide as that part (`Pack::match`). Pack images on the GPU are kept within 1 GB (`MHF_TEXTURE_PACK_MEMORY` in MB):
   past it, those drawn least recently go and are loaded again when drawn. Decoded images nobody took are dropped past
   512 MB. A failed image is not retried.
 - **Before they are drawn** (`core/host/texture_use.*`, for every console). A key needs the texture's bytes, so an area's

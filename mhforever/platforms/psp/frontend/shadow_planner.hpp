@@ -10,6 +10,7 @@
 #include "flat_map.hpp"
 #include "frame_matching.hpp"
 #include "gl_backend.hpp" // LiveSettings
+#include "shadow_figures.hpp"
 #include "shadow_geometry.hpp"
 #include "ge.hpp"
 
@@ -48,6 +49,12 @@ struct Pass {
     float half{}, darkness{}, drop{};
     float fog[3]{};                          // the game's fog end and scale, and 1 where the shadows fade in it
     float player_center[3]{}, player_half{}; // the player's own map (half 0: none)
+    struct Field { // of the atlas, for a character near the camera (shadow_figures.hpp)
+        float center[3]{}, half{}; // (half 0: not used)
+        float tight{};             // how far from its centre the character reaches, with room for its movement
+        float soft{};              // 0 sharp, 1 as soft as in the big map
+    };
+    Field fields[kFields];         // 0, the player's, is not filled in
     int facing{};                            // which buffer holds the surfaces turned away from the sun
     float facing_motion[12]{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}; // from the eye space they were worked out in to this one's
 };
@@ -137,6 +144,12 @@ public:
     bool lower_quality();
     [[nodiscard]] int map_size() const { return size_; }
     [[nodiscard]] float reach() const { return reach_; }
+    // How many characters may have a field of the atlas next to the player's (shadow_figures.hpp), small ones and large ones:
+    // none unless the renderer asks. The rest are in the big map, as all of them are without.
+    void set_figure_fields(int small, int large) {
+        small_fields_ = small;
+        large_fields_ = large;
+    }
 
     // ---- textures and draw state (as the renderer prepares a draw)
     // Which textures really have holes, and which zone of which map a texture is (by the game's own texture: no pack is
@@ -222,8 +235,8 @@ public:
     [[nodiscard]] int clear_count(int buffer) const { return clear_count_[buffer]; }
 
     // ---- in-between pictures
-    // The player's pieces of `flip`'s picture at moment `t`, each moved from where it was in the flip before (brought
-    // into this flip's eye space by `motion`), for its small map: the rest stays as the flip mapped it. False: nothing
+    // The pieces of `flip`'s picture with a small map (the player's, and the characters' with a field) at moment `t`, each
+    // moved from where it was in the flip before (brought into this flip's eye space by `motion`): the rest stays as the flip mapped it. False: nothing
     // to draw (the flip's pieces are gone).
     bool player_between(const Pass &flip, const interpolation::Matrix &motion, float t, MapGeometry &out);
 
@@ -298,6 +311,10 @@ private:
     // Gives each of `kept`'s player pieces its partner in `older` (pairs_): the same model, the nearest once `motion`
     // brings it into `kept`'s eye space, no farther than `reach`.
     void pair_player_pieces(const Kept &kept, const Kept &older, const interpolation::Matrix &motion, float reach);
+    // The same for the characters with a field, each one's pieces by their order. -2: none is to be looked for.
+    void pair_figures(const Kept &kept, const Kept &older, const interpolation::Matrix &motion);
+    // Which characters are in the picture, and which have a field of the atlas (figures_, figure_of_), with where it lies (`p`).
+    void place_figures(const Group *hunter, const float *world_origin, Pass &p);
     // A see-through sheet hanging right in front of the camera. It writes depth, which would hide the scene from the shadows, and
     // the game needs that depth: it keeps what comes next from showing. So the shadows are worked out before it.
     template <class V> static bool camera_haze(const Batch &b, std::span<const V> vertices) {
@@ -452,6 +469,16 @@ private:
     int seen_age_{}, seen_doubts_{};
     float seen_center_[3]{}, seen_right_[3]{}, seen_up_[3]{}, seen_dir_[3]{};
     std::vector<std::uint32_t> player_groups_;
+    int small_fields_{-1}, large_fields_{}; // -1: the renderer has no atlas
+    FigureFields figure_fields_;
+    std::vector<Figure> figures_;
+    std::vector<std::int32_t> figure_of_; // by group: the figure it belongs to, or -1
+    struct FigureBox {
+        std::uint32_t group{};
+        float low[3]{}, high[3]{};
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> textures; // and how many corners each has
+    };
+    std::vector<FigureBox> figure_boxes_;
     // The textures taken for effects. Not a thread_local: one with a destructor is freed wrongly as its thread ends on the PS5.
     std::unordered_set<std::uint64_t> told_effects_;
 };

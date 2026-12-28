@@ -6,6 +6,7 @@ add_library(mhf_psp_tools STATIC
     tools/data_bin.cpp
     tools/iso9660.cpp
     tools/modded_archive.cpp
+    tools/overlay_extraction.cpp
     tools/param_sfo.cpp
 )
 target_include_directories(mhf_psp_tools PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tools)
@@ -16,16 +17,48 @@ add_library(mhf_psp_recomp STATIC
     recomp/analysis.cpp
     recomp/emitter.cpp
     recomp/instruction_emitter.cpp
+    recomp/programs.cpp
 )
 target_include_directories(mhf_psp_recomp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/recomp)
 target_link_libraries(mhf_psp_recomp PUBLIC psprecomp_core)
 mhf_target_warnings(mhf_psp_recomp)
 
+# Which recompiler made some code: a checksum over its sources and the scripts that run it. mhf_recomp writes it beside the
+# code, and a game module made from other code than this version's is refused (docs/24-game-module.md).
+# (Of psprecomp what the recompiler uses: test psp_module_files.)
+file(GLOB _mhf_code_sources CONFIGURE_DEPENDS recomp/*.cpp recomp/*.hpp)
+foreach(f IN ITEMS decoder elf32 guest_memory nid_registry sha256)
+    list(APPEND _mhf_code_sources ${PROJECT_SOURCE_DIR}/third_party/psprecomp/src/${f}.cpp
+        ${PROJECT_SOURCE_DIR}/third_party/psprecomp/include/psprecomp/${f}.hpp)
+endforeach()
+foreach(f IN ITEMS codegen_policy common)
+    list(APPEND _mhf_code_sources ${PROJECT_SOURCE_DIR}/third_party/psprecomp/include/psprecomp/${f}.hpp)
+endforeach()
+list(APPEND _mhf_code_sources ${PROJECT_SOURCE_DIR}/games/mhfu/tools/prepare.py ${PROJECT_SOURCE_DIR}/games/mhfu/tools/poison_map.py
+    ${PROJECT_SOURCE_DIR}/games/mhfu/tools/extract_overlays.cpp ${PROJECT_SOURCE_DIR}/games/mhfu/hooks.txt
+    ${PROJECT_SOURCE_DIR}/games/mhfu/tools/find_poison.cpp ${PROJECT_SOURCE_DIR}/games/mhfu/tools/poison_write.cpp
+    ${PROJECT_SOURCE_DIR}/games/mhfu/tools/poison_write.hpp)
+foreach(f IN ITEMS data_bin iso9660 overlay_extraction) # what the overlays are read from the image with
+    list(APPEND _mhf_code_sources ${CMAKE_CURRENT_SOURCE_DIR}/tools/${f}.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tools/${f}.hpp)
+endforeach()
+string(REPLACE ";" "|" _mhf_code_list "${_mhf_code_sources}")
+set(MHF_CODE_FILES ${_mhf_code_sources} CACHE INTERNAL "")
+set(MHF_CODE_VERSION_DIR ${CMAKE_CURRENT_BINARY_DIR}/code_version CACHE INTERNAL "")
+add_custom_command(OUTPUT ${MHF_CODE_VERSION_DIR}/code_version.hpp ${MHF_CODE_VERSION_DIR}/code_version.txt
+    COMMAND ${CMAKE_COMMAND} -DOUT=${MHF_CODE_VERSION_DIR}/code_version.hpp -DTEXT=${MHF_CODE_VERSION_DIR}/code_version.txt
+            -DNAME=MHF_CODE_VERSION "-DFILES=${_mhf_code_list}" -P ${CMAKE_CURRENT_SOURCE_DIR}/module/checksum.cmake
+    DEPENDS ${_mhf_code_sources} module/checksum.cmake VERBATIM)
+add_custom_target(mhf_code_version DEPENDS ${MHF_CODE_VERSION_DIR}/code_version.hpp ${MHF_CODE_VERSION_DIR}/code_version.txt)
+
 add_executable(mhf_recomp recomp/main.cpp)
+add_dependencies(mhf_recomp mhf_code_version)
+target_include_directories(mhf_recomp PRIVATE ${MHF_CODE_VERSION_DIR})
 target_link_libraries(mhf_recomp PRIVATE mhf_psp_recomp)
 mhf_target_warnings(mhf_recomp)
 
 add_subdirectory(runtime)
+add_subdirectory(module)
+add_subdirectory(direct)
 
 # Frame interpolation's matching (frontend/frame_matching.*) and the part both GPU renderers share
 # (frontend/interpolation_replay.*, its helper threads frontend/helper_pool.*): pure, so the tests use them without SDL.
@@ -43,10 +76,13 @@ mhf_target_warnings(mhf_hud_layout)
 
 # Texture packs in PPSSPP's format (frontend/texture_pack.*: the ini, keys and lookups; frontend/texture_images.*: the
 # images and their loader; core/host/texture_use.*: which images each area needs). The launcher reviews packs with the first; neither needs SDL.
-add_library(mhf_texture_pack STATIC frontend/texture_pack.cpp)
+add_library(mhf_texture_pack STATIC frontend/texture_pack.cpp frontend/zip_archive.cpp)
 target_include_directories(mhf_texture_pack PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
-target_link_libraries(mhf_texture_pack PRIVATE mhf_xxhash)
+target_link_libraries(mhf_texture_pack PRIVATE mhf_xxhash mhf_stb_image)
 mhf_target_warnings(mhf_texture_pack)
+if(NOT ANDROID) # its installer has a way of its own
+    add_subdirectory(setup)
+endif()
 add_library(mhf_texture_images STATIC frontend/texture_images.cpp)
 target_include_directories(mhf_texture_images PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
 target_include_directories(mhf_texture_images PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include ${PROJECT_SOURCE_DIR}/core) # host_threads.hpp and what it includes, headers alone
@@ -151,6 +187,21 @@ if(MHF_BUILD_TESTS)
     mhf_target_warnings(test_hle_io)
     add_test(NAME psp_hle_io COMMAND test_hle_io)
 
+    # Freedom Unite's data install answered from the disc image. The second test is for a developer's own disc:
+    # -DMHF_TEST_DISC=<image.iso> -DMHF_TEST_EXECUTABLE=<prepared executable>.
+    add_executable(test_data_install tests/test_data_install.cpp)
+    target_include_directories(test_data_install PRIVATE ${PROJECT_SOURCE_DIR}/tests/support ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src)
+    target_link_libraries(test_data_install PRIVATE mhf_psp_runtime mhf_prx)
+    mhf_target_warnings(test_data_install)
+    add_test(NAME psp_data_install COMMAND test_data_install)
+    set(MHF_TEST_DISC "" CACHE FILEPATH "A disc image of Freedom Unite for the tests that need one (requires_game_data)")
+    set(MHF_TEST_EXECUTABLE "" CACHE FILEPATH "The prepared executable of MHF_TEST_DISC")
+    if(MHF_TEST_DISC AND MHF_TEST_EXECUTABLE)
+        add_test(NAME psp_data_install_disc COMMAND test_data_install)
+        set_tests_properties(psp_data_install_disc PROPERTIES LABELS requires_game_data
+            ENVIRONMENT "MHF_TEST_DISC=${MHF_TEST_DISC};MHF_TEST_EXECUTABLE=${MHF_TEST_EXECUTABLE}")
+    endif()
+
     # A draw's vertices worked out together are the ones the plain way gives.
     add_executable(test_ge_vertices tests/test_ge_vertices.cpp)
     target_include_directories(test_ge_vertices PRIVATE ${PROJECT_SOURCE_DIR}/tests/support ${CMAKE_CURRENT_SOURCE_DIR})
@@ -209,6 +260,11 @@ if(MHF_BUILD_TESTS)
     mhf_target_warnings(test_frame_matching)
     add_test(NAME psp_frame_matching COMMAND test_frame_matching)
 
+    add_executable(test_fire tests/test_fire.cpp)
+    target_include_directories(test_fire PRIVATE ${PROJECT_SOURCE_DIR}/tests/support frontend)
+    mhf_target_warnings(test_fire)
+    add_test(NAME psp_fire COMMAND test_fire)
+
     add_executable(test_map_tiles tests/test_map_tiles.cpp)
     target_include_directories(test_map_tiles PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     mhf_target_warnings(test_map_tiles)
@@ -230,6 +286,12 @@ if(MHF_BUILD_TESTS)
     target_link_libraries(test_interpolation_replay PRIVATE mhf_psp_interpolation)
     mhf_target_warnings(test_interpolation_replay)
     add_test(NAME psp_interpolation_replay COMMAND test_interpolation_replay)
+
+    add_executable(test_shadow_load tests/test_shadow_load.cpp)
+    target_include_directories(test_shadow_load PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_shadow_load PRIVATE mhf_psp_interpolation)
+    mhf_target_warnings(test_shadow_load)
+    add_test(NAME psp_shadow_load COMMAND test_shadow_load)
 
     add_executable(test_frame_pacing_capture tests/test_frame_pacing_capture.cpp)
     target_include_directories(test_frame_pacing_capture PRIVATE frontend ${PROJECT_SOURCE_DIR}/tests/support)
@@ -253,6 +315,10 @@ if(MHF_BUILD_TESTS)
     mhf_target_warnings(test_shadow_geometry)
     add_test(NAME psp_shadow_geometry COMMAND test_shadow_geometry)
 
+    add_executable(test_mapped_memory tests/test_mapped_memory.cpp)
+    target_include_directories(test_mapped_memory PRIVATE ${PROJECT_SOURCE_DIR}/tests/support ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
+    mhf_target_warnings(test_mapped_memory)
+    add_test(NAME psp_mapped_memory COMMAND test_mapped_memory)
     add_executable(test_picture_rate tests/test_picture_rate.cpp)
     target_include_directories(test_picture_rate PRIVATE ${PROJECT_SOURCE_DIR}/tests/support ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
     mhf_target_warnings(test_picture_rate)
@@ -559,6 +625,11 @@ if(MHF_BUILD_TESTS)
     target_link_libraries(test_audio_mix PRIVATE mhf_psp_runtime mhf_core)
     mhf_target_warnings(test_audio_mix)
     add_test(NAME psp_audio_mix COMMAND test_audio_mix)
+    add_executable(test_late_flips tests/test_late_flips.cpp)
+    target_include_directories(test_late_flips PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_late_flips PRIVATE mhf_psp_runtime mhf_core)
+    mhf_target_warnings(test_late_flips)
+    add_test(NAME psp_late_flips COMMAND test_late_flips)
 
     add_executable(test_shared_music tests/test_shared_music.cpp)
     target_include_directories(test_shared_music PRIVATE ${PROJECT_SOURCE_DIR}/tests/support ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src)
@@ -570,6 +641,11 @@ if(MHF_BUILD_TESTS)
     target_include_directories(test_shadow_pairs PRIVATE ${PROJECT_SOURCE_DIR}/tests/support ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
     mhf_target_warnings(test_shadow_pairs)
     add_test(NAME psp_shadow_pairs COMMAND test_shadow_pairs)
+
+    add_executable(test_shadow_figures tests/test_shadow_figures.cpp)
+    target_include_directories(test_shadow_figures PRIVATE ${PROJECT_SOURCE_DIR}/tests/support ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
+    mhf_target_warnings(test_shadow_figures)
+    add_test(NAME psp_shadow_figures COMMAND test_shadow_figures)
 
     add_executable(test_sas_shared tests/test_sas_shared.cpp)
     target_include_directories(test_sas_shared PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
@@ -588,4 +664,13 @@ if(MHF_BUILD_TESTS)
     target_link_libraries(test_region_data PRIVATE mhf_psp_recomp)
     mhf_target_warnings(test_region_data)
     add_test(NAME psp_region_data COMMAND test_region_data)
+
+    # The entries of a program that plays several releases; each run is a process of its own, as the release is chosen once.
+    add_executable(test_region_choice tests/test_region_choice.cpp)
+    target_include_directories(test_region_choice PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_region_choice PRIVATE mhf_psp_runtime)
+    mhf_target_warnings(test_region_choice)
+    foreach(run first second unchosen)
+        add_test(NAME psp_region_choice_${run} COMMAND test_region_choice ${run})
+    endforeach()
 endif()

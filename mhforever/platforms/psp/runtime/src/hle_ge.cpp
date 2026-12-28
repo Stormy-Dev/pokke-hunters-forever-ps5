@@ -125,6 +125,7 @@ struct GeState {
             took -= std::min(took, static_cast<std::uint64_t>(theirs.count()));
         }
         perf->ge_us.fetch_add(took, std::memory_order_relaxed);
+        if (perf->late) gpu::LateFlips::add(gpu::LateFlips::kLists, std::chrono::microseconds(took));
         lock.lock();
         auto &stored = lists[id];
         stored.pc = result.pc;
@@ -207,6 +208,7 @@ struct GeState {
                 if (backend) {
                     lock.unlock();
                     gpu::FlipTrace::get().mark("present");
+                    if (perf->late) perf->late->present(host_thread_cpu_us());
                     backend->present(p.address, p.stride, p.format);
                     gpu::FlipTrace::get().mark("presented");
                     lock.lock();
@@ -265,6 +267,8 @@ GeState &ge(Runtime &rt) { return rt.state<GeState>(); }
 // Blocks the calling guest thread until `done()` holds, polling every 100 us (the worker cannot wake guest threads).
 template <typename Done>
 void wait_for_ge(Runtime &rt, Done done) {
+    if (done()) return;
+    const gpu::LateFlips::Scope timed(gpu::LateFlips::kDrawWait);
     while (!done()) {
         rt.kernel().wait(Kernel::WaitType::Delay, 0, rt.kernel().now_us() + 100u);
     }

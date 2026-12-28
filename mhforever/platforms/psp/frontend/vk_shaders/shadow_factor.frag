@@ -19,23 +19,40 @@ float covered(sampler2D map, vec2 uv, float here, float bias) {
     vec4 shade = smoothstep(vec4(bias), vec4(2.0 * bias), here - textureGather(map, (corner + 1.0) / size));
     return mix(mix(shade.w, shade.z, f.x), mix(shade.x, shade.y, f.x), f.y);
 }
-// The player's own shadow here (0..1), from its small map.
-float player_shadow(vec3 v, float bias_world, float turn) {
-    float player_half = s.center.w;
-    if (player_half <= 0.0) return 0.0;
-    vec3 from = v + s.center.xyz - s.player_center.xyz;
-    vec3 l = vec3(dot(from, s.right.xyz), dot(from, s.up.xyz), -dot(from, s.dir.xyz) / 3.0) / player_half;
+// The shadow (0..1) from one field of the atlas: `at` from its centre along the sun's right, up and direction, `corner` and
+// `share` the field's place and side in the atlas, `radius` the samples' in texels.
+float small_shadow(vec3 at, float side, vec2 corner, float share, float radius, float bias_world, float turn) {
+    vec3 l = vec3(at.xy, -at.z / 3.0) / side;
     if (max(abs(l.x), abs(l.y)) >= 1.0) return 0.0;
-    float span = 6.0 * player_half, texel = 1.0 / float(textureSize(u_player_map, 0).x);
-    vec2 uv = l.xy * 0.5 + 0.5;
+    float span = 6.0 * side, texel = 1.0 / float(textureSize(u_player_map, 0).x);
+    vec2 uv = corner + (l.xy * 0.5 + 0.5) * share;
     float here = min(l.z * 0.5 + 0.5, 1.0), bias = bias_world / span, shade = 0.0;
     const int N = 12;
     for (int i = N - 1; i >= 0; --i) { // from the outermost in: the first four all dark or all lit, so are the rest, which lie within
         if (i == N - 5 && (shade == 0.0 || shade > 3.999)) return shade * 0.25;
-        float a = turn + float(i) * 2.399963, r = 2.5 * sqrt((float(i) + 0.5) / float(N));
+        float a = turn + float(i) * 2.399963, r = radius * sqrt((float(i) + 0.5) / float(N));
         shade += covered(u_player_map, uv + kWay[i] * r * texel, here, bias);
     }
     return shade / float(N);
+}
+// The player's own shadow here and those of the characters with a field, the darkest of them.
+float small_shadows(vec3 v, float bias_world, float turn) {
+    vec3 at = vec3(dot(v, s.right.xyz), dot(v, s.up.xyz), dot(v, s.dir.xyz));
+    float shade = 0.0;
+    if (s.center.w > 0.0) {
+        vec3 from = s.center.xyz - s.player_center.xyz;
+        shade = small_shadow(at + vec3(dot(from, s.right.xyz), dot(from, s.up.xyz), dot(from, s.dir.xyz)), s.center.w, vec2(0.0), 0.5, 2.5, bias_world, turn);
+    }
+    for (int i = 0; i < s.figures.x && shade < 1.0; ++i) {
+        vec4 field = s.figure[i], place = s.figure_at[i];
+        vec3 from = at - field.xyz;
+        // Beside it, or nearer to the sun than it.
+        if (max(max(abs(from.x), abs(from.y)), from.z * 0.5) >= place.z) continue;
+        float here = small_shadow(from, field.w, place.xy, field.w > 401.0 ? 0.5 : 0.25, place.w, bias_world, turn);
+        float drop = s.player_center.w; // as in the big map: far below, no shadow
+        shade = max(shade, here * (1.0 - smoothstep(0.6 * drop, drop, -from.z)));
+    }
+    return shade;
 }
 // The point drawn at a pixel of the picture, in the map's eye space, from the box's centre; w: its distance from the eye.
 vec4 point_at(ivec2 ip) {
@@ -87,7 +104,7 @@ void main() {
     float edge = max(abs(l.x), abs(l.y));
     float step_size = abs(eye_z(d + 1.0 / 65535.0) - ze); // one step of the GE's depth, as a distance
     const float turn = 0.4;
-    float player = player_shadow(v, u_bias + 1.5 * step_size, turn);
+    float player = small_shadows(v, u_bias + 1.5 * step_size, turn);
     o_color = result(1.0 - dark * player, 0.0, ze);
     if (edge >= 1.0 || abs(l.z) >= 1.0) return;
     vec2 uv = l.xy * 0.5 + 0.5;

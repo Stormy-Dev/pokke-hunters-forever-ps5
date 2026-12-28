@@ -5,6 +5,7 @@
 // Runs on the GE thread: it owns the OpenGL context of the game window, draws every framebuffer the game renders
 // into an upscaled render target, and presents the displayed one to the window.
 
+#include "backdrops.hpp"
 #include "backend.hpp"
 #include "frame_pacing_capture.hpp"
 #include "texture_filter.hpp"
@@ -82,6 +83,9 @@ struct LiveSettings {
     // Ambient occlusion (enhancement, Vulkan, with the projected shadows): corners and the ground under things darkened.
     std::atomic<bool> ambient_occlusion{true};
     std::atomic<bool> ambient_occlusion_available{false}; // set by the renderer that has it (the menu offers it then)
+    // The game's fires (enhancement, Vulkan, fire.hpp): their light led softly instead of rolled anew for every picture, and finer flames.
+    std::atomic<bool> fire{false};
+    std::atomic<bool> fire_available{false}; // set by the renderer that has it (the menu offers it then)
     // What the game knows about its own textures (Frontend::set_shadow_textures), set before the backend is made: air (mist,
     // haze), solid (rock that looks like mist to the guesses), and the insides of caves, where only objects cast.
     std::vector<std::uint64_t> shadow_air_textures, shadow_solid_textures, shadow_cave_textures, shadow_haze_textures;
@@ -105,8 +109,12 @@ struct LiveSettings {
     // frontend at every poll: 0 while off, with the software renderer or in a window no wider than 480:272.
     std::atomic<bool> widescreen{false};
     std::atomic<float> wide_aspect{0.0f};
+    std::atomic<float> view_aspect{0.0f}; // the same without the place's limit (widest): for a loading screen's map
     // The widest shape the place the game is at is made for (Frontend::set_widest), 0: as wide as the window goes.
     std::atomic<float> widest{0.0f};
+    // The pictures behind the game's menus and loading screens that may fill a wider view (backdrops.hpp), by their hash; set
+    // before the backend is made. MHF_WIDE_BACKDROPS=0 leaves them at the PSP's shape.
+    std::vector<std::pair<std::uint64_t, Backdrop>> backdrops;
     // The fps counter in the window's top right corner (fps_counter.hpp), on or off while the game runs; not over the
     // in-game menu. Its font's folder is set before the backend is made.
     std::atomic<bool> fps_counter{false};

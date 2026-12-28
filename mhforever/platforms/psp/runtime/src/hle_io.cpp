@@ -4,6 +4,7 @@
 // "host0:" → options.host_root (closed unless a developer sets it). Asynchronous calls complete immediately; their result is kept for WaitAsync/PollAsync.
 
 #include "code_mods.hpp"
+#include "data_install.hpp"
 #include "hle.hpp"
 #include "kernel.hpp"
 
@@ -12,6 +13,7 @@
 #include "modded_archive.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -23,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -51,6 +54,7 @@ struct OpenFile {
     std::uint64_t image_offset{};
     std::uint64_t image_size{};
     std::uint64_t position{};
+    const DataInstall::File *installed{}; // a file of the data install: its parts in DATA.BIN, which image_offset is then
 };
 
 struct OpenDir {
@@ -82,6 +86,16 @@ struct IoState {
     // DATA.BIN with the player's mods in it, in place of the disc's. The files that grew are past the image's end.
     std::optional<mhf::mhfu::ModdedArchive> archive;
     std::uint64_t archive_start{}, archive_size{}; // where the original is in the image
+    std::optional<DataInstall> install; // RuntimeOptions::data_install_from_disc
+    std::optional<mhf::mhfu::DataBin> install_source;
+    std::uint64_t install_archive{}; // where DATA.BIN is in the image
+    // Set on the game's thread, after `install`; savedata requests look at it from theirs.
+    enum class Install : std::uint8_t { NotYet, Served, Unknown };
+    std::atomic<Install> install_state{Install::NotYet};
+    std::chrono::steady_clock::time_point install_retry{};
+    std::chrono::milliseconds install_pause{};      // between tries
+    std::optional<std::uint64_t> install_last_read; // a byte of DATA.BIN in the last file read from the install, not compared yet
+    bool install_refused{};
 };
 
 constexpr const char *kArchivePath = "/PSP_GAME/USRDIR/DATA.BIN";
@@ -176,6 +190,34 @@ std::vector<std::uint8_t> read_disc(IoState &s, std::uint64_t offset, std::size_
     return out;
 }
 
+// The same for the game: it cannot be told of a drive that is away, so it waits a moment for it to come back (after rest
+// mode, say) and else the program ends, saying why. Only the thread that reads waits, as on a PSP: the others go on, and so do
+// the window, the pad and the sound. They may close files meanwhile.
+std::vector<std::uint8_t> read_disc_for_game(Runtime &rt, std::uint64_t offset, std::size_t size) {
+    using Clock = std::chrono::steady_clock;
+    IoState &s = state(rt);
+    std::optional<Clock::time_point> until;
+    while (true) {
+        try {
+            auto bytes = read_disc(s, offset, size);
+            if (until) std::fprintf(stderr, "[disc] the disc image is back\n");
+            return bytes;
+        } catch (const mhf::psp::ImageReadError &) {
+        }
+        if (!until) {
+            until = Clock::now() + hle::disc_patience;
+            std::fprintf(stderr, "[disc] the disc image cannot be read; waiting for its drive\n");
+        }
+        if (Clock::now() >= *until) break;
+        auto &kernel = rt.kernel();
+        if (kernel.current() != nullptr) kernel.wait(mhf::psp::Kernel::WaitType::Delay, 0, kernel.now_us() + 100'000);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(100)); // in an interrupt: nothing else can run
+    }
+    std::fprintf(stderr, "[disc] the disc image cannot be read any more: is its drive still connected? The game ends here.\n");
+    hle::finish_save(rt); // never in the middle of writing one
+    rt.exit_program(mhf::psp::kExitDiscGone);
+}
+
 // A file of the disc, with the size of the modded archive when it is DATA.BIN.
 std::optional<IsoImage::Entry> find_on_disc(const IoState &s, const std::string &inner) {
     auto entry = s.disc->find(inner);
@@ -183,6 +225,41 @@ std::optional<IsoImage::Entry> find_on_disc(const IoState &s, const std::string 
         entry->size = static_cast<std::uint32_t>(s.archive->size());
     }
     return entry;
+}
+
+// Works out the data install the disc image stands in for (data_install.hpp), once. On the game's thread.
+void prepare_data_install(Runtime &rt) {
+    using Clock = std::chrono::steady_clock;
+    const RuntimeOptions &options = rt.options();
+    if (!options.data_install_from_disc || !options.mods.empty()) return;
+    IoState &s = state(rt);
+    const auto started = Clock::now();
+    if (s.install_state != IoState::Install::NotYet || started < s.install_retry) return;
+    try {
+        if (const auto entry = s.disc ? s.disc->find(kArchivePath) : std::nullopt) {
+            s.install_archive = static_cast<std::uint64_t>(entry->lba) * IsoImage::kSectorSize;
+            const auto executable = file_bytes(options.executable);
+            if (executable.empty()) throw std::runtime_error("the executable cannot be read");
+            s.install_source = mhf::mhfu::DataBin::open(
+                [&s](std::uint64_t offset, std::size_t size) { return s.disc->read_bytes(s.install_archive + offset, size); },
+                entry->size, mhf::mhfu::find_substitution_table_candidates(executable));
+            if (s.install_source) s.install = plan_data_install(*s.install_source, executable);
+        }
+    } catch (const std::exception &e) { // a drive that is away for a moment says nothing about the disc
+        s.install_pause = s.install_pause.count() == 0 ? hle::data_install_retry
+                                                       : std::min(s.install_pause * 2, std::chrono::milliseconds(60'000));
+        std::fprintf(stderr, "[hle] data install: %s; trying again in %lld ms\n", e.what(), static_cast<long long>(s.install_pause.count()));
+        s.install_retry = Clock::now() + s.install_pause;
+        return;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+    if (s.install) {
+        std::fprintf(stderr, "[hle] data install: %zu files answered from the disc image (worked out in %.1f ms)\n",
+                     s.install->files.size(), ms);
+    } else {
+        std::fprintf(stderr, "[hle] data install: not known for this disc, left to the memory stick (%.1f ms)\n", ms);
+    }
+    s.install_state = s.install ? IoState::Install::Served : IoState::Install::Unknown;
 }
 
 // Splits "device:/rest" (relative paths are resolved against the current directory).
@@ -273,6 +350,38 @@ std::uint32_t open_on_disc(Runtime &, IoState &s, const std::string &path, const
     return static_cast<std::uint32_t>(fd);
 }
 
+// A file of the data install, "00000000" and so on, from the disc image.
+std::uint32_t open_installed(Runtime &rt, const DataInstall &install, const std::string &path, const std::string &name,
+                             std::uint32_t flags) {
+    if ((flags & kOpenWrite) != 0) return 0x8001001Eu; // read-only file system
+    if (name.size() != 8 || name.find_first_not_of("0123456789") != std::string::npos) return error::kIoFileNotFound;
+    const auto number = static_cast<std::size_t>(std::stoul(name));
+    if (number >= install.files.size()) return error::kIoFileNotFound;
+    auto &s = state(rt);
+    const int fd = allocate_fd(s);
+    if (fd < 0) return error::kIoTooManyOpen;
+    OpenFile f;
+    f.psp_path = path;
+    f.installed = &install.files[number];
+    f.image_size = f.installed->size;
+    f.image_offset = s.install_archive;
+    s.files[fd] = std::move(f);
+    return static_cast<std::uint32_t>(fd);
+}
+
+// Where the byte at the file's position is in the disc image, and how many follow it there, up to `size`.
+std::pair<std::uint64_t, std::uint32_t> image_place(const OpenFile &f, std::uint32_t size) {
+    if (f.installed == nullptr) return {f.image_offset + f.position, size};
+    std::uint64_t at = f.position;
+    for (const auto &part : f.installed->parts) {
+        if (at < part.size) {
+            return {f.image_offset + part.offset + at, static_cast<std::uint32_t>(std::min<std::uint64_t>(size, part.size - at))};
+        }
+        at -= part.size;
+    }
+    throw std::runtime_error("data install: read past the end of a file"); // do_read stays inside image_size
+}
+
 std::uint32_t do_open(Runtime &rt, const std::string &path, std::uint32_t flags) {
     {
         auto &s = state(rt);
@@ -283,6 +392,13 @@ std::uint32_t do_open(Runtime &rt, const std::string &path, std::uint32_t flags)
     }
     const auto host = host_path(rt, path);
     if (!host) return error::kIoNoDevice;
+    if (hle::data_install_at(rt, *host).here) {
+        prepare_data_install(rt);
+        if (const auto install = hle::data_install_at(rt, *host); install.here) {
+            if (install.files == nullptr) return error::kIoFileNotFound;
+            return open_installed(rt, *install.files, path, host->filename().string(), flags);
+        }
+    }
     std::error_code ec;
     const bool exists = fs::exists(*host, ec);
     if ((flags & kOpenExclusive) != 0 && (flags & kOpenCreate) != 0 && exists) return 0x80010011u; // EEXIST
@@ -325,13 +441,17 @@ std::int64_t do_read(Runtime &rt, int fd, std::uint32_t address, std::uint32_t s
     if (!rt.memory().contains(address, size)) {
         throw std::runtime_error("sceIoRead: buffer outside guest memory");
     }
+    const gpu::LateFlips::Scope timed(gpu::LateFlips::kDisc);
     if (f->file == nullptr) {
         const std::uint64_t left = f->position < f->image_size ? f->image_size - f->position : 0;
         const auto n = static_cast<std::uint32_t>(std::min<std::uint64_t>(left, size));
-        mhf::host::disc_reads().note(f->image_offset + f->position, n);
+        if (n != 0) mhf::host::disc_reads().note(image_place(*f, n).first, n);
         for (std::uint32_t done = 0; done < n;) {
-            const std::uint32_t chunk = std::min(kIoChunk, n - done);
-            const auto bytes = read_disc(state(rt), f->image_offset + f->position, chunk);
+            const auto [offset, chunk] = image_place(*f, std::min(kIoChunk, n - done));
+            const auto bytes = read_disc_for_game(rt, offset, chunk);
+            f = file(rt, fd); // another thread may have closed it while this one waited for the drive
+            if (f == nullptr) return static_cast<std::int32_t>(error::kIoBadFile);
+            if (f->installed != nullptr) state(rt).install_last_read = offset - f->image_offset;
             rt.memory().copy_in(address + done, bytes);
             f->position += chunk;
             done += chunk;
@@ -906,14 +1026,32 @@ std::unique_ptr<CodeMods> load_code_mods(Runtime &rt) {
     return mods;
 }
 
-bool hidden_by_mods(const Runtime &rt, const fs::path &memstick_path) {
-    if (rt.options().mods.empty()) return false;
+namespace {
+// Whether a path is a game's data install on the memory stick, "<the game's code>DAT", or in it.
+bool in_data_install(const Runtime &rt, const fs::path &memstick_path) {
     const fs::path inside = memstick_path.lexically_relative(rt.options().memstick_root / "PSP" / "SAVEDATA");
     if (inside.empty() || *inside.begin() == "..") return false;
-    // "<the game's code>DAT", nine characters and three.
+    // Nine characters and three.
     const std::string folder = lower(inside.begin()->string());
     return folder.size() == 12 && folder.ends_with("dat") &&
            std::all_of(folder.begin() + 4, folder.begin() + 9, [](unsigned char c) { return std::isdigit(c) != 0; });
+}
+} // namespace
+
+bool hidden_by_mods(const Runtime &rt, const fs::path &memstick_path) {
+    return !rt.options().mods.empty() && in_data_install(rt, memstick_path);
+}
+
+ServedInstall data_install_at(Runtime &rt, const fs::path &memstick_path) {
+    const RuntimeOptions &options = rt.options();
+    if (!options.data_install_from_disc || !options.mods.empty() || !in_data_install(rt, memstick_path)) return {};
+    const IoState &s = state(rt);
+    switch (s.install_state.load()) {
+    case IoState::Install::Served: return {true, &*s.install};
+    case IoState::Install::Unknown: return {};
+    case IoState::Install::NotYet: break;
+    }
+    return {true, nullptr};
 }
 
 std::span<const HleFunction> io_functions() { return kFunctions; }
@@ -922,3 +1060,27 @@ void set_working_directory(Runtime &rt, const std::string &psp_path) { state(rt)
 std::string working_directory(Runtime &rt) { return state(rt).cwd; }
 
 } // namespace mhf::psp::hle
+
+namespace mhf::psp {
+DataInstallUse data_install_use(Runtime &rt, bool option_on) {
+    if (!rt.options().data_install_from_disc) return DataInstallUse::MemoryStick;
+    if (!rt.options().mods.empty()) return DataInstallUse::Off;
+    hle::prepare_data_install(rt);
+    auto &s = hle::state(rt);
+    if (s.install_state == hle::IoState::Install::Unknown) return DataInstallUse::MemoryStick;
+    if (s.install_state == hle::IoState::Install::NotYet || s.install_refused) return DataInstallUse::Off;
+    if (!option_on && s.install_last_read) {
+        try {
+            s.install_refused = !data_install_file_fits(*s.install_source, *s.install, *s.install_last_read);
+        } catch (const std::exception &) {
+            return DataInstallUse::Off; // the drive is away: compared the next time
+        }
+        s.install_last_read.reset();
+        if (s.install_refused) {
+            std::fprintf(stderr, "[hle] data install: the disc image has a file the game does not take from an install; off from now on\n");
+            return DataInstallUse::Off;
+        }
+    }
+    return DataInstallUse::Disc;
+}
+} // namespace mhf::psp

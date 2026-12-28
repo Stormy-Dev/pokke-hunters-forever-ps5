@@ -18,6 +18,7 @@
 
 #define XXH_INLINE_ALL
 #include "xxhash.h"
+#include "zip_archive.hpp"
 
 namespace mhf::psp::textures {
 namespace fs = std::filesystem;
@@ -181,8 +182,18 @@ struct Ini {
 };
 
 bool read_ini(const fs::path &path, Ini &ini) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return false;
+    std::ifstream file;
+    std::istringstream unpacked;
+    if (std::string inside; const auto zip = archive_of(path, inside)) {
+        std::vector<std::uint8_t> bytes;
+        const ZipArchive::Entry *entry = zip->find(inside);
+        if (entry == nullptr || !zip->read(*entry, bytes)) return false;
+        unpacked.str(std::string(bytes.begin(), bytes.end()));
+    } else {
+        file.open(path, std::ios::binary);
+        if (!file) return false;
+    }
+    std::istream &in = file.is_open() ? static_cast<std::istream &>(file) : unpacked;
     std::string line;
     bool first = true;
     while (std::getline(in, line)) {
@@ -333,25 +344,99 @@ std::optional<std::string> Pack::locate(const std::vector<std::string> &files, c
     return std::nullopt;
 }
 
-std::unique_ptr<Pack> Pack::open(const fs::path &folder, const std::string &game_id, std::string &error) {
-    std::unique_ptr<Pack> pack(new Pack);
-    pack->folder_ = folder;
+namespace {
+
+std::string with_slashes(const fs::path &path) {
+    const std::u8string s = path.generic_u8string();
+    return {s.begin(), s.end()};
+}
+
+// Which of an archive's folders is the pack, below the one given ("" or "a/"). As in a folder; and as an archive often has
+// one or more folders around it ("mhfu-pack-main/ULUS10391/"), else the best at any depth: one named for the release, then
+// one named MAIN, then the one nearest to the top.
+std::optional<std::string> folder_in(const ZipArchive &zip, const std::string &given, const std::string &game_id) {
+    std::vector<std::string> files;
+    for (const auto &e : zip.entries()) {
+        if (e.name.starts_with(given) && e.name.find("__MACOSX/") == std::string::npos) files.push_back(e.name.substr(given.size()));
+    }
+    if (const auto usual = Pack::locate(files, game_id)) return given + *usual;
+    std::optional<std::string> best;
+    int most = 0;
+    for (const std::string &file : files) {
+        const std::size_t slash = file.rfind('/');
+        const std::string name = lower(std::string_view(file).substr(slash == std::string::npos ? 0 : slash + 1));
+        if (slash == std::string::npos || !name.starts_with("textures") || !name.ends_with(".ini")) continue;
+        const std::string folder = file.substr(0, slash + 1), folded = lower(folder);
+        const int points = (!game_id.empty() && folded.find(lower(game_id)) != std::string::npos ? 200 : 100) + (folded.ends_with("/main/") ? 50 : 0) -
+                           static_cast<int>(std::min<std::ptrdiff_t>(std::count(folder.begin(), folder.end(), '/'), 40));
+        if (points > most) {
+            most = points;
+            best = given + folder;
+        }
+    }
+    return best;
+}
+
+} // namespace
+
+bool Pack::open_archive(const fs::path &chosen, const std::string &game_id, std::string &error) {
+    // The file itself, or a folder in it.
     std::error_code ec;
-    if (!fs::is_directory(folder, ec)) {
-        error = "The texture pack folder is missing: " + folder.string();
-        return nullptr;
+    fs::path file = chosen;
+    while (file.has_relative_path() && !fs::exists(file, ec)) file = file.parent_path();
+    if (!fs::is_regular_file(file, ec)) {
+        error = "The texture pack is missing: " + utf8(chosen);
+        return false;
     }
-    if (lower(folder.extension().string()) == ".zip") {
-        error = "Zipped texture packs are not read: unzip it first.";
-        return nullptr;
+    zip_ = ZipArchive::open(file, &error);
+    if (!zip_) return false;
+    std::string given = with_slashes(chosen.lexically_relative(file));
+    given = given == "." ? std::string() : given + "/";
+    const std::string name = utf8(file.filename());
+    const auto folder = folder_in(*zip_, given, game_id);
+    if (!folder) {
+        error = "No texture pack in " + name + ": there is no textures.ini in it";
+        return false;
     }
+    inside_ = *folder;
+    folder_ = inside_.empty() ? file : file / from_utf8(inside_.substr(0, inside_.size() - 1));
+    for (const auto &e : zip_->entries()) {
+        if (!e.name.starts_with(inside_) || e.readable()) continue;
+        error = e.encrypted() ? name + " needs a password: make a ZIP file without one"
+                              : name + " is compressed in a way that is not supported: make it anew as an ordinary ZIP file";
+        return false;
+    }
+    return true;
+}
+
+std::vector<std::string> Pack::top_files() const {
+    std::vector<std::string> names;
+    if (zip_) {
+        for (const auto &e : zip_->entries()) {
+            if (e.name.starts_with(inside_) && e.name.find('/', inside_.size()) == std::string::npos) names.push_back(e.name.substr(inside_.size()));
+        }
+        return names;
+    }
+    std::error_code ec;
+    for (const auto &e : fs::directory_iterator(folder_, ec)) {
+        if (e.is_regular_file(ec)) names.push_back(utf8(e.path().filename()));
+    }
+    return names;
+}
+
+std::unique_ptr<Pack> Pack::open(const fs::path &chosen, const std::string &game_id, std::string &error) {
+    std::unique_ptr<Pack> pack(new Pack);
+    pack->folder_ = chosen;
+    std::error_code ec;
+    if (!fs::is_directory(chosen, ec) && !pack->open_archive(chosen, game_id, error)) return nullptr;
+    const fs::path &folder = pack->folder_;
 
     // Which ini: textures.ini, with the override [games] gives the release; or, when the pack has one ini per
     // release instead (KHD: textures.ini for Japan, textures_FU_US.ini, textures_FU_EU.ini), the one named for the
     // region of the release.
     std::vector<fs::path> inis;
-    for (const auto &e : fs::directory_iterator(folder, ec)) {
-        if (e.is_regular_file(ec) && lower(e.path().extension().string()) == ".ini") inis.push_back(e.path());
+    for (const std::string &name : pack->top_files()) {
+        if (lower(name).ends_with(".ini")) inis.push_back(folder / from_utf8(name));
     }
     std::sort(inis.begin(), inis.end());
     fs::path base;
@@ -546,14 +631,12 @@ bool Pack::parse(const fs::path &path, std::string &error) {
 // PPSSPP also takes images in the pack's top folder named by their key ("<key>.png", "<key>_1.png" for a mip level)
 // when the ini does not list them.
 void Pack::add_named_images() {
-    std::error_code ec;
     std::map<std::pair<std::uint64_t, std::uint32_t>, std::map<int, std::string>> found;
-    for (const auto &e : fs::directory_iterator(folder_, ec)) {
-        if (!e.is_regular_file(ec)) continue;
-        const std::string name = e.path().filename().string();
-        const std::string ext = lower(e.path().extension().string());
+    for (const std::string &name : top_files()) {
+        const fs::path path = from_utf8(name);
+        const std::string ext = lower(utf8(path.extension()));
         if (name.empty() || name.front() == '.' || (ext != ".png" && ext != ".ktx2" && ext != ".dds" && ext != ".zim")) continue;
-        const std::string stem = e.path().stem().string();
+        const std::string stem = utf8(path.stem());
         if (!(stem.size() == 24 || (stem.size() >= 26 && stem.size() <= 27 && stem[24] == '_'))) continue;
         Key key;
         int level = 0;
@@ -574,19 +657,30 @@ void Pack::add_named_images() {
 
 bool Pack::key_of(const TextureFacts &t, const MemoryReader &memory, Key &key, std::uint32_t &covered_width,
                   std::uint32_t &covered_height) const {
+    const auto range = hash_ranges_.find(std::uint64_t(t.address) << 32 | std::uint64_t(t.width) << 16 | t.height);
+    return key_of(t, memory, range != hash_ranges_.end() ? &range->second : nullptr, key, covered_width, covered_height);
+}
+
+std::uint32_t Pack::buffer_width_of(const TextureFacts &t) {
+    // The buffer width as PPSSPP reads it: whole 16-byte units for the plain and CLUT formats, at least one unit.
+    const std::uint32_t bits = kBitsPerTexel[t.format];
+    const std::uint32_t width = t.buffer_width & (t.format <= 7 ? (0x7FFu & ~((128u / bits) - 1u)) : 0x7FFu);
+    return width == 0 ? 128u / bits : width;
+}
+
+bool Pack::key_of(const TextureFacts &t, const MemoryReader &memory, const Size *range, Key &key, std::uint32_t &covered_width,
+                  std::uint32_t &covered_height) const {
     if (t.format > 10 || t.width == 0 || t.height == 0) return false;
     const std::uint32_t bits = kBitsPerTexel[t.format];
-    // The buffer width as PPSSPP reads it: whole 16-byte units for the plain and CLUT formats, at least one unit.
-    std::uint32_t buffer_width = t.buffer_width & (t.format <= 7 ? (0x7FFu & ~((128u / bits) - 1u)) : 0x7FFu);
-    if (buffer_width == 0) buffer_width = 128u / bits;
+    const std::uint32_t buffer_width = buffer_width_of(t);
 
     std::uint32_t w = t.width, h = t.height;
     covered_width = t.width;
     covered_height = t.height;
-    if (const auto range = hash_ranges_.find(std::uint64_t(t.address) << 32 | std::uint64_t(w) << 16 | h); range != hash_ranges_.end()) {
+    if (range != nullptr) {
         // The pack replaces only this part of the texture.
-        w = range->second.first;
-        h = range->second.second;
+        w = range->first;
+        h = range->second;
         covered_width = w;
         covered_height = h;
     } else if (h == 512 && t.max_seen_v != 0 && t.max_seen_v < 512) {
@@ -673,11 +767,49 @@ Match Pack::find(const Key &key) const {
     return m;
 }
 
+Match Pack::match(const TextureFacts &t, const MemoryReader &memory, Key &key) const {
+    Match m;
+    std::uint32_t covered_w = t.width, covered_h = t.height;
+    if (!key_of(t, memory, key, covered_w, covered_h)) return m;
+    m = find(key);
+    m.covered_width = covered_w;
+    m.covered_height = covered_h;
+    // A part of a texture is given by its address, which is another one in the game's other releases: the same picture is
+    // looked for with the parts that are as wide as this texture's rows. The bytes still have to be the ones the pack names.
+    if (m.entry != nullptr || buffer_width_of(t) >= t.width) return m;
+    const std::uint32_t size = t.width << 16 | t.height;
+    if (hash_ranges_.count(std::uint64_t(t.address) << 32 | size) != 0) return m;
+    for (const auto &[at, part] : hash_ranges_) {
+        Key other;
+        if (static_cast<std::uint32_t>(at) != size || part.first != buffer_width_of(t) || !key_of(t, memory, &part, other, covered_w, covered_h)) continue;
+        const std::uint64_t palette = other.cache & 0xFFFFFFFFull, there = (at >> 32 & 0x3FFFFFFFu) << 32 | palette;
+        for (const Key &k : {Key{there, other.data}, Key{there, 0}, Key{palette, other.data}, Key{0, other.data}}) {
+            const auto entry = entries_.find(k);
+            if (entry == entries_.end()) continue;
+            key = {there, other.data};
+            m = find(key);
+            m.entry = &entry->second;
+            m.covered_width = covered_w;
+            m.covered_height = covered_h;
+            return m;
+        }
+    }
+    return m;
+}
+
 fs::path Pack::path_of(const std::string &image) const {
     fs::path p = folder_ / from_utf8(image);
     std::error_code ec;
-    if (fs::is_regular_file(p, ec)) return p;
+    if (zip_ ? zip_->find(inside_ + image) != nullptr : fs::is_regular_file(p, ec)) return p;
     std::call_once(folded_once_, [this] {
+        if (zip_) {
+            for (const auto &entry : zip_->entries()) {
+                if (!entry.name.starts_with(inside_)) continue;
+                const std::string rel = entry.name.substr(inside_.size());
+                folded_names_.emplace(lower(rel), folder_ / from_utf8(rel));
+            }
+            return;
+        }
         std::error_code e;
         for (auto it = fs::recursive_directory_iterator(folder_, e); it != fs::recursive_directory_iterator(); it.increment(e)) {
             if (e) break;
@@ -689,6 +821,7 @@ fs::path Pack::path_of(const std::string &image) const {
     });
     std::string wanted = lower(image);
     std::replace(wanted.begin(), wanted.end(), '\\', '/');
+    wanted = with_slashes(from_utf8(wanted).lexically_normal()); // "./a.png"
     if (const auto it = folded_names_.find(wanted); it != folded_names_.end()) return it->second;
     return p;
 }
@@ -710,13 +843,11 @@ bool Pack::review(const fs::path &folder, const std::string &game_id, Review &re
         }
     }
     review.images = images.size();
-    std::error_code ec;
     for (const std::string &name : images) {
         const fs::path p = pack->path_of(name);
-        const auto size = fs::file_size(p, ec);
-        if (ec) {
+        std::uint64_t size = 0;
+        if (!file_there(p, &size)) {
             ++review.missing;
-            ec.clear();
         } else {
             review.bytes += size;
         }

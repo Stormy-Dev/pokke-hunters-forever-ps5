@@ -12,6 +12,7 @@
 
 #include "basisu_transcoder.h"
 #include "texture_pack.hpp"
+#include "zip_archive.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -27,26 +28,6 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr std::uint32_t kMaxSide = 8192;
-
-bool read_file(const fs::path &path, std::vector<std::uint8_t> &data, std::string &error) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) {
-        error = "cannot open " + utf8(path);
-        return false;
-    }
-    const std::streamsize n = in.tellg();
-    if (n <= 0 || n > (std::streamsize(1) << 30)) {
-        error = "unexpected size of " + utf8(path);
-        return false;
-    }
-    data.resize(static_cast<std::size_t>(n));
-    in.seekg(0);
-    if (!in.read(reinterpret_cast<char *>(data.data()), n)) {
-        error = "cannot read " + utf8(path);
-        return false;
-    }
-    return true;
-}
 
 bool decode_ktx2(const std::vector<std::uint8_t> &data, Image &image, std::string &error, bool astc) {
     static std::once_flag once;

@@ -73,6 +73,7 @@ SeatHub::Roster SeatHub::roster() const {
     Roster r;
     for (const Seat &s : seats_) r.seats.push_back({s.joined, s.pad.name, s.disconnected});
     r.waiting = waiting_;
+    r.invited = invited_;
     return r;
 }
 
@@ -322,8 +323,14 @@ void SeatHub::step(host::Host &host) {
             }
         }
         waiting_.clear();
+        invited_.clear();
         for (const host::GamepadInfo &pad : free_pads) {
-            if (seat_map_.join_seat(pad.profile) >= 0) waiting_.push_back(pad.name); // not those with no seat to take
+            if (seat_map_.join_seat(pad.profile) < 0) continue; // no seat to take
+            waiting_.push_back(pad.name);
+            // The hint's time runs only while there is a game to show it over.
+            if (seats_.front().joined && invites_.invite(pad.id, JoinInvites::any_button(host.gamepad_input(pad.id)), now)) {
+                invited_.push_back(pad.name);
+            }
         }
     }
     for (int k = 0; k < players_; ++k) {

@@ -6,8 +6,14 @@
 
 #include "check.hpp"
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <initializer_list>
 #include <span>
+#include <utility>
 #include <vector>
 
 using namespace mhf::psp;
@@ -16,11 +22,85 @@ namespace {
 
 struct V {
     float x, y, u, v;
+    float inv_w = 1.0f / 40.0f;
 };
 
 // A sprite as the renderers draw it: two triangles, the texture across all of it.
 std::vector<V> sprite(float x1, float y1, float x2, float y2) {
     return {{x1, y1, 0, 0}, {x2, y1, 1, 0}, {x1, y2, 0, 1}, {x2, y1, 1, 0}, {x2, y2, 1, 1}, {x1, y2, 0, 1}};
+}
+
+// A haze as Freedom Unite hangs it on the camera in the forest and hills, in a picture `stretch` times as wide as the PSP's:
+// 544 to either side at the bottom (y 355), 212 at the top (y -83), in a grid of 8x4.
+std::vector<V> haze_sheet(float stretch) {
+    const auto at = [&](int i, int j) {
+        const float down = static_cast<float>(j) / 4.0f, half = (212.0f + 332.0f * down) / stretch;
+        return V{240.0f + half * (static_cast<float>(i) / 4.0f - 1.0f), -83.0f + 438.0f * down, 0, 0};
+    };
+    std::vector<V> out;
+    for (int j = 0; j < 4; ++j) {
+        for (int i = 0; i < 8; ++i) {
+            for (const V &v : {at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)}) out.push_back(v);
+        }
+    }
+    return out;
+}
+
+// How far such a sheet reaches to either side at the picture's top edge.
+float half_at_top(const std::vector<V> &sheet) {
+    float top = 0.0f, bottom = 0.0f;
+    for (const V &v : sheet) (v.y < 0.0f ? top : bottom) = std::max(v.y < 0.0f ? top : bottom, std::fabs(v.x - 240.0f));
+    return top + (bottom - top) * 83.0f / 438.0f;
+}
+
+// A flat sheet before the camera from (x1, y1) to (x2, y2), in a grid of 4x4 (more than a small overlay's triangles).
+std::vector<V> grid(float x1, float y1, float x2, float y2) {
+    std::vector<V> out;
+    const float w = 0.25f * (x2 - x1), h = 0.25f * (y2 - y1);
+    for (int i = 0; i < 16; ++i) {
+        const float x = x1 + w * static_cast<float>(i % 4), y = y1 + h * static_cast<float>(i / 4);
+        for (const V &v : sprite(x, y, x + w, y + h)) out.push_back(v);
+    }
+    return out;
+}
+
+using Matrix = std::array<float, 12>;
+constexpr std::array<float, 3> kEye{12000.0f, 800.0f, 17000.0f};
+
+// A camera's right, up and back in the world.
+std::array<std::array<float, 3>, 3> camera_axes(float yaw, float pitch) {
+    const float c = std::cos(yaw), n = std::sin(yaw), p = std::cos(pitch), q = std::sin(pitch);
+    return {{{c, 0, -n}, {n * q, p, c * q}, {n * p, -q, c * p}}};
+}
+
+// Its view matrix, from `eye`.
+Matrix view_of(float yaw, float pitch, const std::array<float, 3> &eye = kEye) {
+    const auto axes = camera_axes(yaw, pitch);
+    Matrix view{};
+    for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t k = 0; k < 3; ++k) {
+            view[3 * k + row] = axes[row][k];
+            view[9 + row] -= axes[row][k] * eye[k];
+        }
+    }
+    return view;
+}
+
+// A model turned with that camera and scaled, `x`, `y`, `ahead` from the eye.
+Matrix model_at(float yaw, float pitch, float scale, float x, float y, float ahead, const std::array<float, 3> &eye = kEye) {
+    const auto axes = camera_axes(yaw, pitch);
+    Matrix m{};
+    for (std::size_t k = 0; k < 3; ++k) {
+        for (std::size_t axis = 0; axis < 3; ++axis) m[3 * axis + k] = axes[axis][k] * scale;
+        m[9 + k] = eye[k] + axes[0][k] * x + axes[1][k] * y - axes[2][k] * ahead;
+    }
+    return m;
+}
+
+// As the GE gets a matrix: floats without their lowest 8 bits.
+Matrix ge_floats(Matrix m) {
+    for (float &f : m) f = std::bit_cast<float>(std::bit_cast<std::uint32_t>(f) & 0xFFFFFF00u);
+    return m;
 }
 
 bool near(float a, float b) { return std::fabs(a - b) < 1e-3f; }
@@ -125,6 +205,139 @@ void widescreen() {
     HudLayout::widen(std::span<V>(widened), stretch);
     MHF_CHECK(near(widened[0].x, 240.0f - 240.0f * stretch) && near(widened[4].x, 240.0f + 240.0f * stretch));
 
+    // So is a finer sheet hung on the camera, wider toward the bottom, whether or not it writes the depth; not without
+    // widescreen. A beam in the scene is not: farther away, not flat to the camera, beside the middle or not over all of the height.
+    const auto haze = haze_sheet(stretch);
+    // Particles all over the picture, drawn as 3D sprites: without a depth (inv_w 1), so not a sheet.
+    std::vector<V> particles;
+    for (const auto &[x, y] : std::initializer_list<std::pair<float, float>>{{-6.0f, -6.0f}, {100.0f, 40.0f}, {470.0f, 100.0f}, {300.0f, 266.0f}, {50.0f, 200.0f}}) {
+        for (V v : sprite(x, y, x + 12.0f, y + 12.0f)) {
+            v.inv_w = 1.0f;
+            particles.push_back(v);
+        }
+    }
+    MHF_CHECK(particles.size() > 24u && hud.note_3d(std::span<const V>(particles), false, true, false, true) == 1.0f);
+    const auto widened_by = [](HudLayout &h, const std::vector<V> &v, bool see_through = true, bool skinned = false) {
+        return h.note_3d(std::span<const V>(v), false, false, skinned, see_through);
+    };
+    MHF_CHECK(haze.size() > 24 && near(widened_by(hud, haze), stretch));
+    MHF_CHECK(widened_by(hud, haze, false) == 1.0f && widened_by(hud, haze, true, true) == 1.0f);
+    auto beam = haze;
+    for (V &v : beam) v.inv_w = 1.0f / 400.0f;
+    MHF_CHECK(widened_by(hud, beam) == 1.0f);
+    beam = haze;
+    for (V &v : beam) v.inv_w = 1.0f / (40.0f + 0.01f * v.x);
+    MHF_CHECK(widened_by(hud, beam) == 1.0f);
+    beam = haze;
+    for (V &v : beam) v.x += 300.0f;
+    MHF_CHECK(widened_by(hud, beam) == 1.0f);
+    beam = haze;
+    for (V &v : beam) v.y = 136.0f + (v.y - 136.0f) * 0.5f;
+    MHF_CHECK(widened_by(hud, beam) == 1.0f);
+    // At every shape a window can have the widened sheet covers the picture's corners, as it does on the PSP.
+    for (const float shape : {16.0f / 9.0f, 1.9f, 64.0f / 27.0f, 32.0f / 9.0f}) {
+        HudLayout wide;
+        wide.shown(kScreen);
+        wide.set_wide_aspect(shape);
+        auto sheet_here = haze_sheet(wide.stretch());
+        for (std::size_t i = 0; i < sheet_here.size(); i += 3) { // a triangle all outside is left out before
+            if (std::min({sheet_here[i].x, sheet_here[i + 1].x, sheet_here[i + 2].x}) <= 480.0f) continue;
+            sheet_here.erase(sheet_here.begin() + static_cast<std::ptrdiff_t>(i), sheet_here.begin() + static_cast<std::ptrdiff_t>(i + 3));
+            i -= 3;
+        }
+        const float by = widened_by(wide, sheet_here);
+        MHF_CHECK(near(by, wide.stretch()));
+        HudLayout::widen(std::span<V>(sheet_here), by);
+        MHF_CHECK(half_at_top(sheet_here) >= 240.0f);
+    }
+    // Weather that hangs on the camera (the draw's matrices say so), at any depth and height: rain that slants away from the
+    // camera and mist along the ground end at the PSP's edges, and are widened. What covers the wider picture as it is stays, and
+    // so does the same sheet in the scene, a clear, or a hunter.
+    HudLayout wide;
+    wide.shown(kScreen);
+    wide.set_wide_aspect(32.0f / 9.0f);
+    const float twice = wide.stretch(), half = 240.0f / twice;
+    const Matrix view = view_of(0.7f, 0.3f), weather = model_at(0.7f, 0.3f, 1.0f, 0, 0, 0);
+    const auto begin = [&](HudLayout &h, const Matrix &world, bool same_state = false, std::uint32_t at = 0x1000) {
+        int ended = 0;
+        h.begin_draw({world, view, at, true, false, same_state}, 1.0f, [&] { ++ended; });
+        return ended;
+    };
+    const auto hung_by = [&](const std::vector<V> &v, bool skinned = false, bool clear = false) {
+        return wide.note_3d(std::span<const V>(v), clear, false, skinned, true);
+    };
+    const auto slanted = [](std::vector<V> v) {
+        for (V &p : v) p.inv_w = 1.0f / (40.0f + 0.02f * p.y);
+        return v;
+    };
+    const auto rain = slanted(grid(240.0f - 0.89f * half, -20.0f, 240.0f + 0.95f * half, 300.0f));
+    const auto mist = slanted(grid(240.0f - 1.2f * half, 150.0f, 240.0f + 1.2f * half, 300.0f));
+    const auto shell = slanted(grid(-100.0f, -20.0f, 580.0f, 300.0f));
+    begin(wide, weather);
+    MHF_CHECK(near(hung_by(rain), twice) && near(hung_by(mist), twice));
+    MHF_CHECK(hung_by(rain, true) == 1.0f && hung_by(rain, false, true) == 1.0f);
+    MHF_CHECK(hung_by(shell) == 1.0f && hung_by(slanted(grid(-100.0f, 150.0f, 580.0f, 300.0f))) == 1.0f);
+    // Not a small piece in the middle, nor one that reaches the PSP's edge to one side only.
+    MHF_CHECK(hung_by(sprite(230, 126, 250, 146)) == 1.0f && hung_by(slanted(grid(240.0f - 0.5f * half, -20, 240.0f + 0.5f * half, 300))) == 1.0f);
+    MHF_CHECK(hung_by(slanted(grid(240.0f - 0.9f * half, -20, 240.0f + 1.6f * half, 300))) == 1.0f);
+    // Particles, wherever they lie in a picture: never.
+    for (int picture = 0; picture < 200; ++picture) {
+        std::vector<V> all;
+        for (int i = 0; i < 100; ++i) {
+            const auto x = static_cast<float>((i * 83 + picture * 17 + i * i * 7) % 470), y = static_cast<float>((i * 57 + picture * 13) % 262);
+            for (V v : sprite(x, y, x + 14.0f, y + 14.0f)) {
+                v.inv_w = 1.0f;
+                all.push_back(v);
+            }
+        }
+        MHF_CHECK(hung_by(all) == 1.0f);
+    }
+    // Each sheet is looked at alone: a new draw ends the batch, and so does another part of the model with the same state; the
+    // further strips of a part do not, nor do draws in the scene. Then the far layer is widened, whatever the near one covers.
+    HudLayout layers;
+    layers.shown(kScreen);
+    layers.set_wide_aspect(32.0f / 9.0f);
+    const Matrix scene{1, 0, 0, 0, 1, 0, 0, 0, 1, 500, 0, 900};
+    std::vector<V> batch;
+    std::vector<float> answers;
+    const auto draw = [&](const std::vector<V> &v, const Matrix &world, bool same_state, std::uint32_t at) {
+        layers.begin_draw({world, view, at, true, false, same_state}, 1.0f, [&] {
+            if (!batch.empty()) answers.push_back(layers.note_3d(std::span<const V>(batch), false, false, false, true));
+            batch.clear();
+        });
+        batch.insert(batch.end(), v.begin(), v.end());
+    };
+    draw(rain, scene, false, 0x100);
+    draw(rain, scene, false, 0x200);
+    MHF_CHECK(answers.empty());
+    draw(shell, weather, false, 0x1000);
+    draw(rain, weather, true, 0x2000);
+    const std::vector<V> left_strip(rain.begin(), rain.begin() + 48), right_strip(rain.begin() + 48, rain.end());
+    draw(left_strip, weather, false, 0x3000);
+    draw(right_strip, weather, true, 0x3000);
+    draw(rain, scene, false, 0x100);
+    MHF_CHECK(answers.size() == 4 && answers[0] == 1.0f && answers[1] == 1.0f && near(answers[2], twice) && near(answers[3], twice));
+
+    // The camera turns by 10 degrees a picture and moves: the weather keeps its width in every one of them, a sky never gets one.
+    // (From picture 1: a camera exactly along the world's axes cannot tell the two apart, and takes both for a sky.)
+    for (int picture = 1; picture < 200; ++picture) {
+        const float yaw = 0.1745f * static_cast<float>(picture), pitch = 0.4f * std::sin(0.31f * static_cast<float>(picture));
+        const std::array<float, 3> eye{9000.0f + 60.0f * static_cast<float>(picture), 800.0f, 17000.0f - 45.0f * static_cast<float>(picture)};
+        const Matrix now = ge_floats(view_of(yaw, pitch, eye));
+        const auto by = [&](const Matrix &world) {
+            const Matrix sent = ge_floats(world);
+            wide.begin_draw({sent, now, 0x1000, true, false, false}, 1.0f, [] {});
+            return hung_by(rain);
+        };
+        MHF_CHECK(near(by(model_at(yaw, pitch, 60.0f, 0, 0, 0, eye)), twice) && near(by(model_at(yaw, pitch, 60.0f, 0, -12, 40, eye)), twice));
+        MHF_CHECK(by(Matrix{1, 0, 0, 0, 1, 0, 0, 0, 1, eye[0], eye[1], eye[2]}) == 1.0f);
+    }
+
+    HudLayout psp;
+    psp.shown(kScreen);
+    MHF_CHECK(begin(psp, weather) == 0 && psp.note_3d(std::span<const V>(rain), false, false, false, true) == 1.0f);
+    MHF_CHECK(widened_by(psp, haze_sheet(1.0f)) == 1.0f);
+
     // A name tag over a hunter's head keeps to the head: narrowed toward the figure under it, not the middle.
     const auto head = sprite(90, 120, 130, 200);
     hud.note_3d(std::span<const V>(head), false, false, true);
@@ -144,11 +357,193 @@ void widescreen() {
     MHF_CHECK(near(hud.picture_aspect(true), 480.0f / 272.0f));
 }
 
+// A picture behind a menu or a loading screen (backdrops.hpp) in a view twice as wide as the PSP's screen: it fills the view in
+// its own shape, and what lies over it is whole, at the same place with a model in the picture or without.
+void wide_backdrop() {
+    const float wide = 2.0f * 480.0f / 272.0f;
+    HudLayout hud;
+    hud.shown(kScreen);
+    hud.set_wide_aspect(wide);
+    const auto draw = [&](std::vector<V> v, std::uint32_t layer, Backdrop what = Backdrop::none, bool textured = true) {
+        HudLayout::Batch2d b;
+        b.layer = layer;
+        b.target = kScreen;
+        b.textured = textured;
+        b.backdrop = what;
+        const HudLayout::Placement p = hud.place_2d(std::span<V>(v), b, 100);
+        MHF_CHECK(p.scale == 1.0f);
+        return v;
+    };
+    const auto is = [](const std::vector<V> &v, float x1, float y1, float x2, float y2) {
+        const HudLayout::Box b = HudLayout::box_of(std::span<const V>(v));
+        return near(b.x1, x1) && near(b.y1, y1) && near(b.x2, x2) && near(b.y2, y2);
+    };
+    const auto whole = sprite(0, 0, 480, 272);
+
+    // A menu: twice as high in PSP pixels is in shape in a picture shown twice as wide. Its heading stays whole, in the middle.
+    for (const bool model : {false, true, false}) {
+        MHF_CHECK(is(draw(whole, 2, Backdrop::picture), 0, -136, 480, 408));
+        MHF_CHECK(near(hud.picture_aspect(true), wide) && near(hud.picture_aspect(false), 480.0f / 272.0f));
+        if (model) hud.note_3d(std::span<const V>(sprite(200, 60, 280, 240)), false, false, true);
+        MHF_CHECK(is(draw(sprite(48, 10, 432, 34), 3), 144, 10, 336, 34));
+        MHF_CHECK(is(draw(sprite(8, 60, 158, 118), 9), 124, 60, 199, 118)); // a window on the left
+        // The dotted line under it: as far as the view, its dots in shape.
+        auto line = sprite(0, 40, 480, 48);
+        for (V &v : line) v.u *= 30.0f;
+        line = draw(line, 2);
+        MHF_CHECK(is(line, 0, 40, 480, 48) && near(line[0].u, -15.0f) && near(line[1].u, 45.0f));
+        MHF_CHECK(is(draw(whole, 17, Backdrop::none, false), 0, 0, 480, 272)); // the fade to black covers all of it
+        hud.finish_flip(1);
+    }
+
+    // The map: what marks a place goes with it, "Now Loading" (from its own texture) and the line of text do not.
+    const auto map = draw(whole, 2, Backdrop::map);
+    const HudLayout::Box all = HudLayout::box_of(std::span<const V>(map));
+    MHF_CHECK(near(all.y2 - all.y1, 544.0f) && all.y1 <= 0.0f && all.y2 >= 272.0f);
+    const auto on_map = [&](float y) { return all.y1 + 2.0f * y; };
+    MHF_CHECK(on_map(106.0f) >= 0.0f && on_map(226.0f) <= 272.0f); // the hunting grounds' shapes are all in the view
+    MHF_CHECK(is(draw(sprite(164, 172, 224, 224), 9), 164, on_map(172), 224, on_map(224)));
+    auto pieces = sprite(434, 232, 458, 256);
+    for (const V &v : sprite(194, 240, 218, 264)) pieces.push_back(v);
+    pieces = draw(pieces, 9, Backdrop::map);
+    MHF_CHECK(is({pieces.begin(), pieces.begin() + 6}, 457, 232, 469, 256) && is({pieces.begin() + 6, pieces.end()}, 337, 240, 349, 264));
+    MHF_CHECK(is(draw(sprite(180, 132, 188, 148), 9), 210, 132, 214, 148)); // a letter
+    hud.finish_flip(2);
+
+    // The flip in which a message comes: its paper and window over the map, placed as in the flips after it.
+    for (const bool map_first : {true, false}) {
+        if (map_first) {
+            draw(whole, 2, Backdrop::map);
+            draw(sprite(434, 232, 458, 256), 9, Backdrop::map);
+        }
+        MHF_CHECK(is(draw(whole, 9, Backdrop::picture), 0, -136, 480, 408));
+        MHF_CHECK(is(draw(sprite(16, 84, 464, 188), 11), 128, 84, 352, 188));
+        MHF_CHECK(is(draw(sprite(180, 132, 188, 148), 11), 210, 132, 214, 148));
+        hud.finish_flip(2);
+    }
+
+    // A picture nobody named, and one that comes over something else: the PSP's shape, as before.
+    MHF_CHECK(is(draw(whole, 2), 0, 0, 480, 272) && is(draw(sprite(48, 10, 432, 34), 3), 48, 10, 432, 34));
+    MHF_CHECK(is(draw(whole, 9, Backdrop::picture), 0, 0, 480, 272));
+    MHF_CHECK(near(hud.picture_aspect(true), 480.0f / 272.0f));
+    hud.finish_flip(3);
+
+    // The first picture without 3D after one with it: its 2D was narrowed before that was known, so it is shown wide too.
+    hud.note_3d(std::span<const V>(sprite(0, 0, 480, 272)), false, false, false);
+    hud.finish_flip(4);
+    MHF_CHECK(is(draw(sprite(200, 100, 280, 120), 7), 220, 100, 260, 120) && near(hud.picture_aspect(true), wide));
+    hud.finish_flip(5);
+    MHF_CHECK(is(draw(sprite(200, 100, 280, 120), 7), 200, 100, 280, 120) && near(hud.picture_aspect(true), 480.0f / 272.0f));
+    hud.finish_flip(6);
+
+    // Where the scenery ends before the view does (the village at 21:9): the map fills the view all the same, a menu does not.
+    hud.set_wide_aspect(21.0f / 9.0f, wide);
+    MHF_CHECK(near(HudLayout::box_of(std::span<const V>(draw(whole, 2, Backdrop::map))).y1, all.y1) && near(hud.picture_aspect(true), wide));
+    hud.finish_flip(7);
+    hud.set_wide_aspect(21.0f / 9.0f, wide);
+    draw(whole, 2, Backdrop::picture);
+    MHF_CHECK(near(hud.picture_aspect(true), 21.0f / 9.0f));
+    hud.finish_flip(8);
+
+    // A view of the PSP's shape, or a hair wider (one, three or four players on a 16:9 screen): nothing moves.
+    for (const float shape : {0.0f, 480.0f / 272.0f, 16.0f / 9.0f}) {
+        hud.set_wide_aspect(shape);
+        MHF_CHECK(is(draw(whole, 2, Backdrop::map), 0, 0, 480, 272) && is(draw(sprite(48, 10, 432, 34), 3), 48, 10, 432, 34));
+        hud.finish_flip(7);
+    }
+}
+
+// One black flip after a picture (cut_to_black): only when nothing but black was drawn, and not at the end of a fade.
+void black_flip() {
+    HudLayout hud;
+    hud.shown(kScreen);
+    std::uint64_t frame = 0;
+    const auto draw = [&](bool clear, std::uint32_t colour, bool textured = false, std::uint32_t target = kScreen, bool colours = true) {
+        auto v = sprite(0, 0, 480, 272);
+        HudLayout::Batch2d b;
+        b.layer = 2;
+        b.target = target;
+        b.textured = textured;
+        b.clear = clear;
+        b.clears_colour = clear && colours;
+        b.colour = colour;
+        (void)hud.place_2d(std::span<V>(v), b, 100);
+    };
+    const auto flip = [&] {
+        const bool cut = hud.cut_to_black();
+        hud.finish_flip(++frame);
+        return cut;
+    };
+    const auto picture = [&] {
+        draw(true, 0xFF000000u);
+        draw(false, 0xFFFFFFFFu, true);
+    };
+    draw(true, 0xFF000000u);
+    MHF_CHECK(!flip()); // black at the start: there was no picture
+    picture();
+    MHF_CHECK(!flip());
+    draw(true, 0xFF000000u);
+    MHF_CHECK(flip()); // black out of nowhere
+    draw(true, 0xFF000000u);
+    MHF_CHECK(!flip()); // and black still: shown black, one flip on
+    picture();
+    MHF_CHECK(!flip());
+    MHF_CHECK(!flip()); // nothing drawn at all: not black, whatever is there
+    // Faded out over several flips: black at once when the game says so. A fade not begun yet (seen through) is none.
+    for (const std::uint32_t dark : {0x40000000u, 0x80000000u, 0xE0000000u}) {
+        picture();
+        draw(false, dark);
+        MHF_CHECK(!flip());
+    }
+    draw(true, 0xFF000000u);
+    MHF_CHECK(!flip());
+    picture();
+    draw(false, 0x00000000u);
+    MHF_CHECK(!flip());
+    draw(true, 0xFF000000u);
+    MHF_CHECK(flip());
+    // Another colour, 3D or 2D over it, a clear of the depth alone, another target: no black flip.
+    picture();
+    (void)flip();
+    draw(true, 0xFFFFFFFFu);
+    MHF_CHECK(!flip());
+    picture();
+    (void)flip();
+    draw(true, 0xFF000000u);
+    hud.note_3d(std::span<const V>(sprite(200, 60, 280, 240)), false, false, true);
+    MHF_CHECK(!flip());
+    draw(true, 0xFF000000u, false, kScreen, false);
+    MHF_CHECK(!flip());
+    picture();
+    (void)flip();
+    draw(true, 0xFF000000u, false, 0x110000);
+    MHF_CHECK(!flip());
+}
+
 } // namespace
 
+// Which draws hang on the camera, from their matrices.
+void hung() {
+    const Matrix view = view_of(0.7f, 0.3f);
+    const auto model = [](float scale, float x, float y, float ahead) { return model_at(0.7f, 0.3f, scale, x, y, ahead); };
+    MHF_CHECK(HudLayout::hung_on_camera(model(1.0f, 0, 0, 0), view));
+    MHF_CHECK(HudLayout::hung_on_camera(model(75.0f, 0, 0, 40), view) && HudLayout::hung_on_camera(model(60.0f, 0, -12, 40), view));
+    MHF_CHECK(!HudLayout::hung_on_camera(model(1.0f, 0, 0, 300), view)); // a sprite in the scene that faces the camera
+    MHF_CHECK(!HudLayout::hung_on_camera(model(1.0f, 30, 0, 40), view));
+    MHF_CHECK(!HudLayout::hung_on_camera(model(1.0f, 0, 0, 40), view, 1000.0f)); // where a unit is ten metres
+    // A sky around the camera, but not turned with it: not even while the camera looks along its axes.
+    const Matrix sky{1, 0, 0, 0, 1, 0, 0, 0, 1, kEye[0], kEye[1], kEye[2]};
+    MHF_CHECK(!HudLayout::hung_on_camera(sky, view) && !HudLayout::hung_on_camera(sky, view_of(0, 0)) && !HudLayout::hung_on_camera(sky, view_of(0.005f, 0)));
+    const Matrix none{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}; // vertices that are the camera's own already tell nothing
+    MHF_CHECK(!HudLayout::hung_on_camera(none, none) && !HudLayout::hung_on_camera(none, view));
+}
+
 int main() {
+    hung();
     hud_size();
     texels();
     widescreen();
+    wide_backdrop();
+    black_flip();
     return mhf::test::finish("hud layout");
 }

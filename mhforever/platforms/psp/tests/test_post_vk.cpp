@@ -12,10 +12,12 @@
 #include "vk_backend.hpp"
 #include "vk_view.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -48,8 +50,8 @@ public:
     Scene(psprecomp::GuestMemory &memory, mhf::psp::gpu::Backend &backend) : memory_(memory), ge_(memory), backend_(backend) {}
 
     // The framebuffer at the start of VRAM (8888, rows of 512), the whole screen in the scissor, untextured, nothing
-    // tested or blended; `through`: 2D (screen coordinates) or 3D.
-    void state(bool through) {
+    // tested or blended; `through`: 2D (screen coordinates) or 3D; `clear`: clear mode, for the colours.
+    void state(bool through, bool clear = false) {
         const std::uint32_t words[] = {
             0x9Cu << 24u,                                 // framebuffer at VRAM 0
             (0x9Du << 24u) | 512u,                        // a row of 512
@@ -57,6 +59,7 @@ public:
             (0xD4u << 24u),                               // scissor from 0,0
             (0xD5u << 24u) | 479u | (271u << 10u),        // to 479,271
             (0x12u << 24u) | (through ? 1u << 23u : 0u),  // vertex type
+            (0xD3u << 24u) | (clear ? 0x101u : 0u),       // clear mode
             0x0Cu << 24u,                                 // END
         };
         std::memcpy(memory_.raw_pointer(kList, sizeof words), words, sizeof words);
@@ -268,10 +271,13 @@ void check_blur(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) 
     };
     const auto at = [&](std::uint32_t x, std::uint32_t y) { return picture[y * w + x]; };
 
-    // Closed: the picture as it is, letterboxed (black bars at its sides), its halves meeting sharply.
+    // Closed: the picture as it is, its halves meeting sharply, with its own edges' colours, darker, beside it.
     MHF_CHECK(show(false));
     if (w == 544u && h == 272u) {
-        MHF_CHECK((at(2, 136) | 0xFF000000u) == kBlack && (at(541, 136) | 0xFF000000u) == kBlack);
+        const std::uint32_t left = at(2, 136), right = at(541, 136);
+        std::printf("beside it: left %08x, right %08x\n", left, right);
+        MHF_CHECK(channel(left, 1) > 60 && channel(left, 1) < 240 && channel(left, 0) < 10 && channel(left, 2) < 10);
+        MHF_CHECK(channel(right, 0) > 60 && channel(right, 0) < 240 && channel(right, 1) < 10 && channel(right, 2) < 10);
         MHF_CHECK((at(40, 136) | 0xFF000000u) == kGreen && (at(500, 136) | 0xFF000000u) == kRed);
         MHF_CHECK((at(270, 136) | 0xFF000000u) == kGreen && (at(274, 136) | 0xFF000000u) == kRed);
         MHF_CHECK(channel(at(272, 4), 2) > 200); // the blue band
@@ -290,7 +296,92 @@ void check_blur(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) 
 
     // Closed again: sharp.
     MHF_CHECK(show(false));
-    if (w == 544u && h == 272u) MHF_CHECK((at(2, 136) | 0xFF000000u) == kBlack && (at(270, 136) | 0xFF000000u) == kGreen);
+    if (w == 544u && h == 272u) MHF_CHECK(channel(at(2, 136), 0) < 10 && (at(270, 136) | 0xFF000000u) == kGreen);
+}
+
+// One black flip between two pictures (HudLayout::cut_to_black): the last picture stays for it, and for no more than it.
+void check_black_flip(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory, int fps) {
+    using namespace mhf::psp;
+    auto view = vk::ViewTarget::create(context, 480, 272);
+    MHF_CHECK(view != nullptr);
+    if (!view) return;
+    OverlayImage overlay;
+    LiveSettings live;
+    auto backend = make_vulkan_backend(context, view.get(), 1, memory, TextureFilter::Auto, &overlay, &live, fps);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    const auto flip = [&](std::uint32_t colour) { // 0: only cleared to black
+        scene.state(true, true);
+        scene.sprite(0, 0, 480, 272, kBlack);
+        scene.state(true);
+        if (colour != 0) scene.sprite(0, 0, 480, 272, colour);
+        backend->flush();
+        backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+        for (int i = 0; fps > 30 && i < 8; ++i) backend->tick(); // the pictures in between and its own
+        std::vector<std::uint32_t> picture;
+        std::uint32_t w = 0, h = 0;
+        return view->read(picture, w, h) && w == 480u && h == 272u ? picture[136u * w + 240u] | 0xFF000000u : 0u;
+    };
+    for (int i = 0; i < 3; ++i) flip(kGreen);
+    const std::uint32_t held = flip(0);
+    std::printf("black flip at %d fps: %08x shown\n", fps, held);
+    MHF_CHECK(held == kGreen);
+    flip(kRed);
+    MHF_CHECK(flip(kRed) == kRed);
+    flip(0);
+    flip(0);
+    MHF_CHECK(flip(0) == kBlack);
+}
+
+// Beside a picture that does not fill the view (VulkanBackend::sides): its edges' colours run on, nothing further in shows up
+// there, and they come and go with the picture.
+void check_sides(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory, std::uint32_t width, std::uint32_t height) {
+    using namespace mhf::psp;
+    auto view = vk::ViewTarget::create(context, width, height);
+    MHF_CHECK(view != nullptr);
+    if (!view) return;
+    OverlayImage overlay;
+    LiveSettings live;
+    auto backend = make_vulkan_backend(context, view.get(), 1, memory, TextureFilter::Auto, &overlay, &live);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    std::vector<std::uint32_t> picture;
+    std::uint32_t w = 0, h = 0;
+    const bool upright = height * 480u > width * 272u;
+    const auto show = [&](std::uint32_t colour, bool window) {
+        scene.state(false);
+        scene.quad(0, 0, 480, 272, colour);
+        if (window) scene.quad(16, 16, 464, 256, kRed); // a window with text, close to every edge
+        backend->flush();
+        backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+        return view->read(picture, w, h) && w == width && h == height;
+    };
+    // The brightest and darkest of a channel in what is beside the picture, its outermost pixels at the seam left out.
+    const auto range = [&](int c) {
+        const std::uint32_t used = upright ? width * 272u / 480u : height * 480u / 272u;
+        const std::uint32_t side = ((upright ? height : width) - used) / 2u - 2u;
+        std::pair<int, int> r{255, 0};
+        for (std::uint32_t y = 0; y < (upright ? side : height); ++y) {
+            for (std::uint32_t x = 0; x < (upright ? width : side); ++x) {
+                const int v = static_cast<int>(channel(picture[y * w + x], c));
+                r = {std::min(r.first, v), std::max(r.second, v)};
+            }
+        }
+        return r;
+    };
+    MHF_CHECK(show(kGreen, true));
+    if (w != width || h != height) return;
+    const auto bright = range(1);
+    std::printf("beside it, %ux%u: green %d to %d, red up to %d\n", width, height, bright.first, bright.second, range(0).second);
+    MHF_CHECK(bright.first > 60 && range(0).second < 10); // at once, without the window
+    for (int i = 0; i < 4; ++i) { // the same picture: nothing moves
+        MHF_CHECK(show(kGreen, i % 2 == 0));
+        MHF_CHECK(std::abs(range(1).first - bright.first) <= 2 && std::abs(range(1).second - bright.second) <= 2);
+    }
+    MHF_CHECK(show(kBlack, false) && range(1).second <= 2); // the game fades to black: all of it is black, not a picture later
+    MHF_CHECK(show(kGreen, false) && range(1).first > 40);  // and back
 }
 
 } // namespace
@@ -332,5 +423,9 @@ int main() {
     check_smaa(*context, memory);
     check_smaa_between(*context, memory);
     check_blur(*context, memory);
+    check_black_flip(*context, memory, 30);
+    check_black_flip(*context, memory, 60);
+    check_sides(*context, memory, 960, 272);
+    check_sides(*context, memory, 480, 480);
     return mhf::test::finish("SMAA and the menu's blur, Vulkan");
 }

@@ -250,6 +250,7 @@ what they read (`16-mhf1-module.md` §3.4, `18-mhf2-module.md` §4, `20-mhp3-mod
 | Item and equipment sets | Prototype (EU, US, JP, FUComplete) | `--loadouts` (launcher setting, off by default): SELECT in an item box's top menu (home, kitchen, hall; a third guide line drawn with the game's own frame, font and SELECT sprite) opens a screen drawn with the game's own windows, font and icons, L and R between its two lists. Item sets: 40 named copies of the pouch; loading one puts the pouch away in the Item Box and takes the set out of it, as many as the box has, in the set's own slots (see "Item sets and equipment set pages" below). Equipment sets: the game already has 20 (Change Equipment > Equipment Set, with stats and skills, equipped with X; EditEquipmentSet and Reg Curr Equip make them); the screen names them and gives them five pages of 20, the game showing one page at a time. |
 | Smithy: weapon tree | Prototype (EU, US, JP, FUComplete) | `--weapon-tree` or `--weapon-tree-all` (launcher and in-game setting: off, the default; discovered only; show all). Create Weapon opens a class's tree. Improve Weapon opens the equipment box, where you can select a weapon to see its tree. X makes one through the smithy's own question. Ported from Whetstone (vallode, GPL-3.0-or-later). |
 | Fast supply box | Done (EU, US, JP) | Taking an item out of the supply box sets a 30-frame cooldown in the Player (+0x55E), and the box ignores every button until it runs out (found 2026-11-05 with PPSSPP's debugger). `--fast-supply-box` (launcher setting, in-game menu; `games/shared/fast_start.cpp`) hooks `mh_supply_box_update` and cuts what is left of it to 2 frames before the game counts it down. Online, a take-out also waits for the box's answer behind its own flag, which the hook leaves alone. The item box at home was not checked |
+| Data install from the disc | Prototype (EU, US) | `--data-install-from-disc` (command line, off by default; `--no-data-install-from-disc` turns it off again): the menus show weapons and armor by themselves, as after the game's Data Install, without its 580 MB on the memory stick (`05` §5d). Without an install the game waits for a button before it loads a model in the smithy, the shop and the box. It asks its option "Data Install" for that, a u8 in GameSys (+0x6ADDE), which is held on; the player's next save keeps it so. Without the switch (and without a real install) the game then says after every start that there is no install data and goes on without, until the player has saved again. On a disc image with changed files the game refuses the first one it reads this way, with a message; the option then stays off until the next start |
 | Smithy: browse with panels open | Done (EU, US, JP) | The smithy's lists (create weapon or armor, improve, decorations) ignore the d-pad while the R panel (materials) or Info is open (found 2026-11-05 with PPSSPP's debugger). `--smithy-browse` (launcher setting) switches on seven instruction patches that take those tests away, and rebuilds the Info panel with the game's own function when the cursor moves under it (the R panel follows by itself) |
 | Smithy: improved layout | Done (EU, US, JP; needs browsing) | With Info open, Info moves to the left column (over the weapon model, which is drawn into an empty rectangle, its box, the question box and the help bar, moved off screen), the list stays visible (a patch) with the materials panel under it without its item header (the panel function, which draws the materials or Info, is called once more with the materials flag set), the d-pad's left/right pages the list (a patch) and the left stick turns Info's pages. `--smithy-layout` (launcher setting under browsing) changes the village overlay's layout tables when Info opens and puts them back when it closes |
 | Right-stick camera | Done (EU, US, JP, FUComplete) | Level 1: the stick works as the D-pad (`07`). Level 2, `--analog-camera` (launcher setting): the game turns its camera with the D-pad by a fixed amount per frame and tilts it in five steps, each picking one of five presets (where the eye sits, what it looks at). Call patches in that D-pad code (found 2026-11-08 with PPSSPP's debugger) scale the turn by how far the right stick is pushed and move the tilt smoothly: the camera goes to a preset on a curve through the views of levels 0, 2, 3 and 4 (level 1 is a close-up, left out so tilting does not zoom in and out), keeping the default view's distance and field of view above it, and the level follows to the nearest one so the D-pad steps on from there. The stick acts only when the camera got the whole pad that frame (another patch, where the camera copies its buttons): lock-on, cut scenes and menus stay the game's. The right stick still presses the D-pad (bowgun aiming reads it), but the camera's button copy keeps only the D-pad's own presses, so a quick push does not step the tilt level. The game's camera setting still reverses the turn and the tilt; `--analog-camera-turn-speed` and `--analog-camera-tilt-speed` (50-200%) scale a full push. FUComplete (2026-11-10): its executable keeps the Japanese addresses, so its map has the same call patches; FUComplete rewrites a word of that camera function (its own camera options), so there the function runs in the interpreter, which runs call patches too (`04-recompiler.md` §6). Mouse camera (2026-11-10, `--mouse-camera`, with the analog camera): the frontend holds the mouse in the window (relative mode) while the game has the input and hands its added-up motion to the hooks (`ControllerState::mouse_x`/`mouse_y`); each camera frame takes the difference, dropped when the camera does not have the pad, and 24 pointer units in a frame count as a full push (`--mouse-camera-speed` 25-300%, up to 8 pushes a frame) for the same turn and tilt; a turn too small for a whole step carries its rest to the next frame. The stick wins when both move. Aiming a bow or a bowgun (2026-11-11) does not move the camera: the d-pad turns the hunter's aim (Player u16 at +0x1F4, copy at +0x320) by 576 a frame and raises it (s8 at +0x67E, -100 to 100) by 5 a frame, and the camera follows. While the camera lacks the pad and the hunter's aim state (+0x11B0) is 5 or 10, the mouse turns and raises the aim directly, a frame's 24 units counting as a frame of the d-pad (measured on EU with a bow and a bowgun) |
@@ -387,8 +388,9 @@ with the user's save); host code in `games/mhfu/host/loadouts.cpp`, the logic wi
   the piece again when it comes back (the box may have been sorted or the piece sold: then the part is left empty).
   The file keeps a copy of every page, the shown one as it came up: when the game was not saved after the page
   changed, its sets are still another page's copy, and the file goes back to that page (`unsaved_page`).
-- The sets live in `<memory stick>/MHForever/loadouts/hunter-<name in hex>.txt` (format in `loadout_logic.hpp`); the
-  save holds only the game's own 20 sets of the page shown.
+- The sets live in `<memory stick>/MHForever/loadouts/<disc>/hunter-<name in hex>.txt` (format in `loadout_logic.hpp`), as
+  a hunter of the same name on another disc is another save. A file from before, without the disc, is where each disc
+  starts and is not changed. The save holds only the game's own 20 sets of the page shown.
 - Not done: the sets' names in the game's own Equipment Set screen (it shows "Set N"), the kitchen's box
   untested in the game (the home's and the hall's were).
 - Mapped in every release (2026-12-19). The screen was checked in the game on EU, US and FUComplete: an item
@@ -428,6 +430,31 @@ Research references include [Pokee](https://github.com/LocalBBQ/Pokee-MHFU_Recom
 [tclamb's 2nd G research](https://github.com/tclamb/mhp2g-decomp) for overlay and player locations and
 [pggkun's PSP display](https://github.com/pggkun/mhfu_damage_numbers) for critical flags. See
 [the visual references](../THIRD_PARTY.md#damage-display-references) for timing and size progression.
+
+#### Poison damage
+
+With **Damage numbers** on and **Only my damage** off, each poison tick displays the HP lost in purple.
+The number follows the monster and pulses twice in either style. The pulses are visual and represent a
+single loss. A tick has no reliable attacker, so filtering hides it even if the local hunter applied poison.
+Weapon hits on a poisoned monster keep their own colours and critical markers.
+
+Regenerate the selected program with [prepare.py](../games/mhfu/tools/prepare.py). For EU, US, Portable 2nd G and
+FUComplete the preparation step checks the quest overlay against that release's manifest. It looks for one HP
+store in the poison countdown routine and adds two observations to a temporary symbol map. A mismatch, ambiguous
+site or unreachable observation disables poison numbers with a warning. The regular hit observers remain available.
+
+The first observation records the poisoned actor's current HP. The second consumes that sample once, on the
+same thread and stack, after the store. The actor must still be in the current area's monster list with the
+same species and maximum HP. An unchanged or increased HP value produces nothing. The host never estimates
+poison from elapsed time, buildup or a difference between frames. Missing observations can therefore omit a tick.
+
+The [Pokee status notes](https://github.com/LocalBBQ/Pokee-MHFU_Recomp/blob/7dfffcd2d99e5fa5710673ab63d3457e2de96329/profiles/mhfu/host/game/damage_numbers.hpp#L6-L17)
+describe the poison flag and timers. See also the [PSP memory map](https://github.com/MEKCCK/mh-psp-memory-map/blob/main/docs/en/memory-map.md)
+for monster tables. The preparation and HUD implementations here use no game data in the source tree.
+
+Run the synthetic checks with `ctest --test-dir <build> -R "mhfu_(damage_|region_maps|poison_map)"`.
+For a live check in each edition, inflict poison and stop attacking. Compare both styles, toggle the
+filter during poison, then leave the area and check that the old numbers disappear.
 
 ## 10. Specific risks
 

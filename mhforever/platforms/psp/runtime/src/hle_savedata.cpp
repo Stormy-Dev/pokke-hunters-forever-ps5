@@ -12,6 +12,7 @@
 //
 // Parameter layout: pspsdk psputility_savedata.h (SceUtilitySavedataParam, firmware >= 2.00).
 
+#include "data_install.hpp"
 #include "hle.hpp"
 #include "param_sfo.hpp"
 #include "savedata_write.hpp"
@@ -594,6 +595,14 @@ struct Request {
         return 0;
     }
 
+    // For everything that would write to or delete a save's folder. Where the disc image stands in for the data install, the
+    // game's menu makes, replaces or deletes one as far as it can tell, and the player's own stays as it is.
+    std::optional<std::uint32_t> leave_install(const fs::path &dir, std::uint32_t access_error) const {
+        const auto install = data_install_at(rt, dir);
+        if (!install.here) return std::nullopt;
+        return install.files != nullptr ? 0u : access_error;
+    }
+
     std::uint32_t save(const fs::path &dir, bool multi_call, bool write_sfo) const {
         // Keep overlapping saves in this process from interleaving their data and metadata replacements.
         static std::mutex save_mutex;
@@ -601,6 +610,7 @@ struct Request {
         const std::uint32_t access_error = multi_call ? kMcAccess : kSaveAccess;
         const bool durable = !multi_call; // a whole save; not the many files of a data install, which can be made again
         if (hidden_by_mods(rt, dir)) return access_error; // no data install while mods are on
+        if (const auto kept = leave_install(dir, access_error)) return *kept;
         std::error_code ec;
         fs::create_directories(dir, ec);
         if (ec) return access_error;
@@ -823,6 +833,9 @@ struct Request {
     std::uint32_t files(const fs::path &dir) const {
         const std::uint32_t info = u32(kFileList);
         if (info == 0) return kMcAccess;
+        if (const auto install = data_install_at(rt, dir); install.here) {
+            return install.files != nullptr ? installed_files(*install.files, info) : kMcNoData;
+        }
         if (!exists(dir)) return kMcNoData;
         const std::uint32_t max_normal = mem.load32(info + 4), max_system = mem.load32(info + 8);
         const std::uint32_t normal = mem.load32(info + 28), system = mem.load32(info + 32);
@@ -849,6 +862,33 @@ struct Request {
             store_string(rt, entry + 64, name, 16);
             ++n;
         }
+        mem.store32(info + 12, 0);
+        mem.store32(info + 16, n_normal);
+        mem.store32(info + 20, n_system);
+        return 0;
+    }
+
+    // FILES for a data install the disc image stands in for: its files in their order, and the three of a save's own that a
+    // PSP counts as the system's. The game checks the sizes and that there are three before it turns its option on.
+    std::uint32_t installed_files(const DataInstall &install, std::uint32_t info) const {
+        const std::uint32_t max_normal = mem.load32(info + 4), max_system = mem.load32(info + 8);
+        const std::uint32_t normal = mem.load32(info + 28), system = mem.load32(info + 32);
+        const auto put = [&](std::uint32_t base, std::uint32_t &n, std::uint32_t max, const std::string &name, std::uint64_t size) {
+            if (base == 0 || n >= max) return;
+            const std::uint32_t entry = base + n++ * 80u;
+            mem.zero(entry, 80);
+            mem.store32(entry + 0, 0x21FFu);
+            mem.store32(entry + 8, static_cast<std::uint32_t>(size));
+            mem.store32(entry + 12, static_cast<std::uint32_t>(size >> 32u));
+            store_string(rt, entry + 64, name, 16);
+        };
+        std::uint32_t n_normal = 0, n_system = 0;
+        for (std::size_t i = 0; i < install.files.size(); ++i) {
+            char name[16];
+            std::snprintf(name, sizeof name, "%08zu", i);
+            put(normal, n_normal, max_normal, name, install.files[i].size);
+        }
+        for (const char *name : {"PARAM.SFO", "ICON0.PNG", "PIC1.PNG"}) put(system, n_system, max_system, name, 0x1000u);
         mem.store32(info + 12, 0);
         mem.store32(info + 16, n_normal);
         mem.store32(info + 20, n_system);
@@ -890,6 +930,7 @@ struct Request {
 
     // A save (not a data install, which is there to be big) goes to <SAVEDATA>/.previous/<folder>.deleted/, the last one deleted.
     std::uint32_t remove_folder(const fs::path &dir, std::uint32_t no_data) const {
+        if (const auto kept = leave_install(dir, kMcAccess)) return *kept;
         if (!exists(dir)) return no_data;
         std::error_code ec;
         if (folder_bytes(dir) < 16u * 1024u * 1024u) {
@@ -933,12 +974,13 @@ struct Request {
         case kMakeDataSecure: case kMakeData: return save(dir_for(save_name()), true, true);
         case kWriteDataSecure: case kWriteData: {
             const fs::path dir = dir_for(save_name());
-            if (!exists(dir)) return kMcNoData;
+            if (!exists(dir) && !data_install_at(rt, dir).here) return kMcNoData;
             return save(dir, true, false);
         }
         case kReadDataSecure: case kReadData: return load(dir_for(save_name()), true);
         case kEraseSecure: case kErase: {
             const fs::path dir = dir_for(save_name());
+            if (const auto kept = leave_install(dir, kMcAccess)) return *kept;
             if (!exists(dir)) return kMcNoData;
             std::error_code ec;
             return fs::remove(dir / file_name(), ec) ? 0u : kMcNoFile;

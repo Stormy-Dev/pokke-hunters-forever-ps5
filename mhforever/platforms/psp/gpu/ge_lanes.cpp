@@ -206,7 +206,7 @@ void Ge::transform_lanes(const DecodedVertex *in, const std::uint32_t *sources, 
         const F x = clip[0] * inv_w * xs + xc - offset_x, y = clip[1] * inv_w * ys + yc - offset_y, z = clip[2] * inv_w * zs + zc;
         const F sx = x + offset_x, sy = y + offset_y;
         const I front = (clip[2] > -clip[3]) & (clip[3] > 0.0f);
-        const I held = (sx >= 0.0f) & (sx < 4096.0f) & (sy >= 0.0f) & (sy < 4096.0f);
+        const I held = (sx >= guard_band_.low) & (sx < guard_band_.high) & (sy >= guard_band_.low) & (sy < guard_band_.high);
         const I primary = byte_of(rgba[0]) | (byte_of(rgba[1]) << 8) | (byte_of(rgba[2]) << 16) | (byte_of(rgba[3]) << 24);
         const I secondary = byte_of(specular_out[0]) | (byte_of(specular_out[1]) << 8) | (byte_of(specular_out[2]) << 16);
         for (unsigned l = 0; l < used; ++l) {

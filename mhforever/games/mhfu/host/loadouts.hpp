@@ -7,7 +7,7 @@
 //    the set's items out of it, as many as the box has;
 //  - equipment sets (L and R): the game has 20 (Change Equipment > Equipment Set, with their stats and skills, equipped
 //    with X); here they have names and five pages, the game showing one page at a time.
-// The sets are kept in a file per hunter, next to the save (memory stick/MHForever/loadouts): the save itself holds
+// The sets are kept in a file per hunter, next to the save (memory stick/MHForever/loadouts/<disc>): the save itself holds
 // only the game's 20 equipment sets of the page shown. The logic is in loadout_logic.hpp.
 
 #include "mhf/psp/runtime.hpp"
@@ -25,9 +25,9 @@ using MenuTextLoader = std::function<std::vector<std::vector<std::string>>()>;
 // Whether this release maps what the sets need (games/mhfu/regions/<disc>/symbols.toml).
 [[nodiscard]] bool loadouts_mapped();
 
-// Registers the hooks. `folder` is where the files go. The hooks stay in while
+// Registers the hooks. `folder` is where the files go, in one for each `disc` ("ULUS10391"; empty: not known). The hooks stay in while
 // the sets are off (the in-game menu turns them on and off while playing).
-void attach_loadouts(psp::Runtime &rt, std::filesystem::path folder, MenuTextLoader text, bool on);
+void attach_loadouts(psp::Runtime &rt, std::filesystem::path folder, std::string disc, MenuTextLoader text, bool on);
 void set_loadouts(psp::Runtime &rt, bool on);
 
 } // namespace mhf::mhfu

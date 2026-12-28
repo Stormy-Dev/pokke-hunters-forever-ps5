@@ -18,11 +18,13 @@ struct KeptRange { // one run of triangles of a map, with what it takes to draw 
     bool scenery{}, player{};
     bool fixed{}; // part of the scenery: it can be kept from one picture to the next
     bool own{}; // a piece of the hunter itself (its group), of the pieces on the player's map
+    std::int8_t field{-1};  // the field of the atlas it is drawn in (shadow_figures.hpp; 0: the player's map), or -1
+    std::uint32_t figure{}; // which character it is a piece of (Figure::id; 0: none, or the hunter)
 };
 
 // Whether both are drawn with the same state, whatever their vertices: next to each other, one call draws the two.
 inline bool same_state(const KeptRange &a, const KeptRange &b) {
-    if (a.scenery != b.scenery || a.player != b.player || a.fixed != b.fixed || a.texture != b.texture) return false;
+    if (a.scenery != b.scenery || a.player != b.player || a.fixed != b.fixed || a.field != b.field || a.texture != b.texture) return false;
     if (a.texture == 0) return true; // the rest is for the texture's holes
     return a.func == b.func && a.ref == b.ref && a.mask == b.mask && a.clamp_s == b.clamp_s && a.clamp_t == b.clamp_t &&
            std::equal(a.xform, a.xform + 4, b.xform);
@@ -37,7 +39,7 @@ inline void pack_vertices(std::span<const float> captured, std::span<KeptRange> 
     std::stable_sort(order.begin(), order.end(), [&](std::uint32_t i, std::uint32_t j) {
         const auto key = [](const KeptRange &r) {
             const bool holes = r.texture != 0;
-            return std::tuple(r.player, r.fixed, r.texture, r.scenery, holes ? r.func : 0, holes ? r.ref : 0, holes ? r.mask : 0,
+            return std::tuple(r.player, r.field, r.fixed, r.texture, r.scenery, holes ? r.func : 0, holes ? r.ref : 0, holes ? r.mask : 0,
                               holes ? r.clamp_s : 0, holes ? r.clamp_t : 0);
         };
         const auto a = key(ranges[i]), b = key(ranges[j]);
@@ -59,13 +61,8 @@ inline void pack_vertices(std::span<const float> captured, std::span<KeptRange> 
     }
 }
 
-// The draw calls of one pass over the ranges: the player's pieces or the rest, without the fixed ones when `moving_only`. Ranges
-// next to each other in the buffer that share their state become one.
-inline void draw_calls(std::span<const KeptRange> ranges, bool player, bool moving_only, std::vector<KeptRange> &calls) {
-    calls.clear();
-    for (const KeptRange &range : ranges) {
-        if (range.count != 0 && range.player == player && (!moving_only || !range.fixed)) calls.push_back(range);
-    }
+// Ranges next to each other in the buffer that share their state become one.
+inline void join_calls(std::vector<KeptRange> &calls) {
     std::stable_sort(calls.begin(), calls.end(), [](const KeptRange &a, const KeptRange &b) { return a.first < b.first; });
     std::size_t kept = 0;
     for (std::size_t i = 0; i < calls.size(); ++i) {
@@ -76,6 +73,26 @@ inline void draw_calls(std::span<const KeptRange> ranges, bool player, bool movi
         }
     }
     calls.resize(kept);
+}
+
+// The draw calls of one pass over the ranges: the player's pieces or the rest, without the fixed ones when `moving_only`. Ranges
+// next to each other in the buffer that share their state become one.
+inline void draw_calls(std::span<const KeptRange> ranges, bool player, bool moving_only, std::vector<KeptRange> &calls) {
+    calls.clear();
+    for (const KeptRange &range : ranges) {
+        if (range.count != 0 && range.player == player && (!moving_only || !range.fixed)) calls.push_back(range);
+    }
+    join_calls(calls);
+}
+
+// The draw calls into the fields of the atlas, field by field.
+inline void field_calls(std::span<const KeptRange> ranges, std::vector<KeptRange> &calls) {
+    calls.clear();
+    for (const KeptRange &range : ranges) {
+        if (range.count != 0 && range.field >= 0) calls.push_back(range);
+    }
+    join_calls(calls);
+    std::stable_sort(calls.begin(), calls.end(), [](const KeptRange &a, const KeptRange &b) { return a.field < b.field; });
 }
 
 } // namespace mhf::psp::shadow

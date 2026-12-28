@@ -6,12 +6,18 @@
 #include "texture_images.hpp"
 #include "texture_pack.hpp"
 
-#include "check.hpp"
+#include "zip_archive.hpp"
 
+#include "check.hpp"
+#include "zip_builder.hpp"
+
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -78,9 +84,159 @@ void write_test_png(const fs::path &file, std::uint32_t side) {
     MHF_CHECK(write_png(file, side, side, px.data()));
 }
 
+std::string file_text(const fs::path &file) {
+    std::ifstream in(file, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// A pack in a ZIP archive is read as the same pack in a folder is.
+void test_archives() {
+    using mhf::test::Packed;
+    const TempDir dir;
+    const auto put = [&](const std::string &name, const std::vector<Packed> &files, bool large = false) {
+        const auto bytes = mhf::test::zip(files, large);
+        write(dir.path / name, std::string(bytes.begin(), bytes.end()));
+        return dir.path / name;
+    };
+    write_test_png(dir.path / "a.png", 4);
+    write_test_png(dir.path / "b.png", 8);
+    const std::string ini = "[options]\nhash = quick\n[hashes]\n000000000000000011111111 = a.png\n000000000000000022222222 = Sub\\B.png\n"
+                            "000000000000000033333333 = ../outside.png\n";
+    const std::string a = file_text(dir.path / "a.png"), b = file_text(dir.path / "b.png");
+    const std::string key(24, '4');
+    const std::vector<Packed> files{{"pack-main/README.md", "hello"},
+                                    {"pack-main/ULUS10391/", ""},
+                                    {"pack-main/ULUS10391/textures.ini", ini},
+                                    {"pack-main/ULUS10391/a.png", a, 0},
+                                    {"pack-main/ULUS10391/sub/b.png", b},
+                                    {"pack-main/ULUS10391/" + key + ".png", a},
+                                    {"pack-main/ULES01213/textures.ini", "[options]\nhash = quick\n[hashes]\n000000000000000055555555 = eu.png\n"},
+                                    {"../outside.png", a},
+                                    {"pack-main/ULUS10391/../../out.png", a},
+                                    {"/abs.png", a}};
+    std::string error;
+    for (const bool large : {false, true}) {
+        const fs::path file = put(large ? "large.zip" : "pack.zip", files, large);
+        for (const fs::path &chosen : {file, file / "pack-main", file / "pack-main" / "ULUS10391"}) {
+            const auto pack = Pack::open(chosen, "ULUS10391", error);
+            MHF_CHECK(pack != nullptr);
+            if (!pack) continue;
+            MHF_CHECK(pack->folder() == file / "pack-main" / "ULUS10391" && pack->size() == 3);
+            MHF_CHECK(pack->find(Key{0, 0x33333333u}).entry == nullptr);
+            MHF_CHECK(pack->find(Key{0x4444444444444444ull, 0x44444444u}).entry != nullptr); // named by its key only
+            for (const auto &[hash, side] : {std::pair{0x11111111u, 4u}, {0x22222222u, 8u}}) {
+                const Match m = pack->find(Key{0, hash});
+                Image image;
+                MHF_CHECK(m.entry != nullptr && decode_image(pack->path_of(m.entry->image()), image, error) && image.width == side);
+            }
+            Image image;
+            MHF_CHECK(!decode_image(pack->path_of("none.png"), image, error) && !file_there(pack->folder() / "none.png"));
+            MHF_CHECK(!file_there(file / ".." / "outside.png") && file_there(dir.path / "a.png"));
+        }
+        Review review;
+        MHF_CHECK(Pack::review(file, "ULUS10391", review, error) && review.images == 3 && review.missing == 0 && review.bytes == 2 * a.size() + b.size());
+        const auto europe = Pack::open(file, "ULES01213", error);
+        MHF_CHECK(europe && europe->find(Key{0, 0x55555555u}).entry != nullptr && europe->size() == 1);
+    }
+
+    // What an ordinary compressor makes, and several threads at once.
+    {
+        std::string text;
+        for (unsigned i = 0; i < 60; ++i) text += "line " + std::to_string(i * 7919 % 1000) + ": a texture pack\n";
+        static constexpr char kDeflated[] =
+            "\165\324\313\151\003\101\020\105\321\275\243\230\020\272\376\125\312\106\230\131\010\011\141\214\014\016\337\170\255\276\333\171"
+            "\060\160\150\156\075\156\317\363\130\227\343\172\274\316\337\327\317\367\171\174\135\077\357\037\217\377\317\043\263\037\332\172"
+            "\077\124\324\176\310\312\375\020\023\060\210\357\007\067\333\017\026\272\037\264\144\077\310\200\134\026\310\025\340\343\000\357"
+            "\004\170\065\300\153\001\074\025\340\341\000\367\004\270\065\300\165\010\056\040\027\003\171\000\174\012\340\075\000\157\001\170"
+            "\031\300\063\000\036\005\160\157\200\373\002\270\051\300\325\101\056\111\162\200\003\173\124\351\077\300\256\134\324\345\120\227"
+            "\115\135\026\165\231\324\145\120\227\116\135\202\134\004\344\006\360\211\105\135\016\165\111\267\155\321\155\123\272\155\036\324"
+            "\045\075\170\323\155\133\164\333\364\135\376\007";
+        std::vector<Packed> many{{"text", text, 8, 0, std::string(kDeflated, sizeof kDeflated - 1)}};
+        for (int i = 0; i < 50; ++i) many.push_back({"f" + std::to_string(i), std::string(static_cast<std::size_t>(i) * 997u, static_cast<char>('a' + i % 26)), i % 2 ? 8u : 0u});
+        const auto zip = ZipArchive::open(put("many.zip", many));
+        MHF_CHECK(zip != nullptr);
+        if (zip) {
+            std::atomic<int> right{0};
+            std::vector<std::thread> threads;
+            for (int t = 0; t < 4; ++t) {
+                threads.emplace_back([&] {
+                    for (const Packed &f : many) {
+                        std::vector<std::uint8_t> out;
+                        if (zip->read(*zip->find(f.name), out) && std::string(out.begin(), out.end()) == f.content) ++right;
+                    }
+                });
+            }
+            for (auto &t : threads) t.join();
+            MHF_CHECK(right == 4 * 51);
+        }
+    }
+
+    // What cannot be used says why.
+    const auto why = [&](const fs::path &file) {
+        std::string text;
+        MHF_CHECK(Pack::open(file, "ULUS10391", text) == nullptr);
+        return text;
+    };
+    auto locked = files;
+    locked[4].flags = 1;
+    MHF_CHECK(why(put("locked.zip", locked)).find("password") != std::string::npos);
+    auto odd = files;
+    odd[4].method = 14; // LZMA
+    MHF_CHECK(why(put("odd.zip", odd)).find("not supported") != std::string::npos);
+    MHF_CHECK(why(put("other.zip", {{"a.txt", "x"}})).find("no textures.ini") != std::string::npos);
+    const std::string whole = file_text(dir.path / "pack.zip");
+    write(dir.path / "half.zip", whole.substr(0, whole.size() - 30));
+    MHF_CHECK(why(dir.path / "half.zip").find("not completely copied") != std::string::npos);
+    write(dir.path / "text.zip", "not a ZIP file at all, only its name says so");
+    MHF_CHECK(why(dir.path / "text.zip").find("damaged") != std::string::npos);
+    MHF_CHECK(why(dir.path / "none.zip").find("missing") != std::string::npos);
+    // Any byte of it wrong: refused or read as it was, never more.
+    std::mt19937 random(7);
+    for (int round = 0; round < 3000; ++round) {
+        std::string broken = whole;
+        const std::size_t from = round % 2 ? whole.size() - 900 : 0;
+        for (unsigned k = 0; k <= random() % 3; ++k) broken[from + random() % (whole.size() - from)] = static_cast<char>(random());
+        write(dir.path / "broken.zip", broken);
+        if (const auto zip = ZipArchive::open(dir.path / "broken.zip")) {
+            std::vector<std::uint8_t> out;
+            for (const auto &e : zip->entries()) (void)zip->read(e, out);
+        }
+    }
+    // An image that is damaged: only that one.
+    std::string one = whole;
+    one[one.find(a) + a.size() / 2] ^= 1;
+    write(dir.path / "one.zip", one);
+    if (const auto pack = Pack::open(dir.path / "one.zip", "ULUS10391", error)) {
+        Image image;
+        MHF_CHECK(!decode_image(pack->path_of("a.png"), image, error) && error.find("damaged") != std::string::npos);
+        MHF_CHECK(decode_image(pack->path_of("Sub/B.png"), image, error));
+    } else {
+        MHF_CHECK(false);
+    }
+
+#ifndef _WIN32
+    // The drive goes away and comes back: read on, unless another archive is there now.
+    const fs::path file = dir.path / "usb.zip";
+    write(file, whole);
+    const auto zip = ZipArchive::open(file);
+    std::vector<std::uint8_t> out;
+    const auto reads = [&] { return zip->read(*zip->find("pack-main/README.md"), out); };
+    MHF_CHECK(zip && reads());
+    write(file, ""); // cut to nothing: every read fails
+    MHF_CHECK(!reads());
+    write(file, whole);
+    MHF_CHECK(reads() && std::string(out.begin(), out.end()) == "hello");
+    write(file, "");
+    MHF_CHECK(!reads());
+    write(file, std::string(whole.size(), 'x'));
+    MHF_CHECK(!reads());
+#endif
+}
+
 } // namespace
 
 int main() {
+    test_archives();
     std::mt19937 rng(1234);
     alignas(16) static std::uint8_t memory[1 << 16];
     for (auto &b : memory) b = static_cast<std::uint8_t>(rng());
@@ -194,6 +350,43 @@ int main() {
         std::uint32_t rows = 0; // 48 of the buffer's 64 texels a row: hashed row by row
         for (std::uint32_t y = 0; y < 32; ++y) rows = rows * 11u ^ quick_hash(memory + y * 256, 192, true);
         MHF_CHECK(key.data == rows);
+    }
+
+    // The game's other release has the same picture at another address: a part given by address is found all the same.
+    {
+        TextureFacts t;
+        t.format = 3;
+        t.width = t.height = 64;
+        t.buffer_width = 48;
+        t.address = 0x08800100;
+        const MemoryReader read = [](std::uint32_t address, std::uint32_t size) -> const std::uint8_t * {
+            return address >= 0x08800000u && address - 0x08800000u + std::uint64_t(size) <= sizeof memory ? memory + (address - 0x08800000u) : nullptr;
+        };
+        const auto hex = [](std::uint32_t v) {
+            char text[9];
+            std::snprintf(text, sizeof text, "%08x", v);
+            return std::string(text);
+        };
+        const std::string data = hex(quick_hash(memory + 0x100, 48 * 32 * 4, true));
+        const auto open = [&](const std::string &entry) {
+            write(dir.path / "parts" / "textures.ini", "[options]\nhash = quick\n[hashes]\n" + entry + " = a.png\n[hashranges]\n09900000,64,64 = 48,32\n");
+            auto p = Pack::open(dir.path / "parts", "", error);
+            MHF_CHECK(p != nullptr);
+            return p;
+        };
+        Key key;
+        for (const std::string &entry : {std::string(16, '0') + data, "0990000000000000" + data, "0990000000000000" + std::string(8, '0')}) {
+            const auto parts = open(entry);
+            Match m = parts->match(t, read, key);
+            MHF_CHECK(m.entry != nullptr && m.covered_width == 48 && m.covered_height == 32);
+            t.buffer_width = 64; // rows of another width: not that picture
+            m = parts->match(t, read, key);
+            MHF_CHECK(m.entry == nullptr && m.covered_width == 64);
+            t.buffer_width = 48;
+        }
+        memory[0x100] ^= 1; // other bytes
+        MHF_CHECK(open("0990000000000000" + data)->match(t, read, key).entry == nullptr);
+        memory[0x100] ^= 1;
     }
 
     // Review: keys, distinct images, the missing ones.

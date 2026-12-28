@@ -153,7 +153,9 @@ game: the same HLE, the same control library, the same private rooms.
 - **Players coming and going** (`Frontend::open_drop_in(most, ...)`, Freedom Unite `--drop-in`, up to `--players N`, 4 by
   default): the layout follows the players who play. Player 1 plays in the whole window; two play one above the other,
   three in quadrants with a panel in the fourth (who plays, who could join, the time), four in quadrants. While one or
-  two play, a small hint in the top right corner names the controllers that could join ("Sam: press Cross to play").
+  two play, a small hint in the top right corner names the controllers that could join ("Sam: press Cross to play"), each
+  for 8 seconds: once when it first could, and again when a button is pressed on it (`join_invites.hpp`). Cross joins with
+  or without the hint.
   A player other than the first leaves through their in-game menu (Game → "Leave split screen", after "Save in the
   game first. Leave?"): their session's poll is false from then on, so their runtime ends on its own thread, their seat
   lets its controller go (a Cross still held does not join again) and the next player to press Cross may take it, with a

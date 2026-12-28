@@ -134,6 +134,7 @@ void Runtime::add_overlay(const Program &overlay) {
 }
 
 bool Runtime::activate_overlay(std::int32_t overlay_id, Context *ctx) {
+    const gpu::LateFlips::Scope timed(gpu::LateFlips::kOverlay);
     const auto it = overlays_.find(overlay_id);
     if (it == overlays_.end()) {
         return false;

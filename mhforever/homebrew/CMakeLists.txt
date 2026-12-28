@@ -37,6 +37,12 @@ function(mhf_add_homebrew name)
     add_test(NAME homebrew_${name}_interpreted COMMAND hb_${name} ${work}/${name}.elf --memstick ${work}/memstick)
     set_tests_properties(homebrew_${name}_interpreted PROPERTIES PASS_REGULAR_EXPRESSION "${ARG_EXPECT}" TIMEOUT 60
                          ENVIRONMENT "MHF_INTERPRET_ONLY=1" RESOURCE_LOCK ${work}/memstick)
+    # And as direct code (docs/25-direct-code.md), translated by the program that runs it.
+    if(TARGET mhf_direct_homebrew)
+        add_test(NAME homebrew_${name}_direct COMMAND mhf_direct_homebrew ${work}/${name}.elf --memstick ${work}/memstick)
+        set_tests_properties(homebrew_${name}_direct PROPERTIES PASS_REGULAR_EXPRESSION "${ARG_EXPECT}" TIMEOUT 60
+                             RESOURCE_LOCK ${work}/memstick)
+    endif()
 endfunction()
 
 mhf_add_homebrew(hello EXPECT "hello from the PSP runtime\ncount 1\ncount 2\ncount 3")

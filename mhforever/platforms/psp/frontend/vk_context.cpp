@@ -1,4 +1,5 @@
 #include "vk_context.hpp"
+#include "mhf/psp/late_flips.hpp"
 #include "pipeline_cache_file.hpp"
 
 #include <algorithm>
@@ -245,13 +246,19 @@ bool Context::create_device() {
 
 // ---------------------------------------------------------------- the queue
 
+// The queue is every player's: how long this one waited for the others' is told apart (MHF_LATE_FLIPS).
+std::unique_lock<std::mutex> Context::lock_queue() {
+    const gpu::LateFlips::Scope timed(gpu::LateFlips::kQueueLock);
+    return std::unique_lock(queue_mutex_);
+}
+
 VkResult Context::submit(const VkSubmitInfo &info, VkFence fence) {
-    std::lock_guard lock(queue_mutex_);
+    const std::unique_lock lock = lock_queue();
     return api.vkQueueSubmit(queue, 1, &info, fence);
 }
 
 VkResult Context::present(const VkPresentInfoKHR &info) {
-    std::lock_guard lock(queue_mutex_);
+    const std::unique_lock lock = lock_queue();
     return api.vkQueuePresentKHR(queue, &info);
 }
 

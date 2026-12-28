@@ -13,6 +13,8 @@
 
 namespace mhf::psp::shadow {
 
+static_assert(field_rect(0).size == Planner::kPlayerMapSize);
+
 namespace {
 
 // GE registers used here (see platforms/psp/gpu/ge.cpp).
@@ -1469,6 +1471,7 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
             if (&g == hunter || (!g.skinned && g.size() <= 400.0f && dx * dx + dy * dy + dz * dz < 350.0f * 350.0f)) player_groups_.push_back(i);
         }
     }
+    place_figures(hunter, world_origin, p);
     // What was mapped stays, for the in-between pictures to map it again with the characters where they are by then.
     Kept &kept = kept_[p.generation % 3u];
     kept.generation = p.generation;
@@ -1490,6 +1493,14 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
         k.scenery = !(d.cutout || casts(groups_[d.group]) || d.height() >= 1.5f * d.width());
         k.player = std::find(player_groups_.begin(), player_groups_.end(), d.group) != player_groups_.end();
         k.own = hunter != nullptr && &groups_[d.group] == hunter;
+        if (k.player) {
+            k.field = 0;
+        } else if (const std::int32_t at = figure_of_[d.group]; at >= 0) {
+            const Figure &f = figures_[static_cast<std::size_t>(at)];
+            k.field = static_cast<std::int8_t>(f.field);
+            k.player = f.field >= 0 && !f.both;
+            if (groups_[d.group].skinned) k.figure = f.id;
+        }
         // Not the cut-outs: their shape comes from a texture, and the one remembered may be gone by the time the map is drawn again.
         k.fixed = whole_map && !groups_[d.group].skinned && !casts(groups_[d.group]) && !d.cutout;
         kept.ranges.push_back(k);
@@ -1710,9 +1721,10 @@ void Planner::pair_player_pieces(const Kept &kept, const Kept &older, const inte
         pairs_[own_now[i]] = static_cast<std::int32_t>(o);
         pair_state_[o] = 2;
     }
+    pair_figures(kept, older, motion);
     for (std::size_t i = 0; i < kept.ranges.size(); ++i) {
         const KeptRange &r = kept.ranges[i];
-        if (!r.player || r.count == 0 || pairs_[i] >= 0) continue;
+        if (r.field < 0 || r.count == 0 || pairs_[i] != -1) continue;
         const std::uint64_t wanted = key(r);
         const auto lo = std::lower_bound(pair_index_.begin(), pair_index_.end(), std::pair{wanted, std::uint32_t{0}});
         if (lo == pair_index_.end() || lo->first != wanted) continue;
@@ -1773,10 +1785,172 @@ void Planner::pair_player_pieces(const Kept &kept, const Kept &older, const inte
     std::fprintf(stderr, "[pairs] flip %llu: %zu pieces, %zu alone |%s\n", static_cast<unsigned long long>(kept.generation), pieces, alone, lines.c_str());
 }
 
+void Planner::pair_figures(const Kept &kept, const Kept &older, const interpolation::Matrix &motion) {
+    // As the hunter, a character is many small pieces that look alike, and only their order tells them apart.
+    struct Pieces {
+        std::uint32_t figure{};
+        std::vector<std::uint32_t> now, before;
+        std::vector<std::uint64_t> keys_now, keys_before;
+    };
+    std::array<Pieces, kFields> all;
+    const auto key = [](const KeptRange &r) { return static_cast<std::uint64_t>(r.vertices) << 32u | r.count; };
+    bool any = false;
+    for (std::uint32_t i = 0; i < kept.ranges.size(); ++i) {
+        const KeptRange &r = kept.ranges[i];
+        if (r.field <= 0 || r.figure == 0 || r.count == 0) continue;
+        Pieces &f = all[static_cast<std::size_t>(r.field)];
+        f.figure = r.figure;
+        f.now.push_back(i);
+        f.keys_now.push_back(key(r));
+        pairs_[i] = -2;
+        any = true;
+    }
+    if (!any) return;
+    for (std::uint32_t i = 0; i < older.ranges.size(); ++i) {
+        const KeptRange &r = older.ranges[i];
+        if (r.figure == 0 || r.count == 0) continue;
+        for (Pieces &f : all) {
+            if (f.figure != r.figure) continue;
+            f.before.push_back(i);
+            f.keys_before.push_back(key(r));
+        }
+    }
+    for (std::size_t field = 1; field < all.size(); ++field) {
+        const Pieces &f = all[field];
+        const std::vector<std::int32_t> in_order = pair_in_order(f.keys_now, f.keys_before);
+        // Two of one model can be taken for each other while the camera turns: a shadow must not fly from one to the other. By the
+        // first corner of each pair.
+        float moved[3] = {}, pairs = 0.0f;
+        for (std::size_t i = 0; i < in_order.size(); ++i) {
+            if (in_order[i] < 0) continue;
+            const float *n = kept.vertices.data() + static_cast<std::size_t>(kept.ranges[f.now[i]].first) * 5u;
+            const float *o = older.vertices.data() + static_cast<std::size_t>(older.ranges[f.before[static_cast<std::size_t>(in_order[i])]].first) * 5u;
+            for (std::size_t k = 0; k < 3; ++k) moved[k] += motion[k] * o[0] + motion[4 + k] * o[1] + motion[8 + k] * o[2] + motion[12 + k] - n[k];
+            pairs += 1.0f;
+        }
+        const float most = 200.0f * std::max(pairs, 1.0f);
+        if (moved[0] * moved[0] + moved[1] * moved[1] + moved[2] * moved[2] > most * most) continue;
+        for (std::size_t i = 0; i < in_order.size(); ++i) {
+            if (in_order[i] < 0) continue;
+            const std::uint32_t o = f.before[static_cast<std::size_t>(in_order[i])];
+            pairs_[f.now[i]] = static_cast<std::int32_t>(o);
+            pair_state_[o] = 2;
+        }
+    }
+}
+
+void Planner::place_figures(const Group *hunter, const float *world_origin, Pass &p) {
+    for (Pass::Field &field : p.fields) field = {};
+    figures_.clear();
+    figure_boxes_.clear();
+    figure_of_.assign(groups_.size(), -1);
+    if (small_fields_ < 0) return;
+    // A character is a skinned object; what it is made of besides (another skinned one within it) goes with it.
+    const auto within = [](const FigureBox &box, const Group &g, float room) {
+        for (int k = 0; k < 3; ++k) {
+            const float c = 0.5f * (g.eye_low[k] + g.eye_high[k]);
+            if (c < box.low[k] - room || c > box.high[k] + room) return false;
+        }
+        return true;
+    };
+    constexpr std::size_t kMost = 48;
+    const auto is_player = [&](std::uint32_t i) { return std::find(player_groups_.begin(), player_groups_.end(), i) != player_groups_.end(); };
+    for (std::uint32_t i = 0; i < groups_.size() && figure_boxes_.size() < kMost; ++i) {
+        const Group &g = groups_[i];
+        if (g.triangles == 0 || !g.skinned) continue;
+        const bool player = &g == hunter;
+        const auto box = std::find_if(figure_boxes_.begin(), figure_boxes_.end(), [&](const FigureBox &b) {
+            return !player && &groups_[b.group] != hunter && within(b, g, 0.0f) && g.size() <= groups_[b.group].size();
+        });
+        if (box != figure_boxes_.end()) {
+            figure_of_[i] = static_cast<std::int32_t>(box - figure_boxes_.begin());
+            for (int k = 0; k < 3; ++k) {
+                box->low[k] = std::min(box->low[k], g.eye_low[k]);
+                box->high[k] = std::max(box->high[k], g.eye_high[k]);
+            }
+            continue;
+        }
+        figure_of_[i] = static_cast<std::int32_t>(figure_boxes_.size());
+        FigureBox &b = figure_boxes_.emplace_back();
+        b.group = i;
+        std::copy_n(g.eye_low, 3, b.low);
+        std::copy_n(g.eye_high, 3, b.high);
+        Figure &f = figures_.emplace_back();
+        f.size = g.size();
+        f.player = player;
+    }
+    // And what it carries: small things that are not skinned.
+    for (std::uint32_t i = 0; i < groups_.size(); ++i) {
+        const Group &g = groups_[i];
+        if (g.triangles == 0 || g.skinned || g.size() > 400.0f || is_player(i)) continue;
+        for (std::size_t b = 0; b < figure_boxes_.size(); ++b) {
+            FigureBox &box = figure_boxes_[b];
+            if (figures_[b].player || g.size() > 1.5f * figures_[b].size || !within(box, g, 0.0f)) continue;
+            figure_of_[i] = static_cast<std::int32_t>(b);
+            for (int k = 0; k < 3; ++k) {
+                box.low[k] = std::min(box.low[k], g.eye_low[k]);
+                box.high[k] = std::max(box.high[k], g.eye_high[k]);
+            }
+            break;
+        }
+    }
+    // Its model: the texture most of it has (an eye blinks with another).
+    for (const Draw &d : draws_) {
+        if (d.count == 0 || !groups_[d.group].skinned || figure_of_[d.group] < 0) continue;
+        auto &textures = figure_boxes_[static_cast<std::size_t>(figure_of_[d.group])].textures;
+        const auto at = std::find_if(textures.begin(), textures.end(), [&](const auto &t) { return t.first == d.texture_hash; });
+        if (at != textures.end()) at->second += d.count;
+        else textures.emplace_back(d.texture_hash, d.count);
+    }
+    const auto dot = [](const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    for (std::size_t i = 0; i < figures_.size(); ++i) {
+        Figure &f = figures_[i];
+        const FigureBox &b = figure_boxes_[i];
+        std::uint32_t most = 0;
+        for (const auto &[hash, count] : b.textures) {
+            if (count > most || (count == most && hash < f.key)) most = count, f.key = hash;
+        }
+        float reach[2] = {};
+        for (int k = 0; k < 3; ++k) {
+            f.centre[k] = 0.5f * (b.low[k] + b.high[k]);
+            const float side = 0.5f * (b.high[k] - b.low[k]);
+            reach[0] += std::fabs(p.right[k]) * side;
+            reach[1] += std::fabs(p.up[k]) * side;
+        }
+        f.radius = std::max(reach[0], reach[1]);
+    }
+    figure_fields_.update(figures_, small_fields_, large_fields_);
+    for (const Figure &f : figures_) {
+        if (f.field <= 0) continue;
+        // On whole texels that hang from the world, as the player's map.
+        Pass::Field &field = p.fields[f.field];
+        const float texel = 2.0f * f.half / static_cast<float>(field_rect(f.field).size);
+        const float x0 = dot(world_origin, p.right), y0 = dot(world_origin, p.up);
+        const float x = std::floor((dot(f.centre, p.right) - x0) / texel) * texel + x0, y = std::floor((dot(f.centre, p.up) - y0) / texel) * texel + y0;
+        const float along = dot(f.centre, p.dir);
+        for (int k = 0; k < 3; ++k) field.center[k] = p.right[k] * x + p.up[k] * y + p.dir[k] * along;
+        field.half = f.half;
+        field.tight = std::min(f.radius + 0.125f * f.half, 0.97f * f.half);
+        field.soft = f.soft;
+    }
+    // Debugging (MHF_SHADOW_FIGURES_LOG=1): every 60th flip, the characters, their fields and the units of the world a texel takes.
+    static const bool told = std::getenv("MHF_SHADOW_FIGURES_LOG") != nullptr;
+    if (!told || p.generation % 60u != 0u) return;
+    std::string line;
+    char part[120];
+    for (const Figure &f : figures_) {
+        const float texel = f.player ? 2.0f * p.player_half / 1024.0f : f.field > 0 ? 2.0f * f.half / static_cast<float>(field_rect(f.field).size) : 2.0f * reach_ / static_cast<float>(size_);
+        std::snprintf(part, sizeof part, " %u:%s%d size %.0f away %.0f texel %.2f soft %.1f |", f.id, f.player ? "player" : "field", f.field, static_cast<double>(f.size),
+                      static_cast<double>(std::sqrt(dot(f.centre, f.centre))), static_cast<double>(texel), static_cast<double>(f.soft));
+        line += part;
+    }
+    std::fprintf(stderr, "[figures] flip %llu:%s\n", static_cast<unsigned long long>(p.generation), line.c_str());
+}
+
 // ---------------------------------------------------------------- in-between pictures
 
 bool Planner::player_between(const Pass &flip, const interpolation::Matrix &motion, float t, MapGeometry &out) {
-    // Only the player's pieces: the map drawn here holds nothing else, so nothing else is copied or uploaded (the scenery's
+    // Only the pieces with a small map: the maps drawn here hold nothing else, so nothing else is copied or uploaded (the scenery's
     // vertices are most of the picture, and copying them for every in-between picture cost more than drawing the map).
     const Kept &kept = kept_[flip.generation % 3u];
     const Kept &older = kept_[(flip.generation + 2u) % 3u];
@@ -1789,7 +1963,7 @@ bool Planner::player_between(const Pass &flip, const interpolation::Matrix &moti
     // In the order of the buffer, where those of one state are together (draw_calls makes one call of them).
     between_order_.clear();
     for (std::size_t i = 0; i < kept.ranges.size(); ++i) {
-        if (kept.ranges[i].player) between_order_.push_back(i);
+        if (kept.ranges[i].field >= 0) between_order_.push_back(i);
     }
     std::sort(between_order_.begin(), between_order_.end(),
               [&](std::size_t a, std::size_t b) { return kept.ranges[a].first < kept.ranges[b].first; });

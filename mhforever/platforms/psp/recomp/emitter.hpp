@@ -3,6 +3,7 @@
 // Writes the C++ for an analyzed program (docs/04-recompiler.md §5).
 
 #include "analysis.hpp"
+#include "mini_toml.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -41,6 +42,22 @@ RegionData region_data_entries(const std::filesystem::path &symbols);
 std::filesystem::path emit_region_data(const std::string &program_name, const RegionData &entries,
                                        const std::filesystem::path &out_dir);
 
+// The same header for a program that plays several releases (at least two): each entry holds every disc's address and
+// reads the one of the disc the program chooses at its start (mhf/psp/region_data.hpp). It also names the discs
+// (kDiscs), has choose_disc(disc), and defines MHF_REGION_DISCS, their number. The discs' entries must have the same names
+// (region_data_entries of maps next to each other).
+struct DiscRegionData {
+    std::string disc; // "ULUS10391"
+    RegionData entries;
+};
+std::filesystem::path emit_region_choice(const std::string &program_name, const std::vector<DiscRegionData> &discs,
+                                         const std::filesystem::path &out_dir);
+
+// Writes <out>/<program_name>_code_version.txt (`version`), <out>/<program_name>_symbols.toml (a copy of `symbols`) and
+// <out>/<program_name>_executable.txt (`executable`, the SHA-256 of the --elf file): what the code was made with and from. The code itself does not name them, so the same code stays the same files.
+void emit_code_version(const std::string &program_name, const std::string &version, const std::filesystem::path &symbols, const std::string &executable,
+                       const std::filesystem::path &out_dir);
+
 // One [patches] entry of a region map: `name = "<module> <address> immediate <value>"`, `"<module> <address> never"` or
 // `"<module> <address> call"`, where <module> is "executable" or an overlay's file name ("lobby_task.ovl"). Overlays
 // share addresses, so the module says which one the address is in.
@@ -52,6 +69,7 @@ struct RegionPatch {
 
 // The [patches] entries of the region map `symbols`. Throws std::invalid_argument on an entry it cannot read.
 std::vector<RegionPatch> region_patches(const std::filesystem::path &symbols);
+std::vector<RegionPatch> region_patches(const toml::Document &map, const std::string &name); // `name`: for errors
 
 // One [guards] entry of a region map: `name = "<module> 0x<address> [0x<address> ...]"`, words the game may rewrite
 // while it runs (a patch loaded at run time, such as FUComplete's). <module> as for [patches].
@@ -62,6 +80,7 @@ struct RegionGuard {
 
 // The [guards] entries of the region map `symbols`. Throws std::invalid_argument on an entry it cannot read.
 std::vector<RegionGuard> region_guards(const std::filesystem::path &symbols);
+std::vector<RegionGuard> region_guards(const toml::Document &map, const std::string &name);
 
 // Empty when `patch` can be applied to `d`; otherwise why not. Immediate: an ALU instruction with an immediate operand
 // (addiu, slti, sltiu, andi, ori, xori). Never: a conditional branch that does not link and is not always taken. Call:

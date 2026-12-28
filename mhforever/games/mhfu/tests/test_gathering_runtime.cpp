@@ -1,6 +1,7 @@
 // Synthetic guest functions and memory only: no executable, ISO or save data
 // needed.
 #include "check.hpp"
+#include "choose_disc.hpp"
 #include "gathering.hpp"
 #include "mhf/psp/dialog.hpp"
 #include "mhf/psp/host.hpp"
@@ -42,7 +43,8 @@ void interact(Runtime &rt, Context &c) {
     c.gpr[16] = 123;
 }
 } // namespace
-int main() {
+int main(int argc, char **argv) {
+    if (!choose_disc(argc, argv)) return 2;
     RuntimeOptions options;
     options.interactive_dialogs = true;
     Runtime rt(options);

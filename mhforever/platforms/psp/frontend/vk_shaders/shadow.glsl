@@ -18,6 +18,10 @@ layout(std140, set = 0, binding = 0) uniform Shadow {
     vec4 fog;           // the game's fog: end, scale, and how hard the shadows fade in it (0: not)
     ivec4 ints;         // pixels of the picture per pixel of the factor; the apply blur's step; the mask on; clearing 1; 2: only where `tiles` says; 3: what the flip kept first; 4: to keep
     uvec4 tiles[8];     // a row of the map's 32 x 32 tiles in each number: where one of the two maps was drawn over the kept scenery
+    // The characters' fields of the atlas (shadow_figures.hpp), which holds the player's map too, in its first quarter.
+    ivec4 figures;      // how many of the following are used
+    vec4 figure[9];     // where the field's centre lies from the box's, along right, up and dir; w: its half side
+    vec4 figure_at[9];  // its corner in the atlas (0..1); how far the character reaches from its centre; the samples' radius in texels
 } s;
 
 float eye_z(float d) {

@@ -24,7 +24,7 @@ namespace {
 
 constexpr int kSkipCode = 77;
 constexpr std::uint32_t kList = 0x08100000u; // a display list that only sets the state, in user memory
-constexpr std::uint32_t kGreen = 0xFF00FF00u, kRed = 0xFF0000FFu, kBlue = 0xFFFF0000u, kBlack = 0xFF000000u;
+constexpr std::uint32_t kGreen = 0xFF00FF00u, kRed = 0xFF0000FFu, kBlue = 0xFFFF0000u;
 
 using mhf::psp::gpu::DrawInfo;
 using mhf::psp::gpu::Vertex;
@@ -143,8 +143,10 @@ int exercise(mhf::psp::vk::Context &context, mhf::psp::vk::Presenter &presenter)
         std::printf("the swapchain cannot be read back here (%ux%u): the window was not checked\n", w, h);
     }
 
-    // A screen without 3D (a menu): the picture keeps the PSP's shape, with bars at its sides, and from the second
-    // flip without 3D (2D drawn before a flip's 3D follows the flip before) its 2D is left alone.
+    // A screen without 3D (a menu): the picture keeps the PSP's shape, its edges' colour darker at its sides, and its 2D is
+    // left alone. But for the first flip: 2D drawn before a flip's 3D follows the flip before, and so does the picture's
+    // shape then, or that 2D would be too thin for one picture.
+    const auto beside = [](std::uint32_t c) { return (c & 0x00FF00FFu) == 0 && ((c >> 8u) & 0xFFu) > 60u && ((c >> 8u) & 0xFFu) < 250u; };
     const auto menu = [&] {
         scene.state(true);
         scene.sprite(0, 0, 480, 272, kGreen, 2); // its background, over the whole screen
@@ -154,14 +156,14 @@ int exercise(mhf::psp::vk::Context &context, mhf::psp::vk::Presenter &presenter)
     end_list();
     flip(true);
     if (captured && w == 1088u && h == 544u) {
-        MHF_CHECK(window[272u * w + 2u] == kBlack && window[272u * w + 70u] == kGreen);
+        MHF_CHECK(window[272u * w + 2u] == kGreen && window[272u * w + w - 3u] == kGreen);
     }
     menu();
     end_list();
     MHF_CHECK(scene.vram(202, 120) == kRed && scene.vram(278, 120) == kRed && scene.vram(198, 120) == kGreen);
     flip(true);
     if (captured && w == 1088u && h == 544u) {
-        MHF_CHECK(window[272u * w + 2u] == kBlack && window[272u * w + 70u] == kGreen);
+        MHF_CHECK(beside(window[272u * w + 2u]) && window[272u * w + 70u] == kGreen);
     }
 
     // Off: nothing is narrowed and the picture keeps the PSP's shape (from the flip after the setting changed).
@@ -174,7 +176,7 @@ int exercise(mhf::psp::vk::Context &context, mhf::psp::vk::Presenter &presenter)
     MHF_CHECK(scene.vram(202, 120) == kRed && scene.vram(198, 120) == kGreen && scene.vram(58, 30) == kBlue);
     flip(true);
     if (captured && w == 1088u && h == 544u) {
-        MHF_CHECK(window[272u * w + 2u] == kBlack && window[272u * w + 70u] == kGreen);
+        MHF_CHECK(beside(window[272u * w + 2u]) && window[272u * w + 70u] == kGreen);
     }
 
     // HUD size: the clock's layer shrinks into the top left corner (half its size, 8,8-60,56 to 4,4-30,28), what else

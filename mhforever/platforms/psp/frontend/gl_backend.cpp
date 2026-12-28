@@ -12,6 +12,7 @@
 #include "fps_counter.hpp"
 #include "frame_matching.hpp"
 #include "hud_layout.hpp"
+#include "mapped_memory.hpp"
 #include "picture_rate.hpp"
 #include "shadow_geometry.hpp"
 #include "shadow_planner.hpp"
@@ -288,6 +289,7 @@ struct DrawSetup {
     bool texture_hd_text{};       // HD glyph page or built-in HD text texture (preserved smooth under Nearest)
     bool through{};
     float tex_width{1}, tex_height{1};
+    Backdrop backdrop{};
     std::uint32_t target{}; // VRAM offset of the render target
     bool self_sampled{};    // the texture is a copy of the target being drawn: it cannot be replayed later
     bool haze{};            // haze on the game's list: the projected shadows must come before it
@@ -591,10 +593,15 @@ public:
         }
     }
 
+    [[nodiscard]] gpu::GuardBand guard_band() const override { return gpu::guard_band_for(hud_.stretch()); }
+
     void draw_started(const gpu::DrawInfo &draw) override {
         ++draw_serial_; // the GE's state can only have changed since the last draw
         if (draw.layer != draw_layer_) draw_batch(); // a batch holds draws of one layer (see size_hud)
         draw_layer_ = draw.layer;
+        // Nor does a batch mix what hangs on the camera with the scene, or two such sheets (HudLayout::note_3d).
+        hud_.begin_draw({draw.world, draw.view, draw.vertex_address, draw.index_address != 0, draw.through, draw.same_state},
+                        live_->world_scale, [this] { draw_batch(); });
         draw_triangles_ = 0;
         shadow_->begin_draw(draw, frame_);
         if (!interpolate_) return;
@@ -768,6 +775,7 @@ private:
         std::uint16_t max_seen_v{}, keyed_max_v{};
         float holes{-1.0f}; // projected shadows: the share of texels clearly transparent (alpha < 128); < 0: not counted yet
         int zone{-1};       // projected shadows: the part of a map its pack image belongs to, by its folder (-1: none)
+        Backdrop backdrop{}; // one of the game's pictures that may fill a wider view
     };
 
     void prepare(const gpu::Ge &ge) {
@@ -1257,6 +1265,7 @@ private:
     bool have_state_{};
     bool through_{};
     float tex_width_{1}, tex_height_{1};
+    Backdrop tex_backdrop_{}; // what texture_for() gave
     bool tex_mips_ = false;          // the texture texture_for() gave is a pack image (texture_mips)
     float anisotropy_ = 1.0f;        // the most anisotropic filtering the GPU offers, up to 16 (1: none, it lacks it)
     std::uint8_t tex_filter_ = 0;    // and its pack [filtering]
@@ -1609,6 +1618,7 @@ GLuint GlBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
     const bool packs_on = pack_on_ || replacer_->builtin() != nullptr; // something may replace this texture
     const auto info = ge.texture_info();
     tex_width_ = static_cast<float>(info.width);
+    tex_backdrop_ = Backdrop::none;
     tex_height_ = static_cast<float>(info.height);
     uv_xform[0] = 1.0f;
     uv_xform[1] = 1.0f;
@@ -1684,6 +1694,7 @@ GLuint GlBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
         if (t.texture == 0 || changed || rekey || hd_outdated) {
             submit();
             t.holes = -1.0f; // the content changed: counted again below
+            t.backdrop = backdrop_of(ge, info, live_->backdrops, hud_.logging());
             t.keyed_max_v = t.max_seen_v;
             std::shared_ptr<const textures::Image> image;
             bool kept = false;
@@ -1743,9 +1754,12 @@ GLuint GlBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
             t.pending.clear(); // the game's texture stays
         }
     }
-    uv_xform[0] = t.uv_scale[0];
-    uv_xform[1] = t.uv_scale[1];
+    // The part of the texture the pack's image covers: not before it is there, while the game's own is drawn.
+    const bool from_pack = !t.shown.empty() && t.shown != kHdTextImage;
+    uv_xform[0] = from_pack ? t.uv_scale[0] : 1.0f;
+    uv_xform[1] = from_pack ? t.uv_scale[1] : 1.0f;
     tex_mips_ = t.mips;
+    tex_backdrop_ = t.backdrop;
     tex_filter_ = t.filter;
     tex_hd_text_ = t.shown == kHdTextImage || t.shown.starts_with(textures::kBuiltinImage);
     if (packs_on && info.height == 512) seen_v_ = &t.max_seen_v;
@@ -1957,6 +1971,7 @@ void GlBackend::apply_state(const gpu::Ge &ge) {
     const bool clear = (ge.reg(kClearMode) & 1u) != 0;
     const bool textured = !clear && (ge.reg(kTextureMapEnable) & 1u) != 0;
     tex_width_ = tex_height_ = 1.0f;
+    tex_backdrop_ = Backdrop::none;
     seen_v_ = nullptr; // untextured draws say nothing of the last texture's rows
     tex_mips_ = false;
     tex_filter_ = 0;
@@ -1978,6 +1993,7 @@ void GlBackend::apply_state(const gpu::Ge &ge) {
     shadow_->tags(tex_hash_, textured, setup.haze, setup.listed);
     setup.tex_hash = textured ? tex_hash_ : 0;
     setup.tex_width = tex_width_;
+    setup.backdrop = tex_backdrop_;
     setup.tex_height = tex_height_;
     setup_ = setup;
     // Projected shadows: the opaque 3D drawn into the screen's target is the scene; when 2D drawing starts over it (the HUD),
@@ -2802,10 +2818,10 @@ void GlBackend::draw_batch() {
             sharpness_overlay(box);
         }
     } else if (!batch_.empty() && shown_target(setup_.target)) {
+        const bool see_through = setup_.texture != 0 && (key_reg(setup_.key, kAlphaBlendEnable) & 1u) != 0;
         setup_.overlay_stretch = hud_.note_3d(std::span<const GpuVertex>(batch_), (key_reg(setup_.key, kClearMode) & 1u) != 0,
-                                              setup_.texture != 0 && (key_reg(setup_.key, kZWriteDisable) & 1u) != 0 &&
-                                                  (key_reg(setup_.key, kAlphaBlendEnable) & 1u) != 0,
-                                              ((key_reg(setup_.key, kVertexType) >> 9u) & 3u) != 0);
+                                              see_through && (key_reg(setup_.key, kZWriteDisable) & 1u) != 0,
+                                              ((key_reg(setup_.key, kVertexType) >> 9u) & 3u) != 0, see_through);
     }
     if (interpolate_) {
         if (tape_.size() >= 20000) { // a game that never flips: do not keep everything
@@ -3078,6 +3094,7 @@ void GlBackend::size_hud() {
     batch.self_sampled = setup_.self_sampled;
     batch.textured = setup_.texture != 0;
     batch.tex_width = setup_.tex_width;
+    batch.backdrop = setup_.backdrop;
     batch.tex_height = setup_.tex_height;
     batch.scissor1 = key_reg(setup_.key, kScissor1);
     batch.scissor2 = key_reg(setup_.key, kScissor2);
@@ -3326,9 +3343,14 @@ void GlBackend::copy_shown_to_vram(RenderTarget *shown) {
         const PendingReadback p = pending_readback_;
         pending_readback_.active = false;
         gl_.BindBuffer(GL_PIXEL_PACK_BUFFER, readback_pbo_);
-        const auto *rgba = static_cast<const std::uint8_t *>(
-            gl_.MapBufferRange(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(kWidth * kHeight * 4u), GL_MAP_READ_BIT));
-        if (rgba != nullptr) {
+        const std::size_t bytes = static_cast<std::size_t>(p.width) * p.height * 4u;
+        const auto *mapped = static_cast<const std::uint8_t *>(
+            gl_.MapBufferRange(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(bytes), GL_MAP_READ_BIT));
+        if (mapped != nullptr) {
+            pixels_.resize(480u * 272u);
+            auto *const rgba = reinterpret_cast<std::uint8_t *>(pixels_.data());
+            copy_mapped(rgba, mapped, bytes);
+            gl_.UnmapBuffer(GL_PIXEL_PACK_BUFFER);
             const std::uint32_t bpp = p.format == 3 ? 4u : 2u;
             for (std::uint32_t y = 0; y < p.height; ++y) {
                 std::uint8_t *row = memory_.raw_pointer(0x04000000u + p.address + y * p.stride * bpp, p.width * bpp);
@@ -3340,7 +3362,6 @@ void GlBackend::copy_shown_to_vram(RenderTarget *shown) {
                 }
                 for (std::uint32_t x = 0; x < p.width; ++x) pack_pixel(line + x * 4u, p.format, row + x * bpp);
             }
-            gl_.UnmapBuffer(GL_PIXEL_PACK_BUFFER);
         }
         gl_.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     }
@@ -3484,7 +3505,8 @@ void GlBackend::finish_flip() {
     live_->quest_hud.store(hud_.finish_flip(frame_), std::memory_order_relaxed);
     ++frame_;
     hd_text_->poll(frame_);
-    hud_.set_wide_aspect(live_->wide_aspect.load(std::memory_order_relaxed)); // the next flip's (the window or the setting may have changed)
+    // The next flip's (the window or the setting may have changed).
+    hud_.set_wide_aspect(live_->wide_aspect.load(std::memory_order_relaxed), live_->view_aspect.load(std::memory_order_relaxed));
     tape_.clear();
     touched_.clear();
     cameras_.clear();
@@ -3774,7 +3796,7 @@ void GlBackend::place_again(const TapeEntry &entry, const std::vector<Camera> &c
 }
 
 // Interpolation v2: the batch's triangles before clipping, each moved by its draw's transform at this moment
-// (v2_transforms_), clipped against the near plane, dropped when a point leaves the GE's 4096x4096 space, and placed on
+// (v2_transforms_), clipped against the near plane, dropped when a point leaves the GE's space (guard_band), and placed on
 // the screen through its draw's viewport, as Ge::draw_triangle does for the flip itself.
 // Interpolation v2, once a flip: per draw what its transform needs whatever the moment, and the shown picture's 3D
 // batches cut into shares of about the same number of triangles.
@@ -4040,6 +4062,7 @@ void GlBackend::place_v2(std::size_t batch, const TapeEntry &entry, std::size_t 
         return c;
     };
     out.reserve((to - from) * 3);
+    const gpu::GuardBand band = guard_band();
     for (std::size_t k = from; k < to; ++k) {
         const RawTriangle &tri = entry.raw[k];
         if (tri.draw >= v2_transforms_.size() || tri.draw >= viewports_now_.size()) continue;
@@ -4088,7 +4111,7 @@ void GlBackend::place_v2(std::size_t batch, const TapeEntry &entry, std::size_t 
                 const RawVertex &r = tri.v[i];
                 const float inv_w = 1.0f / cw[i];
                 const float sx = cx[i] * inv_w * vp[0] + vp[3], sy = cy[i] * inv_w * vp[1] + vp[4];
-                outside = !(sx >= 0.0f && sx < 4096.0f && sy >= 0.0f && sy < 4096.0f);
+                outside = !band.holds(sx, sy);
                 g[i].x = sx - vp[6];
                 g[i].y = sy - vp[7];
                 g[i].z = cz[i] * inv_w * vp[2] + vp[5];
@@ -4139,7 +4162,7 @@ void GlBackend::place_v2(std::size_t batch, const TapeEntry &entry, std::size_t 
             }
             const float inv_w = 1.0f / c.w;
             const float sx = c.x * inv_w * vp[0] + vp[3], sy = c.y * inv_w * vp[1] + vp[4];
-            if (!(sx >= 0.0f && sx < 4096.0f && sy >= 0.0f && sy < 4096.0f)) {
+            if (!band.holds(sx, sy)) {
                 outside = true;
                 break;
             }

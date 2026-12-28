@@ -1,26 +1,29 @@
-# Pokke Hunters Forever: build kit
+# Pokke Hunters Forever
 
-An unofficial fork of [MHForever](https://github.com/Mango77x/MHForever) for a jailbroken PS5. You build the app yourself,
-from your own disc image of Monster Hunter Freedom Unite (Europe `ULES01213` or North America `ULUS10391`).
+An unofficial fork of [MHForever](https://github.com/Mango77x/MHForever) for a jailbroken PS5. It plays Monster Hunter
+Freedom Unite from your own disc image (Europe `ULES01213` or North America `ULUS10391`): put the `.iso` on the console and start the
+app; the PS5 translates the game itself.
 
 **Modified version**: `mhforever/` is MHForever 0.24.1, changed by Stormy-Dev in December 2026 (a Vulkan renderer with every
 feature of the OpenGL one, split screen for up to four players, the PS5 as a platform, and fixes). The changed files differ from
-[the original](https://github.com/Mango77x/MHForever/tree/dd4db27ac87f9210313edbe7497e887e1d3db18a); `ps5/` and `toolchain/` are this project's own.
+[the original](https://github.com/Mango77x/MHForever/tree/740e5740cd8812f44df4bfdc55a0405f08304c58); `ps5/` and `toolchain/` are this project's own.
 
-**This kit contains no game data and no game code**, and it does not help you get any.
+**Neither this repository nor the app contains game data or game code**, and they do not help you get any.
 
 ```sh
 git clone https://github.com/Stormy-Dev/pokke-hunters-forever-ps5
 cd pokke-hunters-forever-ps5
-toolchain/make-app.sh <your image.iso>
+toolchain/make-app.sh          # builds the app (Docker), without your disc image
 ```
 
-There is no finished app to download: it would hold the game's code.
+1. Copy the app to the console.
+2. Put your `.iso` on the console or on a USB drive.
+3. Start the app: it finds the image, checks it and translates the game once, in about 12 seconds. Then you play.
 
-What you need, how the app gets onto the console and how to play together: [ps5/README.md](ps5/README.md).
+What you need, each step in detail and how to play together: [ps5/README.md](ps5/README.md).
 
-- Report problems [here](https://github.com/Stormy-Dev/pokke-hunters-forever-ps5/issues), not to MHForever: it is not their build. Never attach game files or the app you built.
-- Share the kit if you like, never the app you built: it holds code made from your disc.
+- Report problems [here](https://github.com/Stormy-Dev/pokke-hunters-forever-ps5/issues), not to MHForever: it is not their build. Never attach game files or anything from `/data/mhforever/games/`.
+- The app and this repository may be shared under the GPL-3 (the app with its source, which is here). Never share the disc image or what the app makes from it on your console.
 - License: GPL-3.0 ([LICENSE](LICENSE)); parts by others and their licenses: [mhforever/THIRD_PARTY.md](mhforever/THIRD_PARTY.md),
   [toolchain/THIRD_PARTY.md](toolchain/THIRD_PARTY.md).
 - Not affiliated with or endorsed by Capcom or Sony. Monster Hunter is a trademark of Capcom; PlayStation and PS5

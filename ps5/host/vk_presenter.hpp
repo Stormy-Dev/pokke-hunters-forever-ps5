@@ -38,6 +38,7 @@ public:
     struct Options {
         bool display = true;            // VK_KHR_display; false: an offscreen target of target_w x target_h
         int target_w = 1920, target_h = 1080; // offscreen size; for the display, the mode wanted (closest is taken)
+        std::uint32_t want_mhz = 59940;
         bool linear = true;             // linear scaling (false: nearest)
         const char *app_name = "MHForever";
     };

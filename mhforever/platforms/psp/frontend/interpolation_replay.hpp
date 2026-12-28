@@ -339,6 +339,9 @@ public:
 
     float world_scale = 1.0f; // LiveSettings::world_scale: the draws and points kept are in centimetres
 
+    // The space a triangle's corners have to land in for it to be drawn: the one the renderer gives the GE.
+    gpu::GuardBand guard_band;
+
     // Recording: one summary and one viewport per drawing command since the flip.
     std::vector<DrawSummary> recording, summaries_before;
     std::vector<std::array<float, 8>> recording_viewports, viewports_now;
@@ -434,6 +437,7 @@ public:
 
 private:
     TaskPool tasks_;
+    mutable gpu::LeftOut left_out_{"pictures between"};
     // What match() counts for its log (MHF_INTERP_V2_LOG), this replay's own.
     struct MatchTotals {
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
@@ -617,9 +621,30 @@ public:
     // At each flip: the gap since the last one (its measured length), the pictures it would get, and whether the last one's
     // were all made (fewer than planned come unevenly: two of four showed three quarters and all of the way). Returns those
     // it gets.
-    int limit(double gap_ms, int factor, bool all_made = true);
+    int limit(double gap_ms, int factor, bool all_made = true) {
+        return limit(gap_ms, factor, all_made, [] { return false; });
+    }
+    // `instead`: asked before the pictures go; true: something else gave way (the shadows' size, ShadowLoad), they stay.
+    template <class F> int limit(double gap_ms, int factor, bool all_made, F instead) {
+        if (!late(gap_ms, factor, all_made)) return resting_ ? std::min(factor, 2) : factor;
+        if (instead()) {
+            give_back();
+            return factor;
+        }
+        return hold(factor);
+    }
+    // Something else gave way: all the pictures again, and the pace from now on.
+    void give_back() {
+        gap_ = short_ = 0.0;
+        hold_ = calm_ = 0;
+    }
+    [[nodiscard]] bool holding() const { return hold_ > 0; }
 
 private:
+    bool late(double gap_ms, int factor, bool all_made);
+    int hold(int factor);
+
+    bool resting_{};      // this flip still has fewer
     double gap_{};        // the gap between flips, a running average (0: none yet)
     double short_{};      // the share of flips whose pictures were not all made, a running average
     int hold_{};          // flips left with fewer pictures
