@@ -15,6 +15,7 @@
 #include "setup_demo.hpp"
 #include "setup_flow.hpp"
 #include "setup_screen.hpp"
+#include "sharp_textures.hpp"
 #include "start_guard.hpp"
 #include "tile_icon.hpp"
 #include "tile_refresh.hpp"
@@ -212,6 +213,9 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
         if (game.original_icon && game.textures.empty()) tlog("info tile: the original icon needs the texture pack, which is not used now");
         return mhf::ps5::refresh_tile(places, game.original_icon ? game.textures : std::filesystem::path(), game.disc, options.log);
     };
+    // Without a texture pack of the player's own the disc's textures can be sharpened on the console, once (ps5/textures).
+    const auto sharp = mhf::ps5::sharp_textures(app + "/fonts/model/pbrify-v3.bin", options.log);
+    options.sharp = sharp.get();
     const auto game_code = mhf::ps5::game_code();
     tlog("info the game's code: %s", mhf::ps5::game_code_name());
     mhf::ps5::ReadyGame ready;
@@ -316,9 +320,28 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
                                      "--start-hint", "Touchpad: menu",
                                      "--start-hint-detail", "Press the right side of the touchpad for settings and more.",
                                      // No launcher: the menu's Online tab chooses the ad hoc server (or Off).
-                                     "--online-menu"};
+                                     "--online-menu",
+                                     // And its Video section starts with whole looks: Enhanced (what a new player has), Classic HD, Original.
+                                     "--graphics-presets"};
     // What the player chose in the game's menu last time (the launcher's job on a PC), and where the menu saves it.
     const auto settings = data / "game_controls.txt";
+    if (ready.textures_asked && !ready.textures.empty()) { // what was chosen before the game counts, also over "Off" in the menu
+        std::ifstream saved(settings, std::ios::binary);
+        if (saved) {
+            const std::string kept = mhf::ps5::without_texture_choice(saved);
+            saved.close();
+            const auto fresh = data / "game_controls.txt.new"; // never half a file
+            bool whole = false;
+            {
+                std::ofstream out(fresh, std::ios::binary);
+                out << kept;
+                out.close();
+                whole = !out.fail();
+            }
+            if (whole) std::filesystem::rename(fresh, settings, ec);
+            else std::filesystem::remove(fresh, ec);
+        }
+    }
     { // without the file too: what is on by default
         std::ifstream saved(settings);
         const std::vector<std::string> chosen = mhf::ps5::saved_settings_args(saved);
@@ -327,26 +350,25 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
     }
     // The texture pack (PPSSPP's layout, textures.ini at its top) is read where the player put it; the menu's "Texture pack"
     // switch turns it off and on while playing.
-    if (!ready.textures.empty()) args.insert(args.end(), {"--texture-pack", ready.textures.string()});
-    args.insert(args.end(), {"--controls-file", settings.string()});
-    if (std::ifstream extra(data / "args.txt"); extra) { // after the saved settings: it wins
-        for (std::string line; std::getline(extra, line);) {
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-            if (!line.empty() && line[0] != '#') args.push_back(line);
-        }
+    // With both kinds there the menu chooses between them; it starts with the one it was left at.
+    if (!ready.sharp.empty()) {
+        constexpr const char *kSharpName = "AI sharpened", *kPackName = "Texture pack";
+        std::ifstream saved(settings);
+        const std::string used = mhf::ps5::saved_texture_pack(saved);
+        args.insert(args.end(), {"--texture-pack", ready.sharp.string(), "--other-texture-pack", ready.pack.string(), "--texture-pack-names", kSharpName, kPackName});
+        if (used == kPackName || (used != kSharpName && ready.textures == ready.pack)) args.push_back("--use-other-texture-pack");
+    } else if (!ready.textures.empty()) {
+        args.insert(args.end(), {"--texture-pack", ready.textures.string()});
     }
+    args.insert(args.end(), {"--controls-file", settings.string()});
     // Smooth by default: the game's logic stays at 30 fps (as on the PSP and online), the renderer draws in-between
     // pictures up to 120 a second (MHForever's frame interpolation). args.txt may choose another --fps, or the
-    // experimental --logic-fps (offline only), which then runs alone.
-    bool chosen = false;
-    for (const auto &a : args) chosen = chosen || a == "--fps" || a == "--logic-fps";
-    if (!chosen) {
-        args.push_back("--fps");
-        args.push_back("120");
-    }
+    // experimental --logic-fps (offline only), which then runs alone. args.txt comes after the saved settings: it wins.
+    std::ifstream extra(data / "args.txt");
+    mhf::ps5::add_extra_args(args, extra);
     std::string joined;
     for (std::size_t i = 0; i < args.size(); ++i) { // not what the player's own files are called
-        const bool theirs = i > 0 && (args[i - 1] == "--iso" || args[i - 1] == "--texture-pack");
+        const bool theirs = i > 0 && (args[i - 1] == "--iso" || args[i - 1] == "--texture-pack" || args[i - 1] == "--other-texture-pack");
         (joined += theirs ? "(the player's)" : args[i]) += ' ';
     }
     tlog("args %s", joined.c_str());

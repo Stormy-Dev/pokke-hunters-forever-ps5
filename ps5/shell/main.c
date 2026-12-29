@@ -314,7 +314,7 @@ int main(int argc, char **argv)
     snprintf(line, sizeof line, "shell: sceSystemServiceHideSplashScreen = 0x%08x", (unsigned)hidden);
     ps5_log(line);
 
-    ps5_notify(APP_NAME ": running (log: " LOG_PATH ")");
+    ps5_log(APP_NAME ": running"); // (a message on the screen only when something is wrong)
     ps5_crash_set_step("title");
     int failures = mhf_title_main(DATA_DIR, TITLE_DIR) + null_imports;
     snprintf(line, sizeof line, "shell: mhf_title_main returned %d", failures);

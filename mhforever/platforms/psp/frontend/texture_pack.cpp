@@ -635,7 +635,7 @@ void Pack::add_named_images() {
     for (const std::string &name : top_files()) {
         const fs::path path = from_utf8(name);
         const std::string ext = lower(utf8(path.extension()));
-        if (name.empty() || name.front() == '.' || (ext != ".png" && ext != ".ktx2" && ext != ".dds" && ext != ".zim")) continue;
+        if (name.empty() || name.front() == '.' || (ext != ".png" && ext != ".jpg" && ext != ".ktx2" && ext != ".dds" && ext != ".zim")) continue;
         const std::string stem = utf8(path.stem());
         if (!(stem.size() == 24 || (stem.size() >= 26 && stem.size() <= 27 && stem[24] == '_'))) continue;
         Key key;

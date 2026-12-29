@@ -242,6 +242,8 @@ struct Session {
     bool songs_offered{}; // offer_songs: the in-game menu turns them on and off
     bool songs_on{true};  // and they are on
     std::vector<Frontend::GameOption> game_options; // add_game_option: the game's options
+    std::vector<Frontend::GraphicsPreset> graphics_presets; // offer_graphics_presets (empty: not offered)
+    int chosen_scale{4}; // with them: the resolution the player chose. render_scale is the one drawn at (split screen, little memory)
     std::function<bool()> mouse_look;               // set_mouse_look
     host::ActionPlayer actions;                     // set_actions
     host::ActionMenu action_menu;                   // and their rows in the Controls tab, set when the menu first opens
@@ -249,6 +251,7 @@ struct Session {
     std::string game_id;                            // the game's id in the launcher (set_actions)
     std::vector<host::ActionBindings> action_bindings;
     bool hud_size_changed{}; // the Video tab changed the HUD's size: the controls file keeps it
+    bool screen_display_offered{}; // set_screen_display: the Video tab changes it, and the controls file keeps what lasts
     bool widescreen_known{}; // widescreen came from the launcher or the Video tab changed it: the controls file keeps it
     bool smaa_known{}; // SMAA came from the launcher or the Video tab changed it: the controls file keeps it
     bool fps_counter_offered{}; // set_fps_counter: the Video tab turns it on and off, and the controls file keeps it

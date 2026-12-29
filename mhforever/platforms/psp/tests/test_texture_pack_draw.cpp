@@ -228,6 +228,7 @@ int exercise(const MakeBackend &make_backend, const fs::path &scratch) {
     fill(memory, kTall + 16u * 256u * 4u, 16u * 256u, kBlue); // what no draw shows
     make_pack(memory, scratch / "pack", kTexture, 64, kGreen, true);
     make_pack(memory, scratch / "builtin", kOther, 32, kYellow);
+    make_pack(memory, scratch / "second", kTexture, 64, kBlue); // its files are called as the first one's
     // The page: every texel 1 (grey), the palette black, grey, ..., white; two glyphs side by side, each covering its
     // half at eight times the size (as the runtime notes them when the game draws text).
     fill(memory, kPage, 32u * 16u / 8u, 0x11111111u);
@@ -253,6 +254,7 @@ int exercise(const MakeBackend &make_backend, const fs::path &scratch) {
     LiveSettings live;
     live.texture_pack_folder = textures::utf8(scratch / "pack");
     live.builtin_textures_folder = textures::utf8(scratch / "builtin");
+    live.other_texture_pack_folder = textures::utf8(scratch / "second");
     auto backend = make_backend(memory, live);
     MHF_CHECK(backend != nullptr);
     if (!backend) return mhf::test::finish(kSuite);
@@ -305,6 +307,15 @@ int exercise(const MakeBackend &make_backend, const fs::path &scratch) {
     flip();
     MHF_CHECK(scene.vram(132, 132) == kRed);
     MHF_CHECK(until([&] { return scene.vram(316, 116) == kYellow; }));
+    live.texture_pack = true;
+    MHF_CHECK(until([&] { return scene.vram(132, 132) == kGreen; }));
+    // The other pack, the game's own while both are off, and the first again.
+    live.other_texture_pack = true;
+    MHF_CHECK(until([&] { return scene.vram(132, 132) == kBlue && scene.vram(316, 116) == kYellow; }));
+    live.texture_pack = false;
+    flip();
+    MHF_CHECK(scene.vram(132, 132) == kRed);
+    live.other_texture_pack = false;
     live.texture_pack = true;
     MHF_CHECK(until([&] { return scene.vram(132, 132) == kGreen; }));
     // With mip levels made here: the same colour at its size and a quarter of it.

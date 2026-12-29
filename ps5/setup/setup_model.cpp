@@ -25,6 +25,7 @@ double weight(SetupStep step) {
     case SetupStep::analyse: return 33;
     case SetupStep::translate: return 17;
     case SetupStep::write: return 20;
+    case SetupStep::sharpen: return 6000;
     default: return 0;
     }
 }
@@ -36,6 +37,7 @@ SetupText title_of(SetupStep step) {
     case SetupStep::analyse: return analyse;
     case SetupStep::translate: return translate;
     case SetupStep::write: return write;
+    case SetupStep::sharpen: return sharpen;
     default: return check_disc;
     }
 }
@@ -237,17 +239,19 @@ int SetupModel::option_count() const {
     case SetupQuestion::Kind::usb_copy:
     case SetupQuestion::Kind::icon:
     case SetupQuestion::Kind::anew: return 2;
-    case SetupQuestion::Kind::textures: return static_cast<int>(question_.names.size()) + 1;
+    case SetupQuestion::Kind::textures: return static_cast<int>(question_.names.size()) + (question_.sharp ? 2 : 1);
     }
     return 0;
 }
+
+bool SetupModel::sharpening() const { return state_ == State::working && !steps_.empty() && steps_[step_] == SetupStep::sharpen; }
 
 bool SetupModel::can_stop() const { return state_ == State::working || state_ == State::copying; }
 
 void SetupModel::press(SetupButton button) {
     const std::lock_guard lock(mutex_);
     const auto close = [this] {
-        stopped_ = true;
+        stopped_ = sharpening_stopped_ = true;
         answered_.notify_all();
     };
     const auto answer = [this](int which) {
@@ -255,8 +259,11 @@ void SetupModel::press(SetupButton button) {
         answered_.notify_all();
     };
     if (asks_stop_) {
-        if (button == SetupButton::up || button == SetupButton::down) stop_selected_ ^= 1;
-        else if (button == SetupButton::confirm && stop_selected_ == 1) close();
+        const int count = sharpening() ? 3 : 2;
+        if (button == SetupButton::up) stop_selected_ = (stop_selected_ + count - 1) % count;
+        else if (button == SetupButton::down) stop_selected_ = (stop_selected_ + 1) % count;
+        else if (button == SetupButton::confirm && stop_selected_ == count - 1) close();
+        else if (button == SetupButton::confirm && stop_selected_ == 1) sharpening_stopped_ = true, asks_stop_ = false;
         else asks_stop_ = false;
         return;
     }
@@ -339,6 +346,16 @@ void SetupModel::show_question(SetupView &v) const {
         break;
     case SetupQuestion::Kind::textures:
         v.icon = Icon::textures;
+        if (question_.sharp) {
+            v.title = say(textures_look);
+            v.lines = {{Style::body, say(textures_look_body)}};
+            v.options.push_back({say(textures_sharp), setup_text(textures_sharp_detail, language_, std::to_string(question_.minutes), setup_size(question_.bytes, language_))});
+            for (const std::string &name : question_.names) v.options.push_back({name, say(textures_pack_detail)});
+            v.options.push_back({say(textures_original), say(textures_none_detail)});
+            if (question_.names.empty()) v.lines.push_back({Style::dim, setup_text(textures_own, language_, question_.folder)});
+            v.note = say(choose_disc_later);
+            break;
+        }
         v.title = say(question_.names.size() == 1 ? textures_one : textures_many);
         v.lines = {{Style::body, say(textures_body)}};
         if (question_.names.size() == 1) v.options.push_back({say(textures_use), question_.names[0]});
@@ -362,6 +379,11 @@ SetupView SetupModel::view() const {
         v.title = say(stop);
         v.lines = {{Style::body, say(state_ == State::copying ? stop_copy_body : stop_body)}};
         v.options = {{say(stop_no), ""}, {say(stop_yes), ""}};
+        if (sharpening()) {
+            v.title = say(stop_sharpen);
+            v.lines = {{Style::body, say(stop_sharpen_body)}};
+            v.options.insert(v.options.begin() + 1, {say(stop_play), say(stop_play_detail)});
+        }
         v.selected = stop_selected_;
         v.keys = {{kUpDown, say(key_choose)}, {kCross, say(key_select)}, {kCircle, say(key_back)}};
         return v;
@@ -400,9 +422,10 @@ SetupView SetupModel::view() const {
     case State::working:
         v.title = say(steps_.empty() ? check_disc : title_of(steps_[step_]));
         v.step = setup_text(step_of, language_, std::to_string(step_ + 1), std::to_string(std::max<std::size_t>(1, steps_.size())));
-        if (update_) v.step = say(update) + "  \xC2\xB7  " + v.step;
+        if (update_ && !sharpening()) v.step = say(update) + "  \xC2\xB7  " + v.step;
+        if (steps_.size() == 1) v.step.clear();
         v.left = time_left(true);
-        v.note = say(update_ ? update_note : once);
+        v.note = say(sharpening() ? sharpen_note : update_ ? update_note : once);
         if (pack_trouble_ != SetupErrorCode::none) {
             const SetupErrorText text = setup_error_text(pack_trouble_, language_);
             v.note = std::string(text.what) + " " + std::string(text.todo);

@@ -12,6 +12,7 @@
 // MHF_HUD_LOG=1 describes the 2D draws of every 300th flip (MHF_HUD_LOG_EVERY=<n>: of every n-th).
 
 #include "backdrops.hpp"
+#include "screen_display.hpp"
 
 #include <algorithm>
 #include <array>
@@ -54,6 +55,7 @@ public:
         bool names{}, text{}; // which of the first two (place_2d)
         bool clamp{}; // its texture coordinates stay inside the texture (no repeating pattern): sampled clamped
         bool moved{}; // on a backdrop: its vertices were placed one by one, the scissor stays as the game set it
+        bool hidden{}; // nothing of it is drawn (set_display)
         [[nodiscard]] bool resized() const { return scale != 1.0f || narrow != 1.0f || moved; }
         [[nodiscard]] float x(float p) const { return toward + (ax + (p - ax) * scale - toward) * narrow; }
         [[nodiscard]] float y(float p) const { return ay + (p - ay) * scale; }
@@ -82,6 +84,9 @@ public:
         frame_stretch_ = aspect > kPspAspect ? aspect / kPspAspect : 1.0f;
         map_stretch_ = std::max(frame_stretch_, aspect > 0.0f ? view / kPspAspect : 1.0f);
     }
+    // How much of the game's display is drawn (LiveSettings::screen_display), taken for the next flip.
+    void set_display(ScreenDisplay display) { display_ = display; }
+    [[nodiscard]] ScreenDisplay display() const { return display_; }
     // This flip's stretch: the window's shape over the PSP's 480:272 (1: none).
     [[nodiscard]] float stretch() const { return frame_stretch_; }
     // A screen the game shows (present): the HUD is sized on those (two or three, in turn).
@@ -111,8 +116,29 @@ public:
     // LiveSettings::quest_hud.
     bool finish_flip(std::uint64_t frame);
 
-    // Places a 2D batch (see hud_layout.cpp), and moves its vertices there. `hud_size`: LiveSettings::hud_size.
+    // Places a 2D batch (see hud_layout.cpp), and moves its vertices there. `hud_size`: LiveSettings::hud_size. What the
+    // display's setting leaves out (set_display) is drawn as nothing: its pieces shrink to a point. The batch stays a batch, so
+    // what goes by the 2D's order (shadows and SMAA before it, the in-between pictures' pairs) is the same at every step.
     template <typename Vertex> Placement place_2d(std::span<Vertex> vertices, const Batch2d &batch, int hud_size) {
+        if (display_ == ScreenDisplay::all) return place_shown(vertices, batch, hud_size);
+        pieces_.clear(); // where the game put them
+        const std::size_t piece = vertices.size() % 6u == 0 ? 6u : std::max<std::size_t>(vertices.size(), 1u);
+        for (std::size_t i = 0; i < vertices.size(); i += piece) pieces_.push_back(box_of(std::span<const Vertex>(vertices.subspan(i, piece))));
+        placed_as_ = nullptr;
+        Placement p = place_shown(vertices, batch, hud_size);
+        if (placed_as_ == nullptr) return p; // not on a shown screen, a fade, a backdrop
+        std::size_t left_out = 0;
+        for (std::size_t k = 0; k < pieces_.size(); ++k) {
+            if (!leaves_out(pieces_[k], batch)) continue;
+            ++left_out;
+            for (Vertex &v : vertices.subspan(k * piece, piece)) v.x = v.y = 0.0f;
+        }
+        p.hidden = left_out != 0 && left_out == pieces_.size();
+        return p;
+    }
+
+private:
+    template <typename Vertex> Placement place_shown(std::span<Vertex> vertices, const Batch2d &batch, int hud_size) {
         const Box box = box_of(std::span<const Vertex>(vertices));
         note_dark(box, batch);
         if (Placement p; on_backdrop(vertices, box, batch, p)) {
@@ -146,6 +172,8 @@ public:
         p.clamp = inside;
         return p;
     }
+
+public:
 
     // A 3D batch drawn on a shown screen. Returns how much it is to be widened around x 240 when drawn (1: not at
     // all): a weather overlay sized to the PSP's picture (a snowstorm's darkening in front of the camera) still covers
@@ -397,6 +425,7 @@ private:
     void log_draw(const Box &box, const Batch2d &batch, std::size_t vertices, const char *note, const char *what) const;
     Placement place(const Box &box, const Batch2d &batch, int hud_size, std::size_t vertices, bool names);
     float quest_tag_anchor(float x1, float x2, float y2);
+    bool leaves_out(const Box &piece, const Batch2d &batch);
     bool window_row(float x1, float y2, float x2) const;
     float tag_anchor(float x1, float y1, float x2, float y2, std::uint32_t layer);
 
@@ -443,6 +472,16 @@ private:
     Box hud_items_;                             // this flip's item panel so far
     std::array<std::uint32_t, 4> shown_{~0u, ~0u, ~0u, ~0u}; // the screens presented lately
     std::size_t shown_next_ = 0;
+
+    // The display's setting (set_display), and with it what the layer under way is: see leaves_out.
+    enum class Display { other, tags, prompt, hall_list };
+    ScreenDisplay display_ = ScreenDisplay::all;
+    std::vector<Box> pieces_;          // the batch's, where the game put them
+    const char *placed_as_ = nullptr;  // what place() took the batch for; null: nothing it places
+    std::uint32_t display_layer_ = kNoLayer, last_hud_layer_ = kNoLayer;
+    Display display_part_ = Display::other;
+    bool display_begun_ = false;       // a layer was drawn on this flip
+    float prompt_right_ = 0.0f;
 
     // MHF_HUD_LOG
     bool log_ = false, log_flip_ = false;

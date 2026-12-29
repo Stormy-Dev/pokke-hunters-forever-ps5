@@ -25,6 +25,8 @@ namespace {
 
 fs::path path_of(const std::string &text) { return fs::path(std::u8string(text.begin(), text.end())); }
 
+constexpr const char *kSharp = "sharpened"; // in setup.txt, where else a pack's path is
+
 std::string plain(std::string_view text) {
     std::string id;
     for (const char c : text) {
@@ -82,6 +84,9 @@ Findings SetupFlow::look(bool wide, const SearchLimits &limits, const std::atomi
     const auto since = Search::Clock::now();
     drives_ = options_.drives ? options_.drives() : SetupDrives{};
     Findings found = search_.look(usual_places({options_.data, options_.package_data, drives_.drives}, wide), limits, stop, now);
+    if (options_.sharp != nullptr) { // our own is no find, and half a one no mistake of the player's
+        std::erase_if(found.packs, [&](const PackHit &p) { return shown(p.path).starts_with(shown(options_.sharp->file(p.path.parent_path()))); });
+    }
     for (DiscHit &d : found.discs) {
         if (d.state == DiscState::ready && !plays(d.disc_id)) d.state = DiscState::other_version;
     }
@@ -160,11 +165,29 @@ SetupErrorCode SetupFlow::pack_problem(const Findings &found, const std::string 
     return SetupErrorCode::none;
 }
 
+bool SetupFlow::offers_sharp(const std::vector<PackHit> &packs, const std::string &disc) const {
+    const auto &values = remembered_.values;
+    if (options_.sharp == nullptr || values.contains("sharp.offered." + disc)) return false;
+    const auto chosen = values.find("textures." + disc);
+    return chosen != values.end() ? chosen->second.empty() : packs.empty(); // one in the app's own folder is used without a word
+}
+
+bool SetupFlow::wants_sharp(const std::string &disc) const {
+    const auto chosen = remembered_.values.find("textures." + disc);
+    std::error_code ec;
+    return options_.sharp != nullptr && chosen != remembered_.values.end() && chosen->second == kSharp && !fs::is_regular_file(options_.sharp->file(options_.data / "games" / disc), ec);
+}
+
 void SetupFlow::take_pack(const std::string &disc, const Findings &found, ReadyGame &game) {
     const auto chosen = remembered_.values.find("textures." + disc);
     const fs::path pack = chosen != remembered_.values.end() ? path_of(chosen->second) : options_.data / "textures" / disc;
     std::error_code ec;
-    if (pack.empty()) return; // the player wants none
+    if (pack.empty()) return void(game.textures_problem = sharp_problem_); // the player wants none, or it was given up
+    if (chosen != remembered_.values.end() && chosen->second == kSharp) {
+        if (options_.sharp != nullptr && !wants_sharp(disc)) game.textures = options_.sharp->file(options_.data / "games" / disc);
+        game.textures_problem = sharp_problem_;
+        return;
+    }
     PackHit hit;
     if (fs::is_directory(pack, ec)) game.textures = pack;
     else if (!fs::is_regular_file(pack, ec)) game.textures_gone = chosen != remembered_.values.end();
@@ -172,6 +195,23 @@ void SetupFlow::take_pack(const std::string &disc, const Findings &found, ReadyG
     else game.textures_problem = hit.problem == SetupErrorCode::none ? SetupErrorCode::pack_unreadable : hit.problem;
     if (game.textures.empty() && !game.textures_gone && game.textures_problem == SetupErrorCode::none) game.textures_problem = pack_problem(found, disc);
     if (game.textures_problem != SetupErrorCode::none) log(std::string("setup: the texture pack is not used: ") + name_of(game.textures_problem));
+}
+
+// Which of them was chosen here only says what the game starts with. Nothing for who wants the original textures.
+void SetupFlow::both_packs(const std::string &disc, const Findings &found, ReadyGame &game) const {
+    if (options_.sharp == nullptr || game.textures.empty()) return;
+    const fs::path sharp = options_.sharp->file(options_.data / "games" / disc);
+    std::error_code ec;
+    if (!fs::is_regular_file(sharp, ec)) return;
+    fs::path pack = game.textures;
+    if (pack == sharp) {
+        const auto packs = packs_for(found, disc);
+        const PackHit *best = best_pack(packs, disc);
+        pack = best != nullptr ? best->path : options_.data / "textures" / disc;
+        if (best == nullptr && !fs::is_directory(pack, ec)) return;
+    }
+    game.sharp = sharp;
+    game.pack = pack;
 }
 
 ReadyGame SetupFlow::game_of(const Chosen &chosen, const Findings &found) {
@@ -183,6 +223,8 @@ ReadyGame SetupFlow::game_of(const Chosen &chosen, const Findings &found) {
     const auto icon = remembered_.values.find("icon");
     game.original_icon = icon != remembered_.values.end() && icon->second == "original";
     take_pack(chosen.disc, found, game);
+    both_packs(chosen.disc, found, game);
+    game.textures_asked = asked_pack_;
     return game;
 }
 
@@ -210,7 +252,7 @@ std::optional<ReadyGame> SetupFlow::quick() {
     short_look.entries = 5000;
     short_look.time = std::chrono::milliseconds(700);
     const Findings found = look(false, short_look, nullptr);
-    if (new_pack(packs_for(found, last.disc), last.disc)) return std::nullopt;
+    if (const auto packs = packs_for(found, last.disc); new_pack(packs, last.disc) || offers_sharp(packs, last.disc) || wants_sharp(last.disc)) return std::nullopt;
     return game_of(last, found);
 }
 
@@ -275,23 +317,33 @@ SetupFlow::Outcome SetupFlow::choose_disc(SetupModel &model, const Findings &fou
 SetupFlow::Outcome SetupFlow::choose_pack(SetupModel &model, const Findings &found, bool choose, const std::string &disc) {
     const std::vector<PackHit> packs = packs_for(found, disc);
     model.pack_trouble(pack_problem(found, disc)); // of an earlier turn: gone
-    if (packs.empty()) return Outcome::done;
-    if (!choose && !new_pack(packs, disc)) return Outcome::done;
+    const bool sharp = options_.sharp != nullptr;
+    if (packs.empty() && !sharp) return Outcome::done;
+    if (asked_pack_ || (!choose && !new_pack(packs, disc) && !offers_sharp(packs, disc))) return Outcome::done;
     const std::string key = "textures." + disc;
     auto &values = remembered_.values;
     SetupQuestion question{SetupQuestion::Kind::textures, {}, 0, 0};
-    const std::string before = values.contains(key) ? values[key] : shown(best_pack(packs, disc)->path);
-    if (before.empty()) question.selected = static_cast<int>(packs.size());
+    const std::string before = values.contains(key) ? values[key] : packs.empty() ? kSharp : shown(best_pack(packs, disc)->path);
+    if (before.empty() || before == kSharp) question.selected = static_cast<int>(packs.size());
     for (std::size_t i = 0; i < packs.size(); ++i) {
         const std::string path = shown(packs[i].path), name = shown(packs[i].path.filename());
         question.names.push_back(release_of(name) != nullptr ? path : name); // "ULUS10391" alone says nothing
         if (path == before) question.selected = static_cast<int>(i);
     }
-    const int answer = model.ask(std::move(question));
+    if (sharp) { // it comes first of all; who wanted no pack before it was to be had starts there too
+        question.sharp = true;
+        question.bytes = options_.sharp->bytes();
+        question.minutes = options_.sharp->minutes();
+        question.folder = shown(options_.data / "textures");
+        question.selected = before == kSharp || (before.empty() && !values.contains("sharp.offered." + disc)) ? 0 : question.selected + 1;
+    }
+    int answer = model.ask(std::move(question));
     if (answer < 0) return Outcome::stopped;
+    if (sharp) --answer;
     asked_pack_ = true;
     std::erase_if(values, [&](const auto &v) { return v.first.starts_with(key); });
-    values[key] = static_cast<std::size_t>(answer) < packs.size() ? shown(packs[static_cast<std::size_t>(answer)].path) : "";
+    if (sharp) values["sharp.offered." + disc] = "yes";
+    values[key] = answer < 0 ? kSharp : static_cast<std::size_t>(answer) < packs.size() ? shown(packs[static_cast<std::size_t>(answer)].path) : "";
     for (std::size_t i = 0; i < packs.size(); ++i) values[key + ".seen" + std::to_string(i)] = shown(packs[i].path);
     return Outcome::done;
 }
@@ -358,6 +410,8 @@ SetupFlow::Outcome SetupFlow::set_up(SetupModel &model, SetupArtBox &art, const 
     std::vector<SetupStep> steps{SetupStep::check_disc, SetupStep::decrypt};
     const std::vector<SetupStep> more = code_.steps(); // make() may leave the later ones out: the bar then ends early
     steps.insert(steps.end(), more.begin(), more.end());
+    sharpen_named_ = wants_sharp(chosen.disc);
+    if (sharpen_named_) steps.push_back(SetupStep::sharpen);
     model.begin(!have && known.state != KnownDisc::State::none && known.disc_id == chosen.disc, steps);
     auto since = std::chrono::steady_clock::now();
     std::optional<SetupStep> step;
@@ -396,6 +450,22 @@ SetupFlow::Outcome SetupFlow::set_up(SetupModel &model, SetupArtBox &art, const 
         if (error.code == SetupErrorCode::disc_changed) bad_.insert(chosen.file); // another image of this release goes first now
         return tell(model, error, chosen.file);
     }
+    return Outcome::done;
+}
+
+// The game itself is ready before this, whatever becomes of it.
+SetupFlow::Outcome SetupFlow::sharpen(SetupModel &model, const Chosen &chosen) {
+    const fs::path folder = options_.data / "games" / chosen.disc;
+    if (!sharpen_named_) model.begin(false, {SetupStep::sharpen});
+    Control control;
+    control.stop = &model.sharpening_stopped();
+    control.report = [&model](const SetupProgress &p) { model.progress(p); };
+    const auto since = std::chrono::steady_clock::now();
+    const SetupError error = options_.sharp->make(chosen.file, folder / "executable.elf", folder, control);
+    log("setup: textures " + std::string(name_of(error.code)) + " after " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - since).count()) + " s");
+    if (model.stopped()) return Outcome::stopped;
+    if (error && error.code != SetupErrorCode::stopped) sharp_problem_ = error.code;
+    if (error.code == SetupErrorCode::textures_failed) remembered_.values["textures." + chosen.disc] = ""; // it would fail again at every start
     return Outcome::done;
 }
 
@@ -442,6 +512,10 @@ bool SetupFlow::run(SetupModel &model, SetupArtBox &art, bool choose, ReadyGame 
             if (!psp::setup::remember_disc(remembered_, chosen.file, chosen.disc) || !remembered_.save(options_.data / "setup.txt")) log("setup: setup.txt could not be written");
             // A disc.txt that names a disc which is not here would cost every start a search.
             if (options_.asked.empty() && !want.empty() && wanted() != chosen.disc) static_cast<void>(remember_disc(options_.data, chosen.disc));
+            if (wants_sharp(chosen.disc)) {
+                if (sharpen(model, chosen) == Outcome::stopped) return false;
+                if (!remembered_.save(options_.data / "setup.txt")) log("setup: setup.txt could not be written");
+            }
             game = game_of(chosen, found);
             log("setup: ready, " + chosen.disc);
             model.finished(options_.tile && options_.tile(game));

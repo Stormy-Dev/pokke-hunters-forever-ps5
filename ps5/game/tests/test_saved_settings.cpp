@@ -72,6 +72,41 @@ int main() {
     EXPECT(joined("server=bad host\n").empty());
     EXPECT(joined("server=10.0.0.5:27312\nroom=K7QF29XM\n") == "--adhoc-server 10.0.0.5:27312 --adhoc-room K7QF29XM ");
     EXPECT(joined("music-volume=loud\nhud-size=80\nhud-size=90\npadmap=a b\noption.analogCameraTiltSpeed=-5\n") == "--hud-size 90 ");
+    // What came with the graphics presets: the resolution, the frame rate and the pack's switch. A file without them (above, or
+    // from before) gives none of the three, and every setting of the player's in it counts as before.
+    EXPECT(joined("option.scale=1\noption.fps=30\noption.texturePack=false\n") == "--scale 1 --fps 30 --texture-pack-off ");
+    EXPECT(joined("option.scale=8\noption.fps=120\noption.texturePack=true\n") == "--scale 8 --fps 120 ");
+    EXPECT(joined("option.scale=0\noption.fps=45\n").empty());
+    EXPECT(joined("option.scale=11\noption.fps=fast\n").empty());
+    {
+        std::istringstream old("option.widescreen=true\noption.smaa=false\noption.projectedShadows=true\noption.wholeMapShadows=true\n"
+                               "option.shadowQuality=1\noption.shadowDarkness=100\noption.villageDrawDistance=250\noption.fire=enhanced\n");
+        EXPECT((mhf::ps5::saved_settings_args(old) == std::vector<std::string>{"--widescreen", "--pack-mipmaps", "--projected-shadows", "--fire", "enhanced", "--shadow-quality", "1",
+                                                                                "--shadow-darkness", "100", "--village-draw-distance", "250", "--smooth-music-changes", "--analog-camera"}));
+    }
+    // args.txt comes last and wins (the last one of an argument counts); the console's 120 only when nobody chose.
+    const auto with = [](std::vector<std::string> args, const std::string &extra) {
+        std::istringstream in(extra);
+        mhf::ps5::add_extra_args(args, in);
+        std::string out;
+        for (const std::string &a : args) (out += a) += ' ';
+        return out;
+    };
+    EXPECT(with({"--scale", "8"}, "") == "--scale 8 --fps 120 ");
+    EXPECT(with({"--scale", "8", "--scale", "1", "--fps", "30"}, "") == "--scale 8 --scale 1 --fps 30 ");
+    EXPECT(with({"--scale", "1", "--fps", "30"}, "# mine\r\n--scale\r\n4 \n\n--fps\n60\n") == "--scale 1 --fps 30 --scale 4 --fps 60 ");
+    EXPECT(with({"--fps", "30", "--smaa"}, "--logic-fps\n60\n") == "--smaa --logic-fps 60 "); // it runs alone
+    EXPECT(with({"--fps", "30"}, "--logic-fps\n60\n--fps\n120\n") == "--fps 30 --logic-fps 60 --fps 120 ");
+    // The display without names is kept; no display at all is for a picture, and never how the game starts.
+    EXPECT(joined("option.screenDisplay=no-names\n") == "--screen-display no-names ");
+    EXPECT(joined("option.screenDisplay=all\n").empty());
+    EXPECT(joined("option.screenDisplay=names-only\n").empty());
+    EXPECT(joined("option.screenDisplay=off\n").empty());
+    // Which of two texture packs the menu was left at, and the same file after the player chose anew before the game.
+    const std::string left = "sfx-volume=50\r\noption.texturePack=false\noption.texturePackUsed=AI sharpened\r\noption.packMipmaps=true\n";
+    std::istringstream one(left), two(left), none("option.texturePack=true\n");
+    EXPECT(mhf::ps5::saved_texture_pack(one) == "AI sharpened" && mhf::ps5::saved_texture_pack(none).empty());
+    EXPECT(mhf::ps5::without_texture_choice(two) == "sfx-volume=50\r\noption.packMipmaps=true\n");
     std::printf("saved_settings: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }

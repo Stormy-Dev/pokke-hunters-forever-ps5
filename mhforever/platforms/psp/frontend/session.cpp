@@ -511,25 +511,27 @@ void show_songs(Session &impl, Runtime &rt) {
     const auto now = std::chrono::steady_clock::now();
     if (impl.live.quest_hud.load(std::memory_order_relaxed)) impl.quest_hud_seen = now;
     const bool hud = now - impl.quest_hud_seen < std::chrono::milliseconds(300);
+    // The game's display off, or the names alone: none of this either (but songs being moved).
+    const bool panels = hud && shows_display(impl.live.screen_display->load(std::memory_order_relaxed));
     // What to show: the songs being moved, wherever the game is; else the host's songs at their place, over the quest HUD.
     const overlay::SongPanel *panel = nullptr;
     overlay::SongSpot spot;
     if (impl.song_placing && impl.songs_seen) {
         panel = &*impl.songs_seen;
         spot = {overlay::SongPlace::custom, static_cast<int>(impl.song_x), static_cast<int>(impl.song_y)};
-    } else if (impl.songs && impl.song_spot && impl.songs_on && hud &&impl.gpu_state == 1 && !impl.dialog_visible && !impl.notice_shown) {
+    } else if (impl.songs && impl.song_spot && impl.songs_on && panels && impl.gpu_state == 1 && !impl.dialog_visible && !impl.notice_shown) {
         panel = &*impl.songs;
         spot = *impl.song_spot;
     }
     std::optional<overlay::SongPanel> combined;
-    if ((!impl.game_hint.empty() || !impl.game_hint_sprites.empty()) && hud && impl.gpu_state == 1 && !impl.dialog_visible &&
+    if ((!impl.game_hint.empty() || !impl.game_hint_sprites.empty()) && panels && impl.gpu_state == 1 && !impl.dialog_visible &&
         !impl.notice_shown && !impl.song_placing) {
         combined = panel ? *panel : overlay::SongPanel{};
         combined->hint = impl.game_hint;
         combined->hint_sprites = impl.game_hint_sprites;
         panel = &*combined;
     }
-    if (impl.monster_health && hud && impl.gpu_state == 1 && !impl.dialog_visible && !impl.notice_shown && !impl.song_placing) {
+    if (impl.monster_health && panels && impl.gpu_state == 1 && !impl.dialog_visible && !impl.notice_shown && !impl.song_placing) {
         if (!combined) combined = panel ? *panel : overlay::SongPanel{};
         combined->monster_health = impl.monster_health;
         panel = &*combined;
@@ -706,7 +708,7 @@ void update_dialogs(Session &impl, Runtime &rt) {
 enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFps, kFullscreen, kTextureFilter, kSmaa, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kAmbientOcclusion, kFire, kWidescreen,
-    kMeasureFramePacing, kCopyFramePacing, kCopyFramePacingCsv, kTouchEdit, kGuideBack, kChatWrite, kFpsCounter
+    kMeasureFramePacing, kCopyFramePacing, kCopyFramePacingCsv, kTouchEdit, kGuideBack, kChatWrite, kFpsCounter, kGraphicsPreset, kScreenDisplay
 };
 constexpr int kGuideBase = 5000; // the Guide section's page buttons: kGuideBase + an index into Session::guide
 constexpr int kGameOptionBase = 3000; // the game's options: kGameOptionBase + an index into Session::game_options
@@ -1139,6 +1141,94 @@ overlay::MenuTab settings_tab(const char *name, const std::string &game, const s
     return tab;
 }
 
+// ---- the graphics presets (Frontend::offer_graphics_presets)
+
+int shadow_darkness(const Session &impl) { return static_cast<int>(impl.live.shadow_strength * 100.0f + 0.5f); }
+
+// Whether the settings are what `p` says. What this game or renderer does not offer, or what shows nothing now (the shadows'
+// settings while they are off, the pack's without a pack), does not count.
+bool is_preset(const Session &impl, const Frontend::GraphicsPreset &p) {
+    const LiveSettings &live = impl.live;
+    if (impl.chosen_scale != p.scale || impl.target_fps != p.fps || live.smaa != p.smaa) return false;
+    if (live.texture_filter != TextureFilter::Auto) return false;
+    if (impl.widescreen_offered && live.widescreen != p.widescreen) return false;
+    if (live.fire_available && live.fire != p.fire) return false;
+    if (impl.shadows_offered) {
+        if (live.shadow != p.shadows) return false;
+        if (p.shadows && (live.shadow_whole_map != p.whole_map || live.shadow_quality != p.shadow_quality ||
+                          shadow_darkness(impl) != p.shadow_darkness)) return false;
+        if (p.shadows && live.ambient_occlusion_available && live.ambient_occlusion != p.ambient_occlusion) return false;
+    }
+    if (!live.texture_pack_folder.empty()) {
+        if (live.texture_pack != p.texture_pack) return false;
+        if (p.texture_pack && (!live.texture_pack_mipmaps || live.texture_pack_anisotropy != 16)) return false;
+    }
+    return std::ranges::all_of(p.game_options, [&](const auto &wanted) {
+        const auto o = std::ranges::find(impl.game_options, wanted.first, &Frontend::GameOption::setting);
+        return o == impl.game_options.end() || o->value == wanted.second;
+    });
+}
+
+// The preset the settings are, or how many there are: "Custom".
+std::size_t current_preset(const Session &impl) {
+    return static_cast<std::size_t>(std::ranges::find_if(impl.graphics_presets, [&](const auto &p) { return is_preset(impl, p); }) -
+                                    impl.graphics_presets.begin());
+}
+
+// Sets everything `p` says, at once. The settings of shadows and of a pack that are off stay for when they are turned on.
+void apply_preset(Session &impl, const Frontend::GraphicsPreset &p) {
+    LiveSettings &live = impl.live;
+    impl.chosen_scale = p.scale;
+    live.scale_most = p.scale;
+    const int view = live.view_scale; // split screen: never more than the player's part of the window shows
+    impl.render_scale = view > 0 ? std::min(p.scale, view) : p.scale;
+    live.scale = impl.render_scale;
+    impl.target_fps = p.fps;
+    live.fps = p.fps;
+    live.smaa = p.smaa;
+    impl.smaa_known = true;
+    if (live.texture_filter != TextureFilter::Auto) {
+        live.texture_filter = TextureFilter::Auto;
+        impl.texture_filter_changed = true;
+    }
+    if (impl.widescreen_offered) live.widescreen = p.widescreen;
+    live.fire = p.fire;
+    if (impl.shadows_offered) {
+        live.shadow = p.shadows;
+        if (p.shadows) {
+            live.shadow_whole_map = p.whole_map;
+            live.shadow_quality = p.shadow_quality;
+            live.shadow_strength = static_cast<float>(p.shadow_darkness) / 100.0f;
+            live.ambient_occlusion = p.ambient_occlusion;
+        }
+    }
+    live.texture_pack = p.texture_pack;
+    if (p.texture_pack) {
+        live.texture_pack_mipmaps = true;
+        live.texture_pack_anisotropy = 16;
+        impl.pack_filter_changed = true;
+    }
+    for (const auto &[setting, value] : p.game_options) {
+        const auto o = std::ranges::find(impl.game_options, setting, &Frontend::GameOption::setting);
+        if (o == impl.game_options.end() || o->value == value) continue;
+        o->value = value;
+        if (o->changed) o->changed(value);
+    }
+}
+
+overlay::MenuItem preset_row(const Session &impl) {
+    const std::size_t now = current_preset(impl);
+    overlay::MenuItem row = menu_item(overlay::MenuItem::Kind::Choice, kGraphicsPreset, "Graphics preset", static_cast<int>(now));
+    for (const auto &p : impl.graphics_presets) row.options.push_back(p.name);
+    if (now < impl.graphics_presets.size()) {
+        row.detail = impl.graphics_presets[now].detail;
+    } else { // there only while it is so: it cannot be chosen
+        row.options.emplace_back("Custom");
+        row.detail = "Your own mix of the settings below.";
+    }
+    return row;
+}
+
 // `rows_out`: the sections' rows too, which the pages no longer say (MenuScript).
 overlay::MenuView menu_main(const Session &impl, std::vector<overlay::MenuTab> *rows_out = nullptr) {
     using Kind = overlay::MenuItem::Kind;
@@ -1180,9 +1270,11 @@ overlay::MenuView menu_main(const Session &impl, std::vector<overlay::MenuTab> *
 
     // The launcher's Video section: its rows, in its order and words (launcher/ui/src/SettingsPage.tsx).
     std::vector<overlay::MenuItem> video, pack;
+    if (!impl.graphics_presets.empty()) video.push_back(preset_row(impl));
+    const int recommended = impl.graphics_presets.empty() ? 4 : impl.graphics_presets.front().scale;
     overlay::MenuItem scale = menu_item(Kind::Choice, kScale, "Internal resolution", impl.render_scale - 1);
     for (int n = 1; n <= kMaxScale; ++n) scale.options.push_back(std::to_string(n) + "\xC3\x97");
-    scale.detail = std::to_string(480 * impl.render_scale) + " \xC3\x97 " + std::to_string(272 * impl.render_scale) + (impl.render_scale == 4 ? " (recommended)" : "");
+    scale.detail = std::to_string(480 * impl.render_scale) + " \xC3\x97 " + std::to_string(272 * impl.render_scale) + (impl.render_scale == recommended ? " (recommended)" : "");
     video.push_back(scale);
     overlay::MenuItem fps = menu_item(Kind::Choice, kFps, "Frame rate");
     for (std::size_t i = 0; i < std::size(kFpsChoices); ++i) {
@@ -1252,8 +1344,23 @@ overlay::MenuView menu_main(const Session &impl, std::vector<overlay::MenuTab> *
     }
     hud.detail = hud_size == 100 ? std::string("Original size.") : "Quest HUD at " + std::to_string(hud_size) + "% of its original size.";
     video.push_back(hud);
+    if (impl.gpu_state == 1 && impl.screen_display_offered) {
+        const ScreenDisplay shown = impl.live.screen_display->load();
+        overlay::MenuItem display = menu_item(Kind::Choice, kScreenDisplay, "Screen display", static_cast<int>(shown));
+        display.options = {"All", "No names", "Names only", "Off"};
+        display.detail = shown == ScreenDisplay::no_names     ? "Everything but the names over the hunters' heads."
+                         : shown == ScreenDisplay::names_only ? "Only the names over the hunters' heads. Until you quit."
+                         : shown == ScreenDisplay::off        ? "Only the world, for screenshots. Until you quit."
+                                                              : "Everything the game shows.";
+        video.push_back(display);
+    }
 
-    if (!impl.live.texture_pack_folder.empty()) {
+    if (!impl.live.other_texture_pack_folder.empty()) {
+        overlay::MenuItem which = menu_item(Kind::Choice, kTexturePack, "HD textures", !impl.live.texture_pack ? 0 : impl.live.other_texture_pack ? 2 : 1);
+        which.options = {"Off", impl.live.texture_pack_names[0], impl.live.texture_pack_names[1]};
+        which.detail = "Which textures replace the game's. Changes at once.";
+        pack.push_back(which);
+    } else if (!impl.live.texture_pack_folder.empty()) {
         overlay::MenuItem on = menu_item(Kind::Toggle, kTexturePack, "HD textures", impl.live.texture_pack ? 1 : 0);
         on.detail = "Replaces the game's textures with the selected pack.";
         pack.push_back(on);
@@ -1366,7 +1473,19 @@ void save_controls(const Session &impl) {
         out << "music-volume=" << impl.music_volume << "\nsfx-volume=" << impl.sfx_volume << "\n";
         if (impl.song_spot) out << "horn-songs-place=" << overlay::format_song_spot(*impl.song_spot) << "\n";
         if (impl.songs_offered) out << "horn-songs=" << (impl.songs_on ? "true" : "false") << "\n";
+        if (!impl.graphics_presets.empty()) { // the preset itself is not kept: it is what the settings are
+            out << "option.scale=" << impl.chosen_scale << "\noption.fps=" << impl.target_fps << "\n";
+            out << "option.texturePack=" << (impl.live.texture_pack ? "true" : "false") << "\n";
+        }
+        if (!impl.live.other_texture_pack_folder.empty()) {
+            if (impl.graphics_presets.empty()) out << "option.texturePack=" << (impl.live.texture_pack ? "true" : "false") << "\n";
+            out << "option.texturePackUsed=" << impl.live.texture_pack_names[impl.live.other_texture_pack ? 1 : 0] << "\n";
+        }
         if (impl.hud_size_changed) out << "hud-size=" << impl.live.hud_size.load() << "\n";
+        if (impl.screen_display_offered) {
+            const ScreenDisplay kept = kept_screen_display(impl.live.screen_display->load());
+            out << "option.screenDisplay=" << kScreenDisplayNames[static_cast<std::size_t>(kept)] << "\n";
+        }
         if (impl.widescreen_known) out << "option.widescreen=" << (impl.live.widescreen ? "true" : "false") << "\n";
         if (impl.smaa_known) out << "option.smaa=" << (impl.live.smaa ? "true" : "false") << "\n";
         if (impl.fps_counter_offered) out << "option.fpsCounter=" << (impl.live.fps_counter ? "true" : "false") << "\n";
@@ -1833,7 +1952,9 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
             save_controls(impl);
             break;
         case kTexturePack:
+            if (!impl.live.other_texture_pack_folder.empty() && e.value != 0) impl.live.other_texture_pack = e.value == 2; // off keeps which it was
             impl.live.texture_pack = e.value != 0;
+            if (!impl.graphics_presets.empty() || !impl.live.other_texture_pack_folder.empty()) save_controls(impl);
             refresh_menu(impl); // its mipmaps and anisotropic filtering show with it
             break;
         case kPackMipmaps:
@@ -1890,6 +2011,13 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
                 save_controls(impl); // the launcher keeps the size for the next time
             }
             break;
+        case kScreenDisplay:
+            if (e.value >= 0 && e.value < static_cast<int>(kScreenDisplayNames.size())) {
+                impl.live.screen_display->store(static_cast<ScreenDisplay>(e.value));
+                save_controls(impl);
+                refresh_menu(impl); // the line that says what it is
+            }
+            break;
         case kSongsOn:
             impl.songs_on = e.value != 0;
             save_controls(impl);
@@ -1904,6 +2032,11 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
         case kScale:
             impl.render_scale = e.value + 1;
             impl.live.scale = impl.render_scale; // the drawing thread applies it at the next picture
+            if (!impl.graphics_presets.empty()) {
+                impl.chosen_scale = impl.render_scale;
+                impl.live.scale_most = impl.render_scale;
+                save_controls(impl);
+            }
             refresh_menu(impl);                  // the size shown beside the label follows
             break;
         case kServer:
@@ -1933,6 +2066,14 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
         case kFps:
             impl.target_fps = kFpsChoices[std::clamp(e.value, 0, static_cast<int>(std::size(kFpsChoices)) - 1)];
             impl.live.fps = impl.target_fps;
+            if (!impl.graphics_presets.empty()) save_controls(impl);
+            break;
+        case kGraphicsPreset:
+            if (e.value >= 0 && e.value < static_cast<int>(impl.graphics_presets.size())) { // not "Custom"
+                apply_preset(impl, impl.graphics_presets[static_cast<std::size_t>(e.value)]);
+                save_controls(impl);
+            }
+            refresh_menu(impl);
             break;
         default: break;
         }

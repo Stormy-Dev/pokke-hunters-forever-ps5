@@ -103,6 +103,25 @@ struct Code final : GameCode {
     }
 };
 
+struct Sharp final : SharpTextures {
+    int made = 0;
+    SetupErrorCode error = SetupErrorCode::none;
+    bool waits = false; // until it is stopped
+    fs::path file(const fs::path &folder) const override { return folder / "sharpened.zip"; }
+    int minutes() const override { return 7; }
+    std::uint64_t bytes() const override { return 1'000'000'000; }
+    SetupError make(const fs::path &image, const fs::path &executable, const fs::path &folder, const Control &control) override {
+        ++made;
+        CHECK(fs::exists(image) && fs::exists(executable) && fs::exists(folder / "code"));
+        control.tell(SetupStep::sharpen, 1, 3);
+        while (waits && !control.stopped()) std::this_thread::sleep_for(1ms);
+        if (control.stopped()) return write(folder / "sharpened.zip.part", {'P', 'K', 3, 4}), stopped_error();
+        if (error != SetupErrorCode::none) return {error, "", ""};
+        write(file(folder), {1});
+        return {};
+    }
+};
+
 struct World {
     fs::path root = fs::temp_directory_path() / ("mhf-setup-flow-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::path data = root / "data/mhforever", usb = root / "mnt/usb0";
@@ -418,6 +437,71 @@ void textures() {
     CHECK(w.quick() && w.quick()->textures.empty() && !w.quick()->textures_gone);
 }
 
+// The disc's own textures, sharpened: offered once to who has no pack, and the game can always be played.
+void sharpened_textures() {
+    World w;
+    Sharp sharp;
+    w.options.sharp = &sharp;
+    const fs::path made = w.data / "games/ULUS10391/sharpened.zip";
+    const auto first = [](SetupModel &m, const SetupView &v) { if (is(v, SetupText::textures_look)) m.press(SetupButton::confirm); };
+    write(w.data / "games/a.iso", disc("ULUS10391"));
+    sharp.waits = true;
+    auto game = w.run([&](SetupModel &m, const SetupView &v) { // "Play now"
+        first(m, v);
+        if (is(v, SetupText::sharpen)) { CHECK(v.step == "Step 5 of 5" && v.note == setup_text(SetupText::sharpen_note, SetupLanguage::english)); m.press(SetupButton::cancel); }
+        if (is(v, SetupText::stop_sharpen)) { CHECK(v.options.size() == 3); m.press(SetupButton::down), m.press(SetupButton::confirm); }
+    });
+    CHECK(game && game->textures.empty() && !game->textures_gone && game->textures_problem == SetupErrorCode::none && sharp.made == 1 && w.saw(SetupText::textures_look));
+    CHECK(!w.quick()); // there is something left to do
+    game = w.run([&](SetupModel &m, const SetupView &v) { // closed in the middle: the game stays set up
+        if (is(v, SetupText::sharpen)) { CHECK(v.step.empty()); m.press(SetupButton::cancel); }
+        if (is(v, SetupText::stop_sharpen)) m.press(SetupButton::up), m.press(SetupButton::confirm);
+    });
+    CHECK(!game && w.code.made == 1 && sharp.made == 2 && !w.saw(SetupText::textures_look));
+    sharp.waits = false;
+    sharp.error = SetupErrorCode::no_space;
+    game = w.run();
+    CHECK(game && game->textures.empty() && game->textures_problem == SetupErrorCode::no_space && !w.quick()); // the next start tries again
+    sharp.error = SetupErrorCode::none;
+    game = w.run();
+    CHECK(game && game->sharp.empty() && game->pack.empty()); // only one kind
+    CHECK(game && game->textures == made && w.quick() && w.quick()->textures == made && w.code.made == 1 && sharp.made == 4);
+    pack(w.data / "textures/Mine"); // a pack of the player's own turns up: asked, and not told to take it
+    CHECK(!w.quick());
+    game = w.run([&](SetupModel &m, const SetupView &v) {
+        if (is(v, SetupText::textures_look)) { CHECK(v.options.size() == 3 && v.selected == 0 && v.options[1].title == "Mine"); m.press(SetupButton::down), m.press(SetupButton::confirm); }
+    });
+    CHECK(game && game->textures == w.data / "textures/Mine" && sharp.made == 4);
+    CHECK(game && game->sharp == made && game->pack == game->textures && game->textures_asked); // the game's menu has both
+    auto later = w.quick();
+    CHECK(later && later->sharp == made && later->pack == w.data / "textures/Mine" && !later->textures_asked);
+    game = w.run([&](SetupModel &m, const SetupView &v) { // L1: the originals
+        if (is(v, SetupText::textures_look)) { CHECK(v.selected == 1); m.press(SetupButton::down), m.press(SetupButton::confirm); }
+    }, true);
+    CHECK(game && game->textures.empty() && game->sharp.empty() && game->pack.empty() && w.quick());
+    game = w.run([&](SetupModel &m, const SetupView &v) { // and back: nothing is made twice
+        if (is(v, SetupText::textures_look)) { CHECK(v.selected == 2); m.press(SetupButton::down), m.press(SetupButton::confirm); }
+    }, true);
+    CHECK(game && game->textures == made && sharp.made == 4);
+    later = w.quick();
+    CHECK(later && later->textures == made && later->sharp == made && later->pack == w.data / "textures/Mine");
+
+    World old; // set up before there was this: asked once. One in the app's own folder stays without a word
+    write(old.data / "games/a.iso", disc("ULUS10391"));
+    CHECK(old.run() && old.quick());
+    old.options.sharp = &sharp;
+    CHECK(!old.quick());
+    sharp.error = SetupErrorCode::textures_failed;
+    game = old.run(first);
+    CHECK(game && game->textures.empty() && game->textures_problem == SetupErrorCode::textures_failed && old.quick()); // given up
+    World own;
+    own.options.sharp = &sharp;
+    write(own.data / "games/a.iso", disc("ULUS10391"));
+    pack(own.data / "textures/ULUS10391");
+    game = own.run();
+    CHECK(game && game->textures == own.data / "textures/ULUS10391" && !own.saw(SetupText::textures_look) && own.quick());
+}
+
 void packed_textures() {
     const std::string ini = "[options]\nversion = 1\nhash = quick\n[games]\nULUS10391 = textures.ini\n[hashes]\n000000000000000000000000 = a.png\n";
     const auto zip = [&](std::uint32_t flags) { return mhf::test::zip({{"Pack/textures.ini", ini}, {"Pack/a.png", "picture", 8, flags}}); };
@@ -564,6 +648,7 @@ int main() {
     two_discs();
     from_usb();
     textures();
+    sharpened_textures();
     packed_textures();
     a_short_search();
     failed_starts_are_noticed();

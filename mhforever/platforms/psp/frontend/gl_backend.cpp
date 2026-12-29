@@ -557,7 +557,7 @@ public:
         if (live == nullptr) own_live_.texture_filter = texture_filter;
         shadow_ = std::make_unique<shadow::Planner>(*live_);
         replacer_ = std::make_unique<textures::Replacer>(live_->texture_pack_folder, live_->texture_pack_game,
-                                                         live_->builtin_textures_folder);
+                                                         live_->builtin_textures_folder, live_->other_texture_pack_folder);
         pack_budget_ = replacer_->budget();
 #if defined(MHF_GLES)
         // The images are kept as ASTC (a quarter of the size) where the graphics card reads it, or the system closes the game.
@@ -911,7 +911,7 @@ private:
     void drop_smaa_targets();
     void apply_smaa(RenderTarget &rt);
     bool shadow_effect(const DrawSetup &setup, const GpuVertex *vertices, std::size_t count);
-    void size_hud();
+    bool size_hud();
     [[nodiscard]] bool shown_target(std::uint32_t address) const { return hud_.is_shown(address); }
     void read_back();
     RenderTarget &target_for(std::uint32_t address, std::uint32_t stride, std::uint32_t format,
@@ -1601,6 +1601,11 @@ GLuint GlBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
     tex_filter_ = 0;
     tex_hd_text_ = false;
     seen_v_ = nullptr;
+    // The player chose the other pack, as below.
+    if (replacer_->use_other(live_->other_texture_pack.load(std::memory_order_relaxed)) && pack_on_) {
+        drop_textures();
+        replacer_->loader()->clear();
+    }
     // The player turned the pack on or off: every texture is uploaded again, as the game's or as the pack's.
     if (const bool want = replacer_->pack() != nullptr && live_->texture_pack.load(std::memory_order_relaxed); want != pack_on_) {
         pack_on_ = want;
@@ -2804,17 +2809,27 @@ void GlBackend::read_back() {
 
 void GlBackend::draw_batch() {
     if (batch_.empty() && raw_batch_.empty()) return;
+    if (!shows_display(hud_.display()) && !setup_.through && setup_.tex_hash != 0 &&
+        std::ranges::find(live_->display_signs, setup_.tex_hash) != live_->display_signs.end()) {
+        batch_.clear(); // a sign of the display the player left out: neither drawn nor kept for the in-between pictures
+        setup_.largest_draw = 0;
+        batch_origins_.clear();
+        raw_batch_.clear();
+        raw_runs_.clear();
+        raw_complete_ = true;
+        return;
+    }
     setup_.layer = batch_layer_;
     setup_.moving = shadow_->moving(batch_layer_, setup_.tex_hash, setup_.through, frame_);
     if (sharpness_pass_) {
         // The pieces over the sharpness gauge's blade (sharpness_overlay): placed with the blade already.
     } else if (setup_.through && !batch_.empty()) {
         const HudLayout::Box box = HudLayout::box_of(std::span<const GpuVertex>(batch_)); // where the game put it, before size_hud
-        size_hud();
+        const bool hidden = size_hud();
         // (Portable 3rd draws it before the clock, in the layer known from the last flip.)
         const bool blade = (hud_.in_quest_hud(batch_layer_) && is_sharpness_blade(box)) ||
                            (hud_.in_third_quest_hud(batch_layer_) && is_third_sharpness_blade(box));
-        if (blade && batch_.size() == 6 && setup_.texture != 0 && live_->sharpness_left.load(std::memory_order_relaxed) >= 0.0f) {
+        if (blade && !hidden && batch_.size() == 6 && setup_.texture != 0 && live_->sharpness_left.load(std::memory_order_relaxed) >= 0.0f) {
             sharpness_overlay(box);
         }
     } else if (!batch_.empty() && shown_target(setup_.target)) {
@@ -3088,8 +3103,8 @@ bool GlBackend::shadow_effect(const DrawSetup &setup, const GpuVertex *vertices,
 }
 
 // HUD size and widescreen for the 2D batch about to be drawn (hud_layout.cpp): placed, its vertices moved, and its
-// scissor follows them (emit_state).
-void GlBackend::size_hud() {
+// scissor follows them (emit_state). Returns whether the display's setting leaves all of it out.
+bool GlBackend::size_hud() {
     HudLayout::Batch2d batch;
     batch.layer = batch_layer_;
     batch.target = setup_.target;
@@ -3110,6 +3125,7 @@ void GlBackend::size_hud() {
     setup_.wide[1] = p.toward;
     setup_.hud_clamp = p.clamp;
     setup_.wide_names = p.keep_scissor;
+    return p.hidden;
 }
 
 void GlBackend::submit() {
@@ -3478,7 +3494,7 @@ void GlBackend::show(GLuint texture, float uv_max_x, float uv_max_y, bool interp
         gl_.Viewport((window_w - w) / 2, (window_h - h) / 2, w, h);
         draw_overlay();
         if (!live_->fps_counter) fps_.reset();
-        else if (!menu) draw_fps(window_w, window_h);
+        else if (!menu && shows_display(live_->screen_display->load(std::memory_order_relaxed))) draw_fps(window_w, window_h);
     }
     dump_window(window_w, window_h);
     const auto swap_start = std::chrono::steady_clock::now();
@@ -3510,6 +3526,7 @@ void GlBackend::finish_flip() {
     hd_text_->poll(frame_);
     // The next flip's (the window or the setting may have changed).
     hud_.set_wide_aspect(live_->wide_aspect.load(std::memory_order_relaxed), live_->view_aspect.load(std::memory_order_relaxed));
+    hud_.set_display(live_->screen_display->load(std::memory_order_relaxed));
     tape_.clear();
     touched_.clear();
     cameras_.clear();

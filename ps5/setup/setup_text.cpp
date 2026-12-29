@@ -36,6 +36,8 @@ constexpr Both kTexts[] = {
     {analyse, "Getting to know the game", "Das Spiel wird untersucht"},
     {translate, "Translating the game for your PS5", "Das Spiel wird für deine PS5 übersetzt"},
     {write, "Saving", "Wird gespeichert"},
+    {sharpen, "Sharpening the textures", "Texturen werden geschärft"},
+    {sharpen_note, "Only needed once. Want to play right now? Press Circle.", "Nur einmal nötig. Lieber gleich spielen? Drücke Kreis."},
     {once, "Only needed once. After this, the game starts right away.", "Nur einmal nötig. Danach startet das Spiel sofort."},
     {update, "Setting up the update", "Das Update wird eingerichtet"},
     {update_note, "Needed once after this update. Your saves stay as they are.", "Einmal nötig nach diesem Update. Deine Spielstände bleiben, wie sie sind."},
@@ -66,6 +68,13 @@ constexpr Both kTexts[] = {
     {textures_use, "Use it", "Benutzen"},
     {textures_none, "Play without a pack", "Ohne Paket spielen"},
     {textures_none_detail, "The game looks as it always did", "Das Spiel sieht aus wie immer"},
+    {textures_look, "How should the game look?", "Wie soll das Spiel aussehen?"},
+    {textures_look_body, "You can turn it off and on in the game's menu at any time.", "Im Spielmenü lässt es sich jederzeit aus- und einschalten."},
+    {textures_sharp, "Sharpened with AI (recommended)", "Mit KI geschärft (empfohlen)"},
+    {textures_sharp_detail, "Made from your disc on this console, once: about {0} minutes, {1}", "Entsteht einmal hier aus deiner Disc: etwa {0} Minuten, {1}"},
+    {textures_pack_detail, "Your texture pack", "Dein Texturpaket"},
+    {textures_own, "Your own texture pack goes in {0}", "Eigenes Texturpaket: nach {0}"},
+    {textures_original, "Original textures", "Originaltexturen"},
     {icon_title, "Icon on the home screen", "Icon auf dem Startbildschirm"},
     {icon_body, "This app has an icon of its own.", "Diese App hat ein eigenes Icon."},
     {icon_use, "Use the original game icon", "Original-Icon des Spiels verwenden"},
@@ -86,6 +95,10 @@ constexpr Both kTexts[] = {
     {stop_copy_body, "The game on the USB drive stays as it is. You can copy it another time.", "Das Spiel auf dem USB-Laufwerk bleibt, wie es ist. Du kannst es ein andermal kopieren."},
     {stop_no, "Keep going", "Weitermachen"},
     {stop_yes, "Stop and close", "Abbrechen und schließen"},
+    {stop_sharpen, "Stop sharpening?", "Schärfen unterbrechen?"},
+    {stop_sharpen_body, "What is done is kept. The rest is made at the next start.", "Was fertig ist, bleibt. Der Rest entsteht beim nächsten Start."},
+    {stop_play, "Play now", "Jetzt spielen"},
+    {stop_play_detail, "With the original textures until the rest is done", "Mit den Originaltexturen, bis der Rest fertig ist"},
     {key_choose, "Choose", "Auswählen"},
     {key_select, "OK", "OK"},
     {key_cancel, "Cancel", "Abbrechen"},
@@ -160,6 +173,9 @@ SetupErrorText setup_error_text(SetupErrorCode code, SetupLanguage language) {
     case SetupErrorCode::pack_unreadable:
         return say({"The texture pack is damaged or not complete.", "Copy it again."},
                    {"Das Texturpaket ist beschädigt oder unvollständig.", "Kopiere es noch einmal."});
+    case SetupErrorCode::textures_failed:
+        return say({"The textures could not be sharpened.", "The game runs with the original ones. To try again: hold L1 at the start."},
+                   {"Die Texturen ließen sich nicht schärfen.", "Das Spiel läuft mit den originalen. Noch einmal versuchen: beim Start L1 halten."});
     case SetupErrorCode::pack_archived:
         return say({"The texture pack is still a ZIP file.", "Unpack it on a computer and copy the folder here. The game also runs without it."},
                    {"Das Texturpaket ist noch eine ZIP-Datei.", "Entpacke es am Computer und kopiere den Ordner hierher. Das Spiel läuft auch ohne."});

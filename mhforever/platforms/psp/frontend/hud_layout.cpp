@@ -341,6 +341,7 @@ HudLayout::Placement HudLayout::place(const Box &box, const Batch2d &batch, int 
             what = "kept";
         }
     }
+    if (skip == nullptr) placed_as_ = what;
     if (log_ && skip == nullptr) {
         flip_boxes_.push_back(box);
         flip_kinds_.push_back(what);
@@ -383,6 +384,52 @@ HudLayout::Placement HudLayout::place(const Box &box, const Batch2d &batch, int 
     return p;
 }
 
+// Whether the display's setting leaves a piece out (measured 2026-12-29, Freedom Unite, US). Only what is known to be the display
+// is: everything else is a dialog, a menu or a message, and stays.
+// - In a quest: the clock's layer (also the sight before the clock, by the last flip's layer) and the minimap and the item panel
+//   after it. The names in it are those over the heads; the plates below the clock are the display's.
+// - Elsewhere, over 3D: the first layer holds the hunters' tags, first the weapon icons (12x16), then the letters (8x14, each
+//   twice for its shadow), and now and then a sign over a head (16x16). A window's first piece is its frame's corner, 16x8.
+// - The next layer may start with what a button does here (a door, the halls): green bars from the left edge, each with its end
+//   (32x16) first. The windows come with their own corner, after it or instead of it.
+// - In the online hall the list of who is there hangs at the top right (368 to 472): a small window with a button, and from
+//   y 32 one with the names. It goes away with the hall's menus.
+bool HudLayout::leaves_out(const Box &b, const Batch2d &batch) {
+    const auto is = [&](float w, float h) { return std::fabs(b.x2 - b.x1 - w) <= 0.6f && std::fabs(b.y2 - b.y1 - h) <= 0.6f; };
+    const bool hud = !shows_display(display_), names = !shows_names(display_);
+    const std::uint32_t layer = batch.layer;
+    if (hud_layer_ != kNoLayer && layer == hud_layer_) {
+        return quest_tag_letter(b, name_plates_) ? names : hud;
+    }
+    if (hud_layer_ == kNoLayer && last_hud_layer_ != kNoLayer && layer == last_hud_layer_) return hud;
+    if (hud_layer_ != kNoLayer && (layer == hud_layer_ + 1u || layer == hud_layer_ + 2u)) return hud && placed_as_[0] != 'k';
+    if (hud_layer_ != kNoLayer || !(frame_has_3d_ || last_flip_had_3d_)) return false;
+    if (layer != display_layer_) {
+        display_layer_ = layer;
+        display_part_ = Display::other;
+        if (batch.textured && !display_begun_ && (is(12, 16) || is(16, 16) || is(8, 14))) display_part_ = Display::tags;
+        else if (batch.textured && is(32, 16) && b.x1 >= 32.0f && b.x1 <= 360.0f) display_part_ = Display::prompt, prompt_right_ = b.x2;
+        else if (batch.textured && is(16, 8) && std::fabs(b.x1 - 368.0f) <= 0.6f && std::fabs(b.y1) <= 0.6f) display_part_ = Display::hall_list;
+        display_begun_ = true;
+    }
+    switch (display_part_) {
+    case Display::tags:
+        if (is(12, 16) || is(8, 14)) return names;
+        if (is(16, 16)) return hud;
+        break;
+    case Display::prompt:
+        if (is(32, 16)) prompt_right_ = b.x2; // the next bar
+        if (b.x2 <= prompt_right_ + 0.6f && b.y2 - b.y1 >= 13.0f && b.y2 - b.y1 <= 17.0f && b.y2 <= 100.0f) return hud;
+        break;
+    case Display::hall_list:
+        if (b.x1 >= 367.0f && b.x2 <= 473.0f) return hud;
+        break;
+    case Display::other: break;
+    }
+    display_part_ = Display::other; // something else begins
+    return false;
+}
+
 bool HudLayout::hung_on_camera(const std::array<float, 12> &world, const std::array<float, 12> &view, float world_scale) {
     if (world[1] == 0.0f && world[2] == 0.0f && world[3] == 0.0f && world[5] == 0.0f && world[6] == 0.0f && world[7] == 0.0f) return false;
     // Row `row` of the view times a column (an axis, or the place) of the model's matrix.
@@ -422,7 +469,9 @@ bool HudLayout::finish_flip(std::uint64_t frame) {
     flip_boxes_.clear();
     flip_kinds_.clear();
     corner_seen_ = false;
-    hud_layer_ = hud_seen_layer_ = kNoLayer;
+    last_hud_layer_ = hud_layer_;
+    hud_layer_ = hud_seen_layer_ = display_layer_ = kNoLayer;
+    display_begun_ = false;
     hud_right_ = HudRight::unknown;
     hud_items_ = Box{};
     last_quest_tags_ = std::move(quest_tags_);

@@ -75,6 +75,16 @@ void Frontend::set_texture_pack(const std::string &folder, const std::string &ga
     s.live.texture_pack_anisotropy = std::clamp(anisotropy, 1, 16);
 }
 
+void Frontend::set_texture_pack_on(bool on) { session().live.texture_pack = on; }
+
+void Frontend::set_other_texture_pack(const std::string &folder, const std::string &first_name, const std::string &name, bool used) {
+    LiveSettings &live = session().live;
+    live.other_texture_pack_folder = folder;
+    live.texture_pack_names[0] = first_name;
+    live.texture_pack_names[1] = name;
+    live.other_texture_pack = used;
+}
+
 void Frontend::set_world_scale(float centimetres) { session().live.world_scale = centimetres; }
 
 void Frontend::set_shadow_textures(std::vector<std::uint64_t> air, std::vector<std::uint64_t> solid, std::vector<std::uint64_t> cave) {
@@ -100,6 +110,14 @@ void Frontend::set_backdrops(std::vector<std::pair<std::uint64_t, Backdrop>> tex
 }
 
 void Frontend::set_hud(int size) { session().live.hud_size = std::clamp(size, 50, 100); }
+
+void Frontend::set_screen_display(ScreenDisplay display) {
+    Session &s = session();
+    if (index_ == 0) s.live.screen_display->store(display);
+    s.screen_display_offered = true;
+}
+
+void Frontend::set_display_signs(std::vector<std::uint64_t> textures) { session().live.display_signs = std::move(textures); }
 
 void Frontend::set_widescreen(bool on) {
     Session &s = session();
@@ -152,6 +170,13 @@ void Frontend::offer_songs(bool on, overlay::SongSpot spot) {
 }
 
 void Frontend::add_game_option(GameOption option) { session().game_options.push_back(std::move(option)); }
+
+void Frontend::offer_graphics_presets(std::vector<GraphicsPreset> presets, int scale) {
+    Session &s = session();
+    s.graphics_presets = std::move(presets);
+    s.chosen_scale = scale;
+    s.live.scale_most = scale;
+}
 
 void Frontend::add_enhancement(std::string section, GameOption option) {
     option.section = std::move(section);

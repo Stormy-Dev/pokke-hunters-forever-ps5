@@ -3,7 +3,7 @@
 // usage: mhfu --iso <image.iso> --exe <decrypted executable> [--trace] [--memstick <dir>]
 //             [--window] [--auto-dialogs] [--dump-frames <dir> [--dump-every N] [--dump-from S]] [--seconds S] [--quiet-overlays]
 //             [--input "<seconds>:<button>,..."] [--name <text>] [--software] [--renderer gl|vulkan] [--scale N] [--fullscreen]
-//             [--texture-filter auto|linear|nearest] [--smaa] [--texture-pack <folder or ZIP file> [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 30..180] [--fps-counter] [--logic-fps 30|60|120] [--hud-size 50-100] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--village-draw-distance 100-400]
+//             [--texture-filter auto|linear|nearest] [--smaa] [--texture-pack <folder or ZIP file> [--texture-pack-off | --texture-pack-on] [--other-texture-pack <folder or ZIP file> --texture-pack-names <first> <second> [--use-other-texture-pack]] [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 30..180] [--fps-counter] [--logic-fps 30|60|120] [--hud-size 50-100] [--screen-display all|no-names|names-only|off] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--village-draw-distance 100-400]
 //             [--fast-transitions] [--smooth-music-changes] [--quest-return] [--key-quests] [--loadouts] [--weapon-tree | --weapon-tree-all]
 //             [--hall-chat] [--hall-change-equipment] [--hall-felyne-meal]
 //             [--damage-numbers] [--damage-only-mine] [--damage-style 0|1] [--damage-size N] [--damage-duration MS] [--damage-spread N]
@@ -17,7 +17,7 @@
 //             [--music-volume 0-100] [--sfx-volume 0-100] [--font <font file>]
 //             [--language en|fr|de|es|it|jp] [--skip-intro]
 //             [--keymap "south=KeyK,east=KeyL,..."] [--padmap "south=south,left_shoulder=left_shoulder+left_trigger,..."]
-//             [--controls-file <path>] [--online-menu]
+//             [--controls-file <path>] [--online-menu] [--graphics-presets] (the in-game menu's Enhanced, Classic HD and Original; off by default)
 //             [--actions "hunt.gather=KeyE|Mouse4,..."] (core/host/actions.hpp)
 //             [--adhoc-server host[:port]] [--adhoc-nick <name>] [--adhoc-mac AA:BB:CC:DD:EE:FF] [--adhoc-room CODE]
 //             [--players N [--memstick-pK <dir>] [--adhoc-nick-pK <name>] [--adhoc-mac-pK AA:BB:CC:DD:EE:FF] [--input-pK ...]]
@@ -36,6 +36,7 @@
 #include "game_menu.hpp"
 #include "gathering.hpp"
 #include "gathering_game_art.hpp"
+#include "graphics_presets.hpp"
 #include "monster_health.hpp"
 #include "players.hpp"
 #include "boot_list.hpp"
@@ -2379,9 +2380,10 @@ void music_frame(Runtime &rt) {
 // MHF_LIVE=<folder>: a running game steered from outside, to find a way through menus once before it is written down here.
 // Player k's game takes <folder>/p<k> when it comes (written under another name, then renamed) and removes it: one command a
 // line, "press <script>" (as --input, times from now), "put x y z angle", "shot" (the picture, to <folder>/p<k>.png). After each
-// file it says where the hunter is. "exits" lists the zone's exits, "wide <aspect>" sets the widest picture, "walk <x> <y> <seconds>" holds the stick (-127..127). With MHF_AUTO_ALL=1
+// file it says where the hunter is. "exits" lists the zone's exits, "wide <aspect>" sets the widest picture, "display <name>" how much of the display is drawn (as --screen-display), "walk <x> <y> <seconds>" holds the stick (-127..127). With MHF_AUTO_ALL=1
 // for every player.
 std::atomic<float> g_live_widest{-1.0f};
+std::atomic<int> g_live_display{-1};
 void live_frame(Runtime &rt) {
     static const char *folder = std::getenv("MHF_LIVE");
     if (folder == nullptr || &rt != g_auto_rt) return;
@@ -2422,6 +2424,9 @@ void live_frame(Runtime &rt) {
             if (std::strncmp(line, "press ", 6) == 0) presses = parse_input_script(line + 6), from = now;
             else if (std::sscanf(line, "wide %f", &x) == 1) g_live_widest = x; // the widest picture (widest_here), < 0: as the place asks
             else if (std::sscanf(line, "walk %f %f %f", &x, &y, &z) == 3) walk_x = static_cast<int>(x), walk_y = static_cast<int>(y), walk_until = now + z;
+            else if (std::strncmp(line, "display ", 8) == 0) {
+                if (const auto d = mhf::psp::parse_screen_display(line + 8)) g_live_display = static_cast<int>(*d);
+            }
             else if (std::strcmp(line, "exits") == 0) {
                 for (const StageExit &e : stage_exits(m, p != 0 ? m.load16(p + kObjectArea) : std::uint16_t{0})) {
                     std::fprintf(stderr, "[live p%d] exit to %u at %.0f %.0f %.0f radius %.0f\n", g_live_player, e.to, static_cast<double>(e.x),
@@ -2580,9 +2585,9 @@ void trace_hunter(Runtime &rt) {
     boot_frame(rt);
     fast_quest_frame(rt);
     party_frame(rt);
-    live_frame(rt);
     autopilot_frame(rt);
     autotest_frame(rt);
+    live_frame(rt); // its presses win
     look_frame(rt);
     director_frame(rt);
     static const bool on = std::getenv("MHF_TRACE_HUNTER") != nullptr; // the same for every game
@@ -3450,6 +3455,7 @@ struct GameSetup {
     int target_fps = 30; // --fps N: 30 (the game's own rate) or a multiple of it up to 180
     int logic_fps = 30;  // --logic-fps 60|120: the game's own logic at that rate in villages and quests (logic_rate.hpp)
     int hud_size = 100; // --hud-size N: the quest HUD's size in percent (enhancement)
+    mhf::psp::ScreenDisplay screen_display{}; // --screen-display: how much of the game's display is drawn (enhancement)
     bool widescreen = false; // --widescreen: the 3D fills a window wider than the PSP's screen (enhancement)
     // The projected shadows (enhancement): --projected-shadows turns them on, --no-whole-map-shadows leaves only the hunter and
     // monsters casting, --shadow-quality 0..2 (low by default), --shadow-darkness 0..100 (50: as each zone was tuned).
@@ -3493,6 +3499,11 @@ struct GameSetup {
     std::string controls_file;         // --controls-file: where the in-game menu writes the bindings the player changes
     bool online_menu = false;          // --online-menu: no launcher; the in-game menu chooses the server (or Off), saved there too
     std::string texture_pack;          // --texture-pack: a texture pack's folder or ZIP file (MHF_TEXTURE_PACK too; the argument wins)
+    std::string other_texture_pack;    // --other-texture-pack: a second one, chosen in the menu, which calls the two --texture-pack-names <first> <second>
+    std::string texture_pack_names[2]{"First pack", "Second pack"};
+    bool other_texture_pack_used = false; // --use-other-texture-pack: the second is drawn at the start
+    bool texture_pack_on = true;       // --texture-pack-off: the pack is there but not drawn until the menu turns it on
+    bool graphics_presets = false;     // --graphics-presets: the in-game menu's looks as a whole (graphics_presets.hpp)
     bool pack_mipmaps = false;         // --pack-mipmaps: mip levels made for the pack's images that ship none
     int anisotropy = 16;               // --anisotropy N: the pack's anisotropic filtering, 1 (off) to 16
     std::string friends_file, friend_actions_file; // --friends-file, --friend-actions-file: friends in the Online tab
@@ -3574,6 +3585,7 @@ GameSetup parse_args(int argc, char **argv) {
         else if (a == "--fps" && i + 1 < argc) s.target_fps = std::clamp(std::stoi(argv[++i]), 30, 180); // enhancement
         else if (a == "--logic-fps" && i + 1 < argc) s.logic_fps = std::stoi(argv[++i]); // experimental, offline only
         else if (a == "--hud-size" && i + 1 < argc) s.hud_size = std::clamp(std::stoi(argv[++i]), 50, 100); // enhancement
+        else if (a == "--screen-display" && i + 1 < argc) s.screen_display = mhf::psp::parse_screen_display(argv[++i]).value_or(mhf::psp::ScreenDisplay::all);
         else if (a == "--widescreen") s.widescreen = true; // enhancement, off by default
         else if (a == "--projected-shadows") s.projected_shadows = true; // enhancement, off by default
         else if (a == "--no-projected-shadows") s.projected_shadows = false; // after the saved settings: a test without them
@@ -3625,6 +3637,12 @@ GameSetup parse_args(int argc, char **argv) {
         else if (a == "--controls-file" && i + 1 < argc) s.controls_file = argv[++i];
         else if (a == "--online-menu") s.online_menu = true;
         else if (a == "--texture-pack" && i + 1 < argc) s.texture_pack = argv[++i];
+        else if (a == "--other-texture-pack" && i + 1 < argc) s.other_texture_pack = argv[++i];
+        else if (a == "--texture-pack-names" && i + 2 < argc) s.texture_pack_names[0] = argv[i + 1], s.texture_pack_names[1] = argv[i + 2], i += 2;
+        else if (a == "--use-other-texture-pack") s.other_texture_pack_used = true;
+        else if (a == "--texture-pack-off") s.texture_pack_on = false;
+        else if (a == "--texture-pack-on") s.texture_pack_on = true; // after the saved settings
+        else if (a == "--graphics-presets") s.graphics_presets = true; // off by default
         else if (a == "--pack-mipmaps") s.pack_mipmaps = true;
         else if (a == "--anisotropy" && i + 1 < argc) s.anisotropy = std::clamp(std::stoi(argv[++i]), 1, 16);
         else if (a == "--friends-file" && i + 1 < argc) s.friends_file = argv[++i];
@@ -4005,11 +4023,11 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
         if (region::mh_gathering_hud_file && region::mh_gathering_items_file) {
             const std::filesystem::path &disc_image = setup.options.disc_image;
             std::unique_ptr<mhf::psp::textures::Pack> pack;
-            if (!setup.texture_pack.empty()) {
+            if (const std::string &used = setup.other_texture_pack_used ? setup.other_texture_pack : setup.texture_pack; !used.empty()) {
                 const auto game_id = disc_product_code(disc_image);
-                const auto folder = mhf::psp::textures::Pack::locate(setup.texture_pack, game_id);
+                const auto folder = mhf::psp::textures::Pack::locate(used, game_id);
                 std::string error;
-                pack = mhf::psp::textures::Pack::open(folder.empty() ? std::filesystem::path(setup.texture_pack) : folder, game_id, error);
+                pack = mhf::psp::textures::Pack::open(folder.empty() ? std::filesystem::path(used) : folder, game_id, error);
             }
             if (auto art = mhf::mhfu::load_game_gathering_art(disc_image, setup.exe,
                     *region::mh_gathering_hud_file, *region::mh_gathering_items_file, pack.get(), &gathering_pack_atlases)) {
@@ -4202,7 +4220,12 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
         }
         if (!setup.texture_pack.empty()) {
             frontend.set_texture_pack(setup.texture_pack, disc_product_code(options.disc_image), setup.pack_mipmaps, setup.anisotropy);
+            if (!setup.other_texture_pack.empty())
+                frontend.set_other_texture_pack(setup.other_texture_pack, setup.texture_pack_names[0], setup.texture_pack_names[1], setup.other_texture_pack_used);
         }
+        frontend.set_texture_pack_on(setup.texture_pack_on);
+        // Not with the game's logic at another rate, which has no in-between pictures: the frame rate is not the menu's then.
+        if (setup.graphics_presets && setup.logic_fps == 30) frontend.offer_graphics_presets(mhf::mhfu::graphics_presets(), setup.render_scale);
         frontend.set_shadow_textures({std::begin(kShadowAirTextures), std::end(kShadowAirTextures)},
                                      {std::begin(kShadowSolidTextures), std::end(kShadowSolidTextures)},
                                      {}); // caves go by the zones below
@@ -4212,6 +4235,8 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
         frontend.set_shadow_zones({std::begin(kShadowZoneNames), std::end(kShadowZoneNames)}, shadow_zone_textures());
         frontend.set_backdrops({std::begin(mhf::mhfu::kWideBackdrops), std::end(mhf::mhfu::kWideBackdrops)});
         frontend.set_hud(setup.hud_size);
+        frontend.set_screen_display(setup.screen_display);
+        frontend.set_display_signs({std::begin(kDisplaySignTextures), std::end(kDisplaySignTextures)});
         frontend.set_widescreen(setup.widescreen);
         frontend.set_smaa(setup.smaa);
         frontend.set_fps_counter(setup.fps_counter);
@@ -4394,6 +4419,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
         // Widescreen: the shape the frontend works out from the window reaches the game's camera at every poll.
         extra = [rt = &runtime, fe = &frontend, previous = std::move(extra)]() {
             fe->set_widest(widest_here(*rt));
+            if (const int d = g_live_display; d >= 0) fe->set_screen_display(static_cast<mhf::psp::ScreenDisplay>(d));
             keep_camera_aspect(*rt, fe->game_aspect());
             if (previous) previous();
         };

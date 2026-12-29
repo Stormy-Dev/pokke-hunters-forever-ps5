@@ -16,6 +16,7 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
 #define STBI_NO_STDIO
 #include "stb_image.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -28,6 +29,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr std::uint32_t kMaxSide = 8192;
+constexpr char kAlphaMark[5] = "MHFA";
 
 bool decode_ktx2(const std::vector<std::uint8_t> &data, Image &image, std::string &error, bool astc) {
     static std::once_flag once;
@@ -80,18 +82,39 @@ bool decode_png(const std::vector<std::uint8_t> &data, Image &image, std::string
     int w = 0, h = 0, channels = 0;
     if (!stbi_info_from_memory(data.data(), static_cast<int>(data.size()), &w, &h, &channels) || w <= 0 || h <= 0 ||
         w > static_cast<int>(kMaxSide) || h > static_cast<int>(kMaxSide)) {
-        error = "not a PNG image of a usable size";
+        error = "not an image of a usable size";
         return false;
     }
     stbi_uc *pixels = stbi_load_from_memory(data.data(), static_cast<int>(data.size()), &w, &h, &channels, 4);
     if (pixels == nullptr) {
-        error = std::string("PNG: ") + stbi_failure_reason();
+        error = std::string("PNG or JPEG: ") + stbi_failure_reason();
         return false;
     }
     image.width = static_cast<std::uint32_t>(w);
     image.height = static_cast<std::uint32_t>(h);
     image.levels.assign(1, std::vector<std::uint8_t>(pixels, pixels + std::size_t(w) * h * 4u));
     stbi_image_free(pixels);
+    return true;
+}
+
+// encode_jpeg's: the alpha after the colours, if there is any.
+bool decode_jpeg(const std::vector<std::uint8_t> &data, Image &image, std::string &error) {
+    if (!decode_png(data, image, error)) return false; // stb_image tells the two apart
+    const std::size_t size = data.size();
+    if (size < 8 || std::memcmp(&data[size - 4], kAlphaMark, 4) != 0) return true;
+    std::uint32_t bytes = 0;
+    for (std::size_t i = 0; i < 4; ++i) bytes |= static_cast<std::uint32_t>(data[size - 8 + i]) << (8 * i);
+    int w = 0, h = 0, channels = 0;
+    stbi_uc *alpha = nullptr;
+    if (bytes <= size - 8 && stbi_info_from_memory(&data[size - 8 - bytes], static_cast<int>(bytes), &w, &h, &channels) != 0 && static_cast<std::uint32_t>(w) == image.width &&
+        static_cast<std::uint32_t>(h) == image.height)
+        alpha = stbi_load_from_memory(&data[size - 8 - bytes], static_cast<int>(bytes), &w, &h, &channels, 1);
+    if (alpha == nullptr) {
+        error = "JPEG: its alpha cannot be read";
+        return false;
+    }
+    for (std::size_t i = 0; i < image.levels[0].size() / 4; ++i) image.levels[0][i * 4 + 3] = alpha[i];
+    stbi_image_free(alpha);
     return true;
 }
 
@@ -105,8 +128,8 @@ std::string lower_extension(const fs::path &path) {
 
 bool decode_image(const fs::path &path, Image &image, std::string &error, bool astc) {
     const std::string ext = lower_extension(path);
-    if (ext != ".ktx2" && ext != ".png") {
-        error = ext.empty() ? "an image without a type" : ext.substr(1) + " images are not supported (PNG and KTX2 are)";
+    if (ext != ".ktx2" && ext != ".png" && ext != ".jpg") {
+        error = ext.empty() ? "an image without a type" : ext.substr(1) + " images are not supported (PNG, JPEG and KTX2 are)";
         return false;
     }
     std::vector<std::uint8_t> data;
@@ -116,7 +139,8 @@ bool decode_image(const fs::path &path, Image &image, std::string &error, bool a
     static constexpr std::uint8_t kPng[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
     if (data.size() >= sizeof kKtx2 && std::memcmp(data.data(), kKtx2, sizeof kKtx2) == 0) return decode_ktx2(data, image, error, astc);
     if (data.size() >= sizeof kPng && std::memcmp(data.data(), kPng, sizeof kPng) == 0) return decode_png(data, image, error);
-    error = "neither a PNG nor a KTX2 file";
+    if (data.size() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) return decode_jpeg(data, image, error);
+    error = "neither a PNG nor a JPEG nor a KTX2 file";
     return false;
 }
 
@@ -192,6 +216,30 @@ std::vector<std::uint8_t> encode_png(std::uint32_t width, std::uint32_t height, 
     if (stbi_write_png_to_func(sink, &out, static_cast<int>(width), static_cast<int>(height), 4, rgba,
                                static_cast<int>(width * 4u)) == 0)
         out.clear();
+    return out;
+}
+
+std::vector<std::uint8_t> encode_jpeg(std::uint32_t width, std::uint32_t height, const std::uint32_t *rgba, int quality) {
+    std::vector<std::uint8_t> out;
+    if (width == 0 || height == 0 || rgba == nullptr) return out;
+    const auto sink = [](void *context, void *data, int size) {
+        auto &bytes = *static_cast<std::vector<std::uint8_t> *>(context);
+        bytes.insert(bytes.end(), static_cast<const std::uint8_t *>(data), static_cast<const std::uint8_t *>(data) + size);
+    };
+    const int w = static_cast<int>(width), h = static_cast<int>(height);
+    if (stbi_write_jpg_to_func(sink, &out, w, h, 4, rgba, quality) == 0) return {};
+    std::vector<std::uint8_t> alpha(std::size_t{width} * height);
+    bool solid = true;
+    for (std::size_t i = 0; i < alpha.size(); ++i) {
+        alpha[i] = static_cast<std::uint8_t>(rgba[i] >> 24);
+        solid = solid && alpha[i] == 255;
+    }
+    if (solid) return out;
+    const std::size_t colours = out.size();
+    if (stbi_write_png_to_func(sink, &out, w, h, 1, alpha.data(), w) == 0) return {};
+    const std::size_t bytes = out.size() - colours;
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::uint8_t>(bytes >> (8 * i)));
+    out.insert(out.end(), kAlphaMark, kAlphaMark + 4);
     return out;
 }
 

@@ -6,6 +6,8 @@
 
 #include "check.hpp"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -103,6 +105,70 @@ void press(Runtime &rt, FakeIO &io, bool host::GamepadState::*button) {
     poll_a_while(rt);
 }
 
+// "Screen display" in the Video tab: offered by a game that knows its display, one for all players, and only what may last is kept.
+void check_screen_display() {
+    namespace fs = std::filesystem;
+    const fs::path file = fs::temp_directory_path() / ("mhf_test_display_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto saved = [&file] {
+        std::ifstream in(file);
+        std::string kept;
+        for (std::string line; std::getline(in, line);) {
+            if (line.starts_with("option.screenDisplay=")) kept = line.substr(line.find('=') + 1);
+        }
+        return kept;
+    };
+    FakeIO io, io_b;
+    Session session(io), other(io_b);
+    open_software(session);
+    other.live.screen_display = session.live.screen_display; // as the shell makes a split screen's sessions
+    session.controls_file = file;
+    Runtime rt(options());
+    session.attach(rt, {});
+    poll_a_while(rt);
+    session.gpu_state = 1; // the renderers that can do it
+    const auto open_video = [&] { // the menu opens where it was left
+        const auto video = [&session] {
+            const overlay::ControlsPage *page = session.menu.view().page();
+            return page != nullptr && std::any_of(page->rows.begin(), page->rows.end(), [](const auto &r) { return r.label == "HUD scale" || r.label == "Internal resolution"; });
+        };
+        press(rt, io, &host::GamepadState::guide);
+        for (int i = 0; i < 10 && !video(); ++i) press(rt, io, &host::GamepadState::right_shoulder);
+        MHF_CHECK(video());
+    };
+    const auto row = [&session]() -> const overlay::ControlsPage::Row * {
+        const overlay::ControlsPage *page = session.menu.view().page();
+        if (page == nullptr) return nullptr;
+        for (const auto &r : page->rows) {
+            if (r.label == "Screen display") return &r;
+        }
+        return nullptr;
+    };
+    open_video();
+    MHF_CHECK(session.menu_open && row() == nullptr); // not offered
+    press(rt, io, &host::GamepadState::guide);
+    session.screen_display_offered = true;
+    open_video();
+    MHF_CHECK(row() != nullptr);
+    if (row() == nullptr) return;
+    MHF_CHECK(row()->value == 0 && row()->options == (std::vector<std::string>{"All", "No names", "Names only", "Off"}));
+    press(rt, io, &host::GamepadState::right); // into the rows
+    for (int i = 0; i < 30 && session.menu.view().page_id != row()->id; ++i) press(rt, io, &host::GamepadState::down);
+    MHF_CHECK(session.menu.view().page_id == row()->id);
+    const std::array<const char *, 4> kept{"all", "no-names", "all", "all"};
+    for (const int step : {1, 2, 3, 0}) {
+        for (int i = 0; i < 8 && session.menu.view().page_value != step; ++i) {
+            press(rt, io, session.menu.view().page_value > step ? &host::GamepadState::left : &host::GamepadState::right);
+        }
+        press(rt, io, &host::GamepadState::south);
+        MHF_CHECK(session.live.screen_display->load() == static_cast<psp::ScreenDisplay>(step));
+        MHF_CHECK(other.live.screen_display->load() == static_cast<psp::ScreenDisplay>(step));
+        MHF_CHECK(session.menu_open && row() != nullptr && row()->value == step);
+        MHF_CHECK(saved() == kept[static_cast<std::size_t>(step)]);
+    }
+    std::error_code ec;
+    fs::remove(file, ec);
+}
+
 // What is changed in the menu is written to the controls file at once, and a full disk leaves the file as it was.
 void check_settings_saved() {
     namespace fs = std::filesystem;
@@ -151,10 +217,180 @@ void check_settings_saved() {
     fs::remove(file, ec);
 }
 
+// Picks option `value` of the open page's row `row` with the controller, as a player does: to the row, along it, Cross.
+void pick(Runtime &rt, FakeIO &io, Session &session, std::size_t row, int value) {
+    const auto view = [&session]() -> const overlay::MenuView & { return session.menu.view(); };
+    if (view().tabs_focused) press(rt, io, &host::GamepadState::right);
+    const auto at_row = [&] {
+        const auto &rows = view().page()->rows;
+        return static_cast<std::size_t>(std::find_if(rows.begin(), rows.end(), [&](const auto &r) { return r.id == view().page_id; }) - rows.begin());
+    };
+    for (int i = 0; i < 20 && at_row() != row; ++i) press(rt, io, at_row() > row ? &host::GamepadState::up : &host::GamepadState::down);
+    for (int i = 0; i < 20 && view().page_value != value; ++i) {
+        press(rt, io, view().page_value > value ? &host::GamepadState::left : &host::GamepadState::right);
+    }
+    MHF_CHECK(at_row() == row && view().page_value == value);
+    press(rt, io, &host::GamepadState::south);
+}
+
+// The graphics presets (Frontend::offer_graphics_presets): the Video tab's first row sets everything a preset says and nothing
+// else, any single change makes it "Custom", and the controls file keeps what brings the same preset back at the next start.
+void check_graphics_presets() {
+    namespace fs = std::filesystem;
+    using Preset = psp::Frontend::GraphicsPreset;
+    const fs::path file = fs::temp_directory_path() / ("mhf_test_presets_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto text = [&file] {
+        std::ifstream in(file);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const auto saved = [&text](const std::string &line) { return ("\n" + text()).find("\n" + line + "\n") != std::string::npos; };
+    Preset modern, original;
+    modern.name = "Modern";
+    modern.scale = 8;
+    modern.fps = 120;
+    modern.widescreen = modern.smaa = modern.fire = modern.texture_pack = modern.shadows = true;
+    modern.game_options = {{"distance", 400}};
+    original.name = "Original";
+    original.scale = 1;
+    original.game_options = {{"distance", 100}, {"not offered", 3}}; // an option this game does not have does not count
+
+    FakeIO io;
+    Session session(io);
+    open_software(session);
+    session.controls_file = file;
+    // As a new player starts: the modern preset's settings, one by one.
+    session.widescreen_offered = session.widescreen_known = session.shadows_offered = session.shadows_known = true;
+    session.live.widescreen = session.live.smaa = session.live.shadow = session.live.fire = true;
+    session.live.fire_available = session.live.ambient_occlusion_available = true;
+    session.live.shadow_quality = 2;
+    session.live.texture_pack_folder = "a pack";
+    session.live.texture_pack_mipmaps = true;
+    session.live.hud_size = 80;
+    session.render_scale = 8;
+    session.target_fps = 120;
+    int distance = 400, helps = 0;
+    psp::Frontend::GameOption far;
+    far.setting = "distance";
+    far.label = "Distance";
+    far.slider = true;
+    far.value = distance;
+    far.min = 100;
+    far.max = 400;
+    far.changed = [&distance](int v) { distance = v; };
+    psp::Frontend::GameOption help;
+    help.setting = "help";
+    help.label = "Help";
+    help.value = 1;
+    help.changed = [&helps](int) { ++helps; };
+    session.game_options = {far, help};
+    session.graphics_presets = {modern, original};
+    session.chosen_scale = 8;
+    Runtime rt(options());
+    session.attach(rt, {});
+    press(rt, io, &host::GamepadState::guide);
+    press(rt, io, &host::GamepadState::right_shoulder); // Game, then Video
+    const auto row = [&session]() -> const overlay::ControlsPage::Row & { return session.menu.view().page()->rows.front(); };
+    const auto shown = [&row] { return row().value >= 0 && row().value < static_cast<int>(row().options.size()) ? row().options[static_cast<std::size_t>(row().value)] : std::string(); };
+    MHF_CHECK(session.menu.view().page() != nullptr && row().label == "Graphics preset");
+    MHF_CHECK(shown() == "Modern" && row().options.size() == 2);
+    MHF_CHECK(session.menu.view().page()->rows[1].detail.find("(recommended)") != std::string::npos); // 8x, the first preset's
+
+    pick(rt, io, session, 0, 1);
+    MHF_CHECK(shown() == "Original");
+    MHF_CHECK(session.live.scale == 1 && session.render_scale == 1 && session.live.fps == 30 && session.target_fps == 30);
+    MHF_CHECK(!session.live.widescreen && !session.live.smaa && !session.live.shadow && !session.live.fire && !session.live.texture_pack);
+    MHF_CHECK(distance == 100 && session.game_options[0].value == 100);
+    MHF_CHECK(helps == 0 && session.game_options[1].value == 1 && session.live.hud_size == 80 && session.music_volume == 100); // not the picture's
+    MHF_CHECK(saved("option.scale=1") && saved("option.fps=30") && saved("option.texturePack=false") && saved("option.smaa=false"));
+    MHF_CHECK(saved("option.widescreen=false") && saved("option.projectedShadows=false") && saved("option.fire=original") && saved("option.distance=100"));
+    MHF_CHECK(saved("option.shadowQuality=2") && saved("option.shadowDarkness=50")); // as they were, for when the shadows are turned on
+    MHF_CHECK(text().find("hud-size") == std::string::npos);
+
+    // One setting of the player's own: "Custom", which stays only while it is so and cannot be chosen.
+    pick(rt, io, session, 1, 1); // the resolution: 2x
+    MHF_CHECK(session.chosen_scale == 2 && saved("option.scale=2"));
+    MHF_CHECK(shown() == "Custom" && row().options.size() == 3);
+    pick(rt, io, session, 0, 2); // "Custom" itself
+    MHF_CHECK(shown() == "Custom" && session.chosen_scale == 2);
+    pick(rt, io, session, 1, 0);
+    MHF_CHECK(shown() == "Original" && row().options.size() == 2);
+    pick(rt, io, session, 2, 1); // the frame rate: 60
+    MHF_CHECK(session.target_fps == 60 && saved("option.fps=60") && shown() == "Custom");
+
+    // Split screen: no more is drawn than the player's part of the window shows, and it is the preset all the same.
+    session.live.view_scale = 4;
+    pick(rt, io, session, 0, 0);
+    MHF_CHECK(shown() == "Modern" && session.render_scale == 4 && session.live.scale == 4 && session.live.scale_most == 8);
+    MHF_CHECK(session.live.shadow && session.live.shadow_whole_map && session.live.ambient_occlusion && session.live.texture_pack && distance == 400);
+    MHF_CHECK(saved("option.scale=8") && saved("option.fps=120") && saved("option.texturePack=true") && saved("option.projectedShadows=true"));
+
+    // What is off or not there does not count; what shows does.
+    const auto again = [&] { // the menu closed and opened: made again from the settings
+        press(rt, io, &host::GamepadState::guide);
+        MHF_CHECK(!session.menu_open);
+        press(rt, io, &host::GamepadState::guide);
+        MHF_CHECK(session.menu_open);
+        for (int i = 0; i < 8 && (session.menu.view().page() == nullptr || row().label != "Graphics preset"); ++i) press(rt, io, &host::GamepadState::right_shoulder);
+        return shown();
+    };
+    session.live.shadow_strength = 1.0f;
+    MHF_CHECK(again() == "Custom");
+    session.live.shadow_strength = 0.5f;
+    session.live.texture_pack = false;
+    MHF_CHECK(again() == "Custom");
+
+    // Two packs: the switch is a choice, and which one it was is kept while they are off.
+    session.live.other_texture_pack_folder = "another";
+    session.live.texture_pack_names[0] = "AI sharpened";
+    session.live.texture_pack_names[1] = "Texture pack";
+    again();
+    // They have a tab of their own.
+    const auto on_packs = [&] { return session.menu.view().page() != nullptr && row().label == "HD textures"; };
+    for (int i = 0; i < 8 && !on_packs(); ++i) press(rt, io, &host::GamepadState::right_shoulder);
+    MHF_CHECK(on_packs());
+    const auto rows = session.menu.view().page()->rows;
+    const auto packs = static_cast<std::size_t>(std::ranges::find(rows, std::string("HD textures"), &overlay::ControlsPage::Row::label) - rows.begin());
+    MHF_CHECK(packs < rows.size() && rows[packs].options.size() == 3 && rows[packs].value == 0);
+    pick(rt, io, session, packs, 2);
+    MHF_CHECK(session.live.texture_pack && session.live.other_texture_pack && saved("option.texturePack=true") && saved("option.texturePackUsed=Texture pack"));
+    pick(rt, io, session, packs, 0);
+    MHF_CHECK(!session.live.texture_pack && session.live.other_texture_pack && saved("option.texturePack=false") && saved("option.texturePackUsed=Texture pack"));
+    pick(rt, io, session, packs, 1);
+    MHF_CHECK(session.live.texture_pack && !session.live.other_texture_pack && saved("option.texturePackUsed=AI sharpened"));
+    session.live.other_texture_pack_folder.clear();
+    session.live.texture_pack_folder.clear(); // no pack chosen
+    MHF_CHECK(again() == "Modern");
+    std::error_code ec;
+    fs::remove(file, ec);
+}
+
+// Without presets (every program that does not ask for them) the menu and the file are as they were.
+void check_no_graphics_presets() {
+    namespace fs = std::filesystem;
+    const fs::path file = fs::temp_directory_path() / ("mhf_test_no_presets_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    FakeIO io;
+    Session session(io);
+    open_software(session);
+    session.controls_file = file;
+    Runtime rt(options());
+    session.attach(rt, {});
+    press(rt, io, &host::GamepadState::guide);
+    press(rt, io, &host::GamepadState::right_shoulder);
+    const auto &rows = session.menu.view().page()->rows;
+    MHF_CHECK(rows.front().label == "Internal resolution" && rows.front().detail.find("(recommended)") != std::string::npos); // 4x
+    pick(rt, io, session, 0, 4);
+    MHF_CHECK(session.render_scale == 5 && session.live.scale_most == 0 && !fs::exists(file)); // a resolution is not kept
+    std::error_code ec;
+    fs::remove(file, ec);
+}
+
 } // namespace
 
 int main() {
+    check_screen_display();
     check_settings_saved();
+    check_graphics_presets();
+    check_no_graphics_presets();
     // One session: picture, sound and the menu through its SessionIO only.
     {
         FakeIO io;

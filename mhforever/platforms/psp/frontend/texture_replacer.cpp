@@ -29,7 +29,7 @@ TextureFacts texture_facts(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, 
     return f;
 }
 
-Replacer::Replacer(const std::string &pack_folder, const std::string &game_id, const std::string &builtin_folder) {
+Replacer::Replacer(const std::string &pack_folder, const std::string &game_id, const std::string &builtin_folder, const std::string &other_folder) {
     log_ = std::getenv("MHF_TEXTURE_LOG") != nullptr || std::getenv("MHF_TEXTURE_DEBUG") != nullptr; // the latter: PR #39's name
 #if defined(MHF_GLES)
     budget_ = std::size_t(384) << 20; // a phone's graphics card has no memory of its own
@@ -44,18 +44,22 @@ Replacer::Replacer(const std::string &pack_folder, const std::string &game_id, c
         std::error_code ec;
         std::filesystem::create_directories(dump_folder_, ec);
     }
-    if (!folder.empty()) {
+    const auto open = [&game_id](const std::string &where) -> std::unique_ptr<Pack> {
+        if (where.empty()) return nullptr;
         std::string error;
-        const std::filesystem::path chosen = from_utf8(folder);
-        std::filesystem::path located = Pack::locate(chosen, game_id);
-        pack_ = Pack::open(located.empty() ? chosen : located, game_id, error);
-        if (!pack_) {
+        const std::filesystem::path chosen = from_utf8(where);
+        const std::filesystem::path located = Pack::locate(chosen, game_id);
+        auto pack = Pack::open(located.empty() ? chosen : located, game_id, error);
+        if (!pack) {
             std::fprintf(stderr, "[textures] no texture pack: %s\n", error.c_str());
         } else {
-            std::fprintf(stderr, "[textures] texture pack: %zu textures from %s\n", pack_->size(), utf8(pack_->ini()).c_str());
-            for (const std::string &w : pack_->warnings()) std::fprintf(stderr, "[textures] %s\n", w.c_str());
+            std::fprintf(stderr, "[textures] texture pack: %zu textures from %s\n", pack->size(), utf8(pack->ini()).c_str());
+            for (const std::string &w : pack->warnings()) std::fprintf(stderr, "[textures] %s\n", w.c_str());
         }
-    }
+        return pack;
+    };
+    pack_ = open(folder);
+    other_ = open(other_folder);
     if (!builtin_folder.empty()) {
         std::error_code ec;
         const std::filesystem::path builtin = from_utf8(builtin_folder);
@@ -63,13 +67,13 @@ Replacer::Replacer(const std::string &pack_folder, const std::string &game_id, c
         if (std::filesystem::exists(builtin / "textures.ini", ec)) builtin_ = Pack::open(builtin, {}, error);
         if (builtin_) std::fprintf(stderr, "[textures] built-in textures: %zu from %s\n", builtin_->size(), utf8(builtin).c_str());
     }
-    if (pack_ || builtin_) {
+    if (pack_ || other_ || builtin_) {
         const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
         loader_ = std::make_unique<Loader>(std::clamp(cores / 3u, 1u, 3u), std::min(std::size_t(512) << 20, budget_ / 2u));
     }
     // Dumps take their keys from the pack's options when there is a pack (so edited images fit in it), else from a
     // new pack's: the quick hash, as PPSSPP writes them.
-    if (!dump_folder_.empty() && !pack_) {
+    if (!dump_folder_.empty() && !pack_ && !other_) {
         std::error_code ec;
         const std::filesystem::path ini = dump_folder_ / "textures.ini";
         if (!std::filesystem::exists(ini, ec)) {
@@ -91,13 +95,14 @@ void Replacer::look_up(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, std:
     const auto memory = [&ge](std::uint32_t address, std::uint32_t size) { return ge.guest_bytes(address, size); };
     const Pack *from = nullptr;
     Match m;
-    if (pack_on && pack_) {
-        m = pack_->match(texture_facts(ge, info, max_seen_v), memory, key);
+    const Pack *chosen = pack_on ? pack() : nullptr;
+    if (chosen != nullptr) {
+        m = chosen->match(texture_facts(ge, info, max_seen_v), memory, key);
         if (m.covered_width != 0) {
             covered_w = m.covered_width;
             covered_h = m.covered_height;
         }
-        from = pack_.get();
+        from = chosen;
     }
     // The textures MHForever ships, for one the player's pack leaves to the game. Their images are named apart from
     // the pack's, which may use the same file names.
@@ -126,13 +131,13 @@ void Replacer::look_up(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, std:
     // A [hashranges] image covers only part of the texture: coordinates reach past it in the same proportion.
     out.uv_scale[0] = static_cast<float>(info.width) / static_cast<float>(std::max(1u, covered_w));
     out.uv_scale[1] = static_cast<float>(info.height) / static_cast<float>(std::max(1u, covered_h));
-    out.image = (from == builtin_.get() ? kBuiltinImage : std::string()) + m.entry->image_id();
+    out.image = std::string(from == builtin_.get() ? kBuiltinImage : from == other_.get() ? kOtherImage : "") + m.entry->image_id();
     for (const auto &[level, name] : m.entry->levels) out.files.push_back(from->path_of(name));
 }
 
 void Replacer::dump(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, const std::uint32_t *pixels) {
     if (dump_folder_.empty()) return;
-    const Pack *keys = pack_ ? pack_.get() : dump_keys_.get();
+    const Pack *keys = pack_ ? pack_.get() : other_ ? other_.get() : dump_keys_.get();
     if (keys == nullptr) return;
     Key key;
     std::uint32_t covered_w = 0, covered_h = 0;

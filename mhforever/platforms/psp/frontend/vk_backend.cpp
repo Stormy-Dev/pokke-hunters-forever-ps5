@@ -507,7 +507,7 @@ public:
         if (live == nullptr) own_live_.texture_filter.store(filter);
         replay_.world_scale = live_->world_scale;
         replacer_ = std::make_unique<textures::Replacer>(live_->texture_pack_folder, live_->texture_pack_game,
-                                                         live_->builtin_textures_folder);
+                                                         live_->builtin_textures_folder, live_->other_texture_pack_folder);
         pack_budget_ = replacer_->budget();
         hd_text_ = std::make_unique<HdText>(memory_, live_->builtin_textures_folder, replacer_->log());
         shadow_ = std::make_unique<shadow::Planner>(*live_);
@@ -1026,6 +1026,7 @@ private:
     float fps_scale_{};
     bool draw_fps(VkExtent2D window, vk::PictureTarget::Layer &layer);
     bool upload_picture(Image &image, const std::uint32_t *pixels, std::uint32_t w, std::uint32_t h);
+    bool hidden_{}; // the batch being drawn is a part of the display the player left out (HudLayout::set_display)
     // The sharpness gauge on the game's blade (sharpness_blade.hpp, LiveSettings::sharpness_left), as the OpenGL renderer
     // draws it: the blade's columns as last measured in its texture, and whether its pieces are being drawn.
     void sharpness_overlay(const HudLayout::Box &box, const Setup &placed, const std::array<GpuVertex, 6> &sprite);
@@ -2299,6 +2300,11 @@ VkImageView VulkanBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
     tex_zone_ = -1;
     tex_fire_ = fire::Kind::None;
     seen_v_ = nullptr;
+    // The player chose the other pack, as below.
+    if (replacer_->use_other(live_->other_texture_pack.load(std::memory_order_relaxed)) && pack_on_) {
+        drop_textures();
+        replacer_->loader()->clear();
+    }
     // The player turned the pack on or off: every texture is uploaded again, as the game's or as the pack's.
     if (const bool want = replacer_->pack() != nullptr && live_->texture_pack.load(std::memory_order_relaxed); want != pack_on_) {
         pack_on_ = want;
@@ -2366,7 +2372,7 @@ VkImageView VulkanBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
         // does a pack's key (it can go by the rest of the palette's memory too).
         const std::uint64_t hash = (palette != 0 && !pack_on_) || !indexed ? ge.texel_checksum() : ge.texture_hash();
         // The projected shadows' lists go by the hash the OpenGL renderer keys its textures by.
-        if (live_->shadow.load(std::memory_order_relaxed)) {
+        if (live_->shadow.load(std::memory_order_relaxed) || !shows_display(hud_.display())) { // or the display's signs
             const std::uint64_t shadow_hash = (palette != 0 && !pack_on_) || !indexed ? ge.texture_hash() : hash;
             if (shadow_hash != t.shadow_hash) t.holes = -1.0f; // the content changed: counted again below
             t.shadow_hash = shadow_hash;
@@ -3311,6 +3317,14 @@ void VulkanBackend::lead_fire(const fire::Shown &shown, float t, GpuVertex *vert
 
 void VulkanBackend::draw_batch() {
     if (batch_.empty() && raw_batch_.empty()) return;
+    if (!shows_display(hud_.display()) && !setup_.through && setup_.tex_hash != 0 &&
+        std::ranges::find(live_->display_signs, setup_.tex_hash) != live_->display_signs.end()) {
+        batch_.clear(); // a sign of the display the player left out: neither drawn nor kept for the in-between pictures
+        batch_origins_.clear();
+        raw_batch_.clear();
+        raw_complete_ = true;
+        return;
+    }
     setup_.layer = batch_layer_;
     setup_.moving = shadow_->moving(batch_layer_, setup_.tex_hash, setup_.through, frame_);
     const Setup *setup = &setup_; // the batch's state: setup_, or placed_ when it was placed
@@ -3321,7 +3335,9 @@ void VulkanBackend::draw_batch() {
         // (Portable 3rd draws it before the clock, in the layer known from the last flip.)
         if (is_sharpness_blade(box) || is_third_sharpness_blade(box)) blade = box;
     }
+    hidden_ = false;
     if (!batch_.empty() && setup_.target != nullptr && !sharpness_pass_) setup = &place_batch();
+    if (hidden_) blade.reset(); // the display's setting leaves the gauge out
     if (blade && !(is_sharpness_blade(*blade) ? hud_.in_quest_hud(batch_layer_) : hud_.in_third_quest_hud(batch_layer_))) blade.reset();
     std::array<GpuVertex, 6> blade_sprite;
     Setup blade_setup;
@@ -3521,6 +3537,10 @@ const VulkanBackend::Setup &VulkanBackend::place_batch() {
         batch.blend = key_reg(setup_.key, kAlphaBlendEnable);
         const HudLayout::Placement p =
             hud_.place_2d(std::span<GpuVertex>(batch_), batch, live_->hud_size.load(std::memory_order_relaxed));
+        if (p.hidden) {
+            hidden_ = true;
+            return setup_;
+        }
         if (!p.resized()) return setup_;
         placed_ = setup_;
         if (setup_.textured) {
@@ -4360,7 +4380,7 @@ void VulkanBackend::show(const Image *picture, float uv_max_x, float uv_max_y, f
         layer.alpha = a * (2.0f - a); // ease out
     }
     if (!live_->fps_counter.load(std::memory_order_relaxed)) fps_.reset();
-    else if (!menu && draw_fps(target_->extent(), layers[count])) ++count;
+    else if (!menu && shows_display(live_->screen_display->load(std::memory_order_relaxed)) && draw_fps(target_->extent(), layers[count])) ++count;
     const auto submitted = Clock::now();
     target_->record(f.main, index, layers, count);
     submit(false, true, index);
@@ -4390,6 +4410,7 @@ void VulkanBackend::finish_flip() {
     choose_fire();
     // The next flip's (the window or the setting may have changed).
     hud_.set_wide_aspect(live_->wide_aspect.load(std::memory_order_relaxed), live_->view_aspect.load(std::memory_order_relaxed));
+    hud_.set_display(live_->screen_display->load(std::memory_order_relaxed));
     replay_.guard_band = guard_band();
     c_->save_pipeline_cache(false);
     spare_.give_back(tape_);

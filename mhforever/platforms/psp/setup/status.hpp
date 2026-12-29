@@ -24,6 +24,7 @@ namespace mhf::psp::setup {
     X(analyse) \
     X(translate) \
     X(write) \
+    X(sharpen)         /* a texture pack made from the disc's own textures */ \
     X(done)
 
 #define MHF_SETUP_ERRORS(X) \
@@ -41,6 +42,7 @@ namespace mhf::psp::setup {
     X(pack_unreadable)    /* a texture pack that is damaged or gone */ \
     X(pack_archived)      /* reserved: a texture pack in a ZIP is read where it is */ \
     X(pack_unsafe)        /* reserved: such names in an archive are left out */ \
+    X(textures_failed)    /* the graphics processor could not make the disc's textures larger */ \
     X(pack_unsupported)   /* a password, or a compression that is not read */ \
     X(drives_not_visible) /* the console shows this app no drives */ \
     X(search_cut_short)   /* the search's limits ended it before it had looked at everything */ \

@@ -105,5 +105,33 @@ int main() {
         }
     }
     fs::remove(path);
+
+    // A JPEG with its alpha behind it (encode_jpeg): soft colours, a round hole.
+    constexpr std::uint32_t kWide = 48, kHigh = 32;
+    std::vector<std::uint32_t> drawn;
+    for (std::uint32_t y = 0; y < kHigh; ++y) {
+        for (std::uint32_t x = 0; x < kWide; ++x) drawn.push_back((x * 5) | (y * 7) << 8 | 90u << 16 | ((x - 24) * (x - 24) + (y - 16) * (y - 16) < 100 ? x : 255u) << 24);
+    }
+    const fs::path picture = fs::temp_directory_path() / "mhf_test_texture_images.jpg";
+    for (const bool solid : {false, true}) {
+        if (solid) for (std::uint32_t &c : drawn) c |= 0xFF000000u;
+        const Bytes file = encode_jpeg(kWide, kHigh, drawn.data());
+        Image image;
+        MHF_CHECK(!file.empty() && decode(picture, file, file.size(), image) && image.width == kWide && image.height == kHigh && image.levels.size() == 1);
+        bool close = true;
+        for (std::size_t i = 0; i < drawn.size() * 4; ++i) {
+            const int off = std::abs(int{image.levels[0][i]} - static_cast<int>(drawn[i / 4] >> (8 * (i % 4)) & 255u));
+            close = close && off <= (i % 4 == 3 ? 0 : 12);
+        }
+        MHF_CHECK(close);
+        std::uint32_t random = 1;
+        const auto next = [&random](std::size_t below) { return (random = random * 1664525u + 1013904223u) / 65536u % below; };
+        for (int round = 0; round < 600; ++round) { // damaged, mostly at the end, where the alpha's size is
+            Bytes damaged = file;
+            for (std::size_t k = next(4) + 1; k > 0; --k) damaged[next(2) == 0 ? file.size() - 1 - next(12) : 4 + next(file.size() - 4)] = static_cast<std::uint8_t>(next(256));
+            if (decode(picture, damaged, damaged.size() - next(3), image)) MHF_CHECK(image.levels[0].size() == std::size_t{image.width} * image.height * 4);
+        }
+    }
+    fs::remove(picture);
     return mhf::test::finish("test_texture_images");
 }

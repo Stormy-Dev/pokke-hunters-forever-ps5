@@ -751,6 +751,15 @@ the minimap and the item panel, then the clock with the bars and the name plates
 one draw. The layer is known from the last flip until its clock comes, and that text is placed letter by letter. The four
 PSP games take `--hud-size`. In a wide window the pieces go to the edge they hang from, in Portable 3rd too.
 
+**Screen display (2026-12-29)**: the same layers tell what may be left out of the picture (`ScreenDisplay`,
+`screen_display.hpp`; `HudLayout::leaves_out`): *All*, *No names*, *Names only*, *Off*. Names are those over the heads: the letters in a
+quest, the tags with their weapon icons in the village and the halls. The rest of the display is the clock's layer with the
+hunters' plates, the online hall's list of players, the minimap, the item bar, the sight, the door prompt and the
+red arrow over who has something to say, which is a 3D draw known by its texture (`Frontend::set_display_signs`). A piece left out collapses to
+a point instead of its draw being dropped, so what goes by the order of the draws (the shadows, the pairing for the pictures
+in between) is the same at every step. Anything not recognised stays: windows, menus, loading screens and messages. At *All* nothing is looked at. Only Freedom Unite offers it
+(its layers were measured on the US version), with the GPU renderers.
+
 Scaling the menus too was tried and dropped: the game hands over loose 2D draws only, nothing says which belong to one
 panel or which corner a panel hangs from, and every rule that guessed it from positions pulled some menu apart or made
 screens change size back and forth. Doing it well needs the game's own layout code (where each element is anchored).

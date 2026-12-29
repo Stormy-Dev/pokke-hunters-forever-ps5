@@ -42,6 +42,18 @@ public:
     virtual void forget(const std::filesystem::path &) {}
 };
 
+// Makes a texture pack from the disc's own textures. The setup only calls it.
+class SharpTextures {
+public:
+    virtual ~SharpTextures() = default;
+    [[nodiscard]] virtual std::filesystem::path file(const std::filesystem::path &folder) const = 0; // in the game's folder; there only once it is complete
+    [[nodiscard]] virtual int minutes() const = 0;
+    [[nodiscard]] virtual std::uint64_t bytes() const = 0;
+    // On the work's thread, with the step sharpen. Called again after it was stopped it goes on where it was.
+    [[nodiscard]] virtual SetupError make(const std::filesystem::path &image, const std::filesystem::path &executable, const std::filesystem::path &folder,
+                                          const psp::setup::Control &control) = 0;
+};
+
 struct SetupDrives {
     std::vector<psp::setup::Drive> drives;
     bool visible{true}; // false: the console shows this app no drives (ShadowMountPlus is missing or old)
@@ -61,6 +73,7 @@ struct SetupOptions {
     std::function<bool(const std::filesystem::path &, const std::string &)> pack_has_icon;
     // Brings the icon the player wants to the home screen's tile, at the end of run(). True: the original one is on its way, and the screen says so. May be empty.
     std::function<bool(const struct ReadyGame &)> tile;
+    SharpTextures *sharp = nullptr; // may be missing: then they are not offered
     // The disc's part, for tests without one.
     std::function<SetupError(const std::filesystem::path &, psp::setup::PreparedDisc &, const psp::setup::Control &)> prepare = psp::setup::prepare_disc;
 };
@@ -70,6 +83,9 @@ struct ReadyGame {
     std::filesystem::path image, folder, executable;
     bool original_icon{};           // the player wants the game's original icon on the tile, not the app's own; it comes from `textures`
     std::filesystem::path textures; // a folder or a ZIP file; empty: without a pack
+    // Both kinds, when both are there, for the game's menu to choose from: the disc's own sharpened ones and a pack of the player's.
+    std::filesystem::path sharp, pack;
+    bool textures_asked{};          // the player chose `textures` just now: it counts more than what the menu was left at
     bool textures_gone{};           // the chosen pack is not there now (its drive is not connected)
     psp::setup::SetupErrorCode textures_problem = psp::setup::SetupErrorCode::none; // why the player's pack is not used
 };
@@ -106,6 +122,10 @@ private:
     [[nodiscard]] bool new_pack(const std::vector<psp::setup::PackHit> &packs, const std::string &disc) const;
     // Why a pack for this disc cannot be used, when none can be.
     [[nodiscard]] psp::setup::SetupErrorCode pack_problem(const psp::setup::Findings &found, const std::string &disc) const;
+    [[nodiscard]] bool offers_sharp(const std::vector<psp::setup::PackHit> &packs, const std::string &disc) const; // new to this player, who has no pack
+    [[nodiscard]] bool wants_sharp(const std::string &disc) const; // chosen, and not made yet
+    void both_packs(const std::string &disc, const psp::setup::Findings &found, ReadyGame &game) const;
+    [[nodiscard]] Outcome sharpen(SetupModel &model, const Chosen &chosen);
     void take_pack(const std::string &disc, const psp::setup::Findings &found, ReadyGame &game);
     [[nodiscard]] Outcome choose_disc(SetupModel &model, const psp::setup::Findings &found, bool choose, Chosen &chosen);
     [[nodiscard]] Outcome choose_pack(SetupModel &model, const psp::setup::Findings &found, bool choose, const std::string &disc);
@@ -127,6 +147,8 @@ private:
     SetupDrives drives_;
     std::set<std::filesystem::path> declined_, bad_; // of this run: not to be copied, and not the disc's
     bool asked_disc_{}, asked_pack_{}, asked_icon_{};
+    bool sharpen_named_{}; // it is one of the steps on the screen already
+    SetupErrorCode sharp_problem_ = SetupErrorCode::none; // why the disc's own textures were not sharpened
     std::string last_seen_;
 };
 

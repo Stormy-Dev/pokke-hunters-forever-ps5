@@ -25,13 +25,16 @@ struct SetupQuestion {
     enum class Kind : std::uint8_t {
         disc,     // `names`: disc numbers ("ULUS10391"); the answer is the place in it
         usb_copy, // the game is played only from the console: `bytes` it needs there; 0 copy, 1 not now
-        textures, // `names`: the packs; the answer is the place in it, names.size() for none
+        textures, // `names`: the packs; the answer is the place in it, names.size() for none. With `sharp` that one comes first of all
         icon,     // a box to tick, `selected` 1: it is ticked already. The answer: 1 the game's own icon, 0 this app's
         anew      // the game did not start properly, twice: 0 set it up again, 1 start it all the same
     } kind{};
     std::vector<std::string> names{};
     std::uint64_t bytes{};
     int selected{}; // the answer already marked
+    bool sharp{};   // textures: the disc's own, sharpened here, are to be had too; `bytes` and `minutes` it takes
+    int minutes{};
+    std::string folder{}; // where a pack of the player's own goes
 };
 
 // What is drawn. All texts are in the player's language.
@@ -104,6 +107,9 @@ public:
     // The player has closed the app or stopped the work. The work ends soon after it sees this.
     [[nodiscard]] const std::atomic<bool> &stopped() const { return stopped_; }
 
+    // The same for the step that sharpens the textures: also when the player rather plays now.
+    [[nodiscard]] const std::atomic<bool> &sharpening_stopped() const { return sharpening_stopped_; }
+
     // ---- for the screen ----
     void press(SetupButton button);
     [[nodiscard]] SetupView view() const;
@@ -126,13 +132,14 @@ private:
     void set(State state); // with the mutex held
     void measure(int what, std::uint64_t done, std::uint64_t total);
     [[nodiscard]] int option_count() const;
+    [[nodiscard]] bool sharpening() const;
     [[nodiscard]] bool can_stop() const; // cancelling loses work, so it asks first
     [[nodiscard]] std::string time_left(bool whole) const;
     void show_question(SetupView &view) const;
 
     const SetupLanguage language_;
     const Clock clock_;
-    std::atomic<bool> stopped_{false};
+    std::atomic<bool> stopped_{false}, sharpening_stopped_{false};
     mutable std::mutex mutex_;
     std::condition_variable answered_;
     State state_{State::searching};

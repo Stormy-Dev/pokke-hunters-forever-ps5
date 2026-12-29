@@ -116,6 +116,14 @@ int fit_scale(int width, int height, int most) {
     return std::clamp(static_cast<int>(std::ceil(fit - 1e-6)), 1, std::max(most, 1));
 }
 
+// The same for a session, which is told what its picture needs: at most what its player chose (LiveSettings::scale_most),
+// else `most`.
+int fit_session(LiveSettings &live, int width, int height, int most) {
+    live.view_scale = fit_scale(width, height, 10);
+    const int chosen = live.scale_most;
+    return fit_scale(width, height, chosen > 0 ? chosen : most);
+}
+
 // `view` drawn by `overlay` at the PSP screen's shape in the middle of a width x height picture (as the in-game dialogs
 // are shown), over black when `opaque`, else over nothing (premultiplied).
 std::vector<std::uint32_t> draw_dialog(DialogOverlay &overlay, const DialogView &view, int width, int height, bool opaque,
@@ -215,6 +223,7 @@ Shell::~Shell() = default;
 Session &Shell::add_session(std::unique_ptr<SessionIO> io) {
     ios_.push_back(std::move(io));
     sessions_.push_back(std::make_unique<Session>(*ios_.back()));
+    sessions_.back()->live.screen_display = sessions_.front()->live.screen_display;
     return *sessions_.back();
 }
 
@@ -380,6 +389,7 @@ bool Shell::open_split(int players, const char *title, bool hidden, int scale, i
     for (int k = 0; k < players; ++k) {
         ios_.push_back(std::make_unique<SeatIO>(*split->hub, k));
         sessions_.push_back(std::make_unique<Session>(*ios_.back()));
+        sessions_.back()->live.screen_display = sessions_.front()->live.screen_display;
         sessions_.back()->live.views.store(shown, std::memory_order_relaxed);
     }
     split_ = std::move(split);
@@ -388,7 +398,8 @@ bool Shell::open_split(int players, const char *title, bool hidden, int scale, i
         const vk::ViewTarget *view = split_->seats[static_cast<std::size_t>(k)]->view.get();
         if (view != nullptr) {
             sessions_[static_cast<std::size_t>(k)]->render_scale =
-                fit_scale(static_cast<int>(view->extent().width), static_cast<int>(view->extent().height), render_scale);
+                fit_session(sessions_[static_cast<std::size_t>(k)]->live, static_cast<int>(view->extent().width),
+                            static_cast<int>(view->extent().height), render_scale);
         }
     }
     return true;
@@ -474,7 +485,7 @@ void Shell::relayout_locked(const std::vector<int> &shown) {
                 seat.view = std::move(view);
                 seat.target.set(seat.view.get());
                 // The renderer draws the new size from its next picture on; a game still starting draws at it.
-                sessions_[k]->live.scale.store(fit_scale(w, h, sp.render_scale), std::memory_order_relaxed);
+                sessions_[k]->live.scale.store(fit_session(sessions_[k]->live, w, h, sp.render_scale), std::memory_order_relaxed);
                 if (seat.target.drawn()) {
                     drawn_into.push_back(seat.view.get());
                 } else if (seat.panel) {
@@ -637,6 +648,7 @@ void Shell::renew_session(int k) {
     fresh->render_scale = old->render_scale;
     fresh->texture_filter = old->texture_filter;
     fresh->target_fps = old->target_fps;
+    fresh->live.screen_display = old->live.screen_display;
     fresh->live.views.store(old->live.views.load(std::memory_order_relaxed), std::memory_order_relaxed);
     old.reset(); // its dialog worker ends; its game is gone
     old = std::move(fresh);

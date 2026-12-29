@@ -24,6 +24,11 @@ void work_until(SetupModel &m, const Pass &pass, SetupStep last, std::uint64_t p
     }
 }
 
+void sharpen_until(SetupModel &m, const Pass &pass, std::uint64_t percent) {
+    m.begin(false, {SetupStep::check_disc, SetupStep::decrypt, SetupStep::extract, SetupStep::analyse, SetupStep::translate, SetupStep::write, SetupStep::sharpen});
+    for (std::uint64_t i = 0; i <= percent * 10; ++i) m.progress({SetupStep::sharpen, i, 1000, {}}), pass(0.6);
+}
+
 } // namespace
 
 std::vector<SetupPage> setup_pages() {
@@ -44,6 +49,10 @@ std::vector<SetupPage> setup_pages() {
         {"textures-many", [](SetupModel &m, const Pass &) {
              m.ask({Question::textures, {"MHFU HD Project", "Kaneda HD Text", "Textures_ULUS10391_final_version_2_really_final_with_all_the_monsters_and_maps", "UI only", "Village", "Test"}, 0, 3});
          }},
+        {"textures-sharp", [](SetupModel &m, const Pass &) { m.ask({Question::textures, {}, 420'000'000, 0, true, 10, "/data/mhforever/textures"}); }},
+        {"textures-sharp-and-pack", [](SetupModel &m, const Pass &) { m.ask({Question::textures, {"MHFU HD Project"}, 420'000'000, 1, true, 10, "/data/mhforever/textures"}); }},
+        {"sharpening", [](SetupModel &m, const Pass &pass) { sharpen_until(m, pass, 34); }, true},
+        {"stop-sharpening", [](SetupModel &m, const Pass &pass) { sharpen_until(m, pass, 34), m.press(SetupButton::cancel); }, true},
         {"icon", [](SetupModel &m, const Pass &) { m.ask({Question::icon, {}, 0, 0}); }},
         {"icon-ticked", [](SetupModel &m, const Pass &) { m.ask({Question::icon, {}, 0, 1}); }},
         {"set-up-again", [](SetupModel &m, const Pass &) { m.ask({Question::anew, {}, 0, 0}); }},

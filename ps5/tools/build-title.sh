@@ -348,6 +348,7 @@ lic smaa-LICENSE.txt "$MHF_SRC/third_party/smaa/LICENSE.txt"
 if [[ -n "${MHF_MODULE:-}" ]]; then lic la-ps5-LICENSE.txt "$MHF_SRC/third_party/la_ps5/LICENSE"; fi
 lic LiberationSans-LICENSE.txt "$MHF_SRC/third_party/fonts/liberation-sans/LICENSE"
 lic NotoSansJP-LICENSE.txt "$MHF_SRC/third_party/fonts/noto-sans-jp/LICENSE"
+lic PBRify-LICENSE.txt "$ROOT/textures/model/LICENSE"
 # ENet (MIT) keeps its notice in its header only; cityhash (MIT) in its source.
 sed -n '/The MIT License/,/\*\//p' "$MHF_SRC/third_party/aemu_postoffice/ext/enet/enet.h" > "$L/enet-LICENSE.txt"
 sed -n '1,/^$/p' "$MHF_SRC/third_party/cityhash/cityhash.h" > "$L/cityhash-LICENSE.txt"
@@ -378,6 +379,7 @@ What it is built with, each at the commit in the repository's toolchain/THIRD_PA
   PS5_Vulkan                https://github.com/mpereiraesaa/PS5_Vulkan
   PS5 payload SDK, libc     https://github.com/mihawk-99/PS5_PayloadSDK
   title tools, libc.prx     https://github.com/TheUnwelcomed/RUFFLE5
+  texture network (weights) https://github.com/Kim2091/Kim2091-Models, 4x-PBRify_RPLKSRd_V3 by Kim2091 (CC0-1.0)
 END
 ZIP="$BUILD/$ZIP_NAME-$MHF_BUILD_ID.zip"; rm -f "$BUILD/$ZIP_NAME"-*.zip
 (cd "$BUILD/app" && zip -qr "$ZIP" "$TITLE_ID")

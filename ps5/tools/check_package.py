@@ -11,7 +11,8 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 FILES = re.compile(r"(eboot\.bin|tile\.elf|icon\.png|build-id\.txt|licenses/[^/]+|sce_module/libc\.prx|sce_sys/(param\.json|icon0\.png|pic0\.dds)|testdata/fonts/.+)")
 LICENCES = ("LICENSE-GPL-3.0.txt", "SOURCES.txt", "MHForever-THIRD_PARTY.md", "libc-LICENSES.txt", "LLVM-runtime-LICENSE.txt", "Mesa-MIT.txt",
-            "FFmpeg-LICENSE.txt", "FFmpeg-SOURCE.txt", "zlib-LICENSE.txt", "stb-LICENSE.txt", "enet-LICENSE.txt", "cityhash-LICENSE.txt")
+            "FFmpeg-LICENSE.txt", "FFmpeg-SOURCE.txt", "zlib-LICENSE.txt", "stb-LICENSE.txt", "enet-LICENSE.txt", "cityhash-LICENSE.txt",
+            "PBRify-LICENSE.txt")
 FOUND = {
     "home folder": rb"/(Users|home)/[a-z][a-z0-9_-]+/",
     "private address": rb"(?<![\d.])(192\.168|10\.\d{1,3}|172\.(1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}(?![\d.])",

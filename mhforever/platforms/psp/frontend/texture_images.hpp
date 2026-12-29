@@ -41,6 +41,9 @@ bool decode_levels(const std::vector<std::filesystem::path> &files, Image &image
 bool write_png(const std::filesystem::path &path, std::uint32_t width, std::uint32_t height, const std::uint32_t *rgba);
 // The same PNG in memory (empty when it cannot be encoded).
 std::vector<std::uint8_t> encode_png(std::uint32_t width, std::uint32_t height, const std::uint32_t *rgba);
+// The colours as a JPEG, about a sixth of the PNG. When something is see-through a grey PNG of the alpha follows, then its size (4 bytes)
+// and "MHFA": decode_image puts the two together, any other program shows the colours.
+std::vector<std::uint8_t> encode_jpeg(std::uint32_t width, std::uint32_t height, const std::uint32_t *rgba, int quality = 95);
 // A PNG as one byte a texel: its alpha, or its grey when it has none (decoded at that size when it is greyscale).
 bool decode_coverage(const std::filesystem::path &path, std::uint32_t &width, std::uint32_t &height, std::vector<std::uint8_t> &out,
                      std::string &error);

@@ -7,6 +7,7 @@
 #include "mhf/psp/runtime.hpp"
 #include "overlay/guide.hpp"
 #include "overlay/song_panel.hpp"
+#include "screen_display.hpp"
 #include "texture_filter.hpp"
 
 // host/keymap.hpp and host/padmap.hpp are not included here on purpose: the PSP runtime and the homebrew runners include this
@@ -154,6 +155,11 @@ public:
     // 8 or 16) filters them (gl_backend.hpp, LiveSettings). Before attach(). The Video tab of the in-game menu then
     // turns the pack on and off.
     void set_texture_pack(const std::string &folder, const std::string &game_id, bool mipmaps = false, int anisotropy = 16);
+    // Whether the pack is drawn at the start (it is unless said); kept without a pack too, for the one that comes.
+    void set_texture_pack_on(bool on);
+    // A second pack: the menu's switch becomes a choice between none, the first and this one, by these names. `used`: this one at the
+    // start. The controls file keeps the name of the last one drawn (option.texturePackUsed=). After set_texture_pack().
+    void set_other_texture_pack(const std::string &folder, const std::string &first_name, const std::string &name, bool used);
     // How many centimetres one unit of the game's 3D world is (LiveSettings), 1 when not said. Before attach().
     void set_world_scale(float centimetres);
     // What a game knows about its textures, for the projected shadows (LiveSettings). Before attach().
@@ -166,6 +172,10 @@ public:
     // The quest HUD's size in percent, 50..100 (gl_backend.hpp, LiveSettings). The Video tab of the in-game menu
     // changes it while playing.
     void set_hud(int size);
+    // How much of the game's display is drawn (screen_display.hpp), in every player's view: the first player's call counts.
+    // Before attach(); offers the Video tab's "Screen display". For a game whose display HudLayout tells (Freedom Unite).
+    void set_screen_display(ScreenDisplay display);
+    void set_display_signs(std::vector<std::uint64_t> textures); // its signs in the 3D world (LiveSettings::display_signs)
     // Widescreen (gl_backend.hpp, LiveSettings): the 3D fills a window wider than the PSP's screen, 2D keeps its shape.
     // Before attach(); the Video tab turns it on and off while playing.
     void set_widescreen(bool on);
@@ -225,6 +235,22 @@ public:
         std::string unit = "%";           // after a slider's number
     };
     void add_game_option(GameOption option);
+    // Looks to choose from as a whole (an enhancement, for a console whose power is known): the Video tab starts with a
+    // "Graphics preset" row that sets everything a preset says, and shows "Custom" while the settings are none of them. The first
+    // one's resolution is the recommended one. With presets the controls file also keeps the resolution, the frame rate and
+    // the texture pack's switch (option.scale=, option.fps=, option.texturePack=). `scale`: the resolution asked for at the
+    // start. Before attach(). Without a call nothing changes.
+    struct GraphicsPreset {
+        std::string name, detail;
+        int scale = 4, fps = 30;
+        bool widescreen = false, smaa = false, fire = false; // `fire`: the finer ones
+        bool texture_pack = false;                           // with its mipmaps and full anisotropic filtering
+        bool shadows = false;                                // what follows counts only with them
+        bool whole_map = true, ambient_occlusion = true;
+        int shadow_quality = 2, shadow_darkness = 50;
+        std::vector<std::pair<std::string, int>> game_options{}; // GameOption::setting and its value
+    };
+    void offer_graphics_presets(std::vector<GraphicsPreset> presets, int scale);
     void add_enhancement(std::string section, GameOption option);
     // The Gathering Hall's chat over the ad hoc server (docs/08-multiplayer.md): the T key, or the Online tab, writes a
     // message; what the others write shows in the corner. Called again to turn it on and off while playing.

@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# upscale.comp -> upscale_spv.inc (committed, so that a build needs no shader compiler)
+cd "$(dirname "$0")" && glslangValidator -V --target-env vulkan1.2 -x -o upscale_spv.inc upscale.comp

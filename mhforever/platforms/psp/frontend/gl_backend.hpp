@@ -8,6 +8,7 @@
 #include "backdrops.hpp"
 #include "backend.hpp"
 #include "frame_pacing_capture.hpp"
+#include "screen_display.hpp"
 #include "texture_filter.hpp"
 
 #include "psprecomp/guest_memory.hpp"
@@ -56,10 +57,17 @@ struct LiveSettings {
     std::atomic<int> scale{0};
     std::atomic<int> scale_taken{0}; // the drawing thread's answer: the one it draws at now (0: told already)
     std::atomic<int> fps{0};
+    // Split screen, between the menu and the shell: the resolution the player's part of the window needs (0: one player),
+    // and the most the player chose with the graphics presets (0: not offered, the program's --scale counts).
+    std::atomic<int> view_scale{0}, scale_most{0};
     // Texture pack (frontend/texture_pack.hpp): drawn or not while the game runs; and, set before the backend is made,
     // the pack's folder (empty: none, or MHF_TEXTURE_PACK) and the release it is drawn for ("ULES01213").
     std::atomic<bool> texture_pack{true};
     std::string texture_pack_folder, texture_pack_game;
+    // A second pack to choose from (its folder, empty: none), which of the two is drawn, and what the menu calls them.
+    std::string other_texture_pack_folder;
+    std::atomic<bool> other_texture_pack{false};
+    std::string texture_pack_names[2];
     // Where what each area needs of the pack is kept (host/texture_use.hpp), set before the backend is made. Empty: nowhere.
     std::filesystem::path texture_use_folder;
     // The textures MHForever ships (a pack in PPSSPP's format, fonts/hd-text: the HD text by Kaneda), drawn with or
@@ -104,6 +112,12 @@ struct LiveSettings {
     float world_scale{1.0f};
     // HUD size in percent (100: as the game draws it): in quests, the HUD shrinks into the corners it sits in.
     std::atomic<int> hud_size{100};
+    // How much of the game's display is drawn (screen_display.hpp). One for all players of a split screen: the shell makes the
+    // sessions share it.
+    std::shared_ptr<std::atomic<ScreenDisplay>> screen_display = std::make_shared<std::atomic<ScreenDisplay>>(ScreenDisplay::all);
+    // Signs the game draws in 3D that belong to its display (Freedom Unite's red arrow over who has something to say), by their
+    // textures' hashes as the shadows' lists; set before the backend is made. Left out with the display.
+    std::vector<std::uint64_t> display_signs;
     // Widescreen (enhancement, off by default): the game's 3D is drawn at the window's shape and the picture stretched
     // to it, 2D kept in shape (hud_layout.hpp). wide_aspect is that shape (width over height), worked out by the
     // frontend at every poll: 0 while off, with the software renderer or in a window no wider than 480:272.

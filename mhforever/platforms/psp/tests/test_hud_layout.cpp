@@ -11,8 +11,10 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <initializer_list>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -520,6 +522,110 @@ void black_flip() {
     MHF_CHECK(!flip());
 }
 
+// ---- the display's setting (HudLayout::set_display)
+
+// What a flip's pieces are, in the order the game draws them, and which of the four steps show them.
+struct Piece {
+    std::uint32_t layer;
+    std::array<float, 4> box;
+    const char *shown; // a letter a step: A all, n no names, N names only, o off
+    bool textured = true;
+};
+
+bool drawn(const std::vector<V> &v) {
+    const HudLayout::Box b = HudLayout::box_of(std::span<const V>(v));
+    return b.x2 - b.x1 > 0.0f && b.y2 - b.y1 > 0.0f;
+}
+
+// The flip's pieces at every step, at the HUD's full size and at half of it in a wide picture; twice, as a layer is also known from
+// the flip before.
+void check_steps(const std::vector<Piece> &pieces, bool world = true) {
+    constexpr std::array<char, 4> kLetters{'A', 'n', 'N', 'o'};
+    for (std::size_t step = 0; step < kLetters.size(); ++step) {
+        for (const bool wide : {false, true}) {
+            HudLayout hud, plain;
+            for (HudLayout *h : {&hud, &plain}) {
+                h->shown(kScreen);
+                h->set_wide_aspect(wide ? 2.4f : 0.0f);
+            }
+            hud.set_display(static_cast<ScreenDisplay>(step));
+            for (std::uint64_t flip = 0; flip < 2; ++flip) {
+                if (world) {
+                    const auto tree = grid(100, 20, 300, 250);
+                    for (HudLayout *h : {&hud, &plain}) h->note_3d(std::span<const V>(tree), false, false, false);
+                }
+                for (const Piece &piece : pieces) {
+                    HudLayout::Batch2d b;
+                    b.layer = piece.layer;
+                    b.target = kScreen;
+                    b.textured = piece.textured;
+                    auto v = sprite(piece.box[0], piece.box[1], piece.box[2], piece.box[3]), as_ever = v;
+                    const auto p = hud.place_2d(std::span<V>(v), b, wide ? 50 : 100);
+                    plain.place_2d(std::span<V>(as_ever), b, wide ? 50 : 100);
+                    const bool wanted = std::string_view(piece.shown).find(kLetters[step]) != std::string_view::npos;
+                    if (drawn(v) != wanted || p.hidden == wanted) {
+                        std::fprintf(stderr, "step %zu, layer %u, piece at %.0f,%.0f\n", step, piece.layer, piece.box[0], piece.box[1]);
+                    }
+                    MHF_CHECK(drawn(v) == wanted && p.hidden == !wanted);
+                    // What stays is where it always is.
+                    for (std::size_t i = 0; wanted && i < v.size(); ++i) MHF_CHECK(v[i].x == as_ever[i].x && v[i].y == as_ever[i].y);
+                }
+                hud.finish_flip(flip);
+                plain.finish_flip(flip);
+            }
+        }
+    }
+}
+
+void screen_display() {
+    // A quest (as drawn, 2026-12-29): the clock, a bar, the hunter's plate, a comrade's with its health, an effect's sign beside
+    // it, their letters, a name over a head; the minimap and the item panel; then a message's window, two layers on.
+    check_steps({{8, {0, 0, 480, 272}, "AnNo", false}, // the fade
+                 {9, {8, 8, 60, 56}, "An"}, {9, {56, 12, 320, 20}, "An"}, {9, {60, 29, 104, 41}, "An"},
+                 {9, {8, 56, 24, 72}, "An"}, {9, {24, 56, 96, 72}, "An"}, {9, {96, 56, 104, 72}, "An"}, {9, {10, 56, 22, 72}, "An"},
+                 {9, {8, 76, 24, 92}, "An"}, {9, {24, 76, 96, 92}, "An"}, {9, {26, 90, 98, 92}, "An", false}, {9, {104, 76, 116, 92}, "An"},
+                 {9, {26, 58, 34, 72}, "An"}, {9, {34, 78, 42, 92}, "An"}, {9, {300, 100, 308, 114}, "AN"}, {9, {308, 100, 316, 114}, "AN"},
+                 {10, {416, 135, 456, 175}, "An"}, {10, {312, 208, 328, 216}, "An"}, {10, {330, 240, 454, 260}, "An"},
+                 {14, {160, 120, 176, 128}, "AnNo"}, {14, {176, 128, 304, 144}, "AnNo"}, {14, {174, 129, 181, 143}, "AnNo"}});
+    // The start menu in a quest takes the item panel's layer, and its text the next.
+    check_steps({{9, {8, 8, 60, 56}, "An"}, {10, {344, 40, 360, 48}, "AnNo"}, {10, {360, 48, 456, 176}, "AnNo"}, {10, {352, 65, 359, 79}, "AnNo"},
+                 {11, {16, 84, 32, 92}, "AnNo"}, {11, {352, 100, 359, 114}, "AnNo"}});
+    // The sight before the clock: known from the flip before, so not in the first one (checked apart, below).
+    // The online hall: the tags, icons first; a sign over a head; the list of who is there, its names in the lower window.
+    check_steps({{8, {0, 0, 480, 272}, "AnNo", false}, {9, {210, 120, 222, 136}, "AN"}, {9, {309, 85, 321, 101}, "AN"}, {9, {232, 106, 248, 122}, "An"},
+                 {9, {225, 123, 233, 137}, "AN"}, {9, {224, 122, 232, 136}, "AN"},
+                 {11, {368, 0, 384, 8}, "An"}, {11, {384, 8, 456, 24}, "An"}, {11, {376, 8, 396, 24}, "An"}, {11, {368, 32, 384, 40}, "An"},
+                 {11, {376, 56, 464, 57}, "An", false}, {11, {400, 10, 407, 24}, "An"}, {11, {376, 42, 384, 56}, "An"},
+                 {11, {8, 88, 24, 96}, "AnNo"}, {11, {24, 96, 168, 256}, "AnNo"}, {11, {376, 42, 384, 56}, "AnNo"}}); // and then a dialog
+    // The village: what the buttons do at a door, then a dialog in the same layer.
+    check_steps({{9, {210, 131, 222, 147}, "AN"}, {9, {225, 134, 233, 148}, "AN"},
+                 {10, {218, 16, 250, 32}, "An"}, {10, {0, 16, 218, 32}, "An", false}, {10, {16, 16, 32, 32}, "An"}, {10, {190, 32, 222, 48}, "An"},
+                 {10, {0, 32, 190, 48}, "An", false}, {10, {36, 34, 43, 48}, "An"},
+                 {10, {216, 200, 232, 208}, "AnNo"}, {10, {232, 208, 456, 256}, "AnNo"}, {10, {224, 209, 231, 223}, "AnNo"}});
+    // A dialog alone, its letters the size of a tag's; and a menu without the 3D world, whatever it looks like.
+    check_steps({{9, {16, 84, 32, 92}, "AnNo"}, {9, {32, 92, 448, 180}, "AnNo"}, {9, {121, 96, 129, 110}, "AnNo"}});
+    check_steps({{9, {210, 131, 222, 147}, "AnNo"}, {9, {225, 134, 233, 148}, "AnNo"}, {11, {368, 0, 384, 8}, "AnNo"}}, false);
+
+    // Several pieces in one batch: each by itself. And the sight of a bowgun, before the clock, from the second flip on.
+    HudLayout hud;
+    hud.shown(kScreen);
+    hud.set_display(ScreenDisplay::no_names);
+    auto both = sprite(8, 8, 60, 56);
+    for (const V &v : sprite(300, 100, 308, 114)) both.push_back(v);
+    MHF_CHECK(!place(hud, both, kLayer, 100).hidden && both[4].x == 60.0f && both[6].x == both[10].x);
+    hud.finish_flip(0);
+    hud.set_display(ScreenDisplay::off);
+    auto sight = sprite(230, 126, 250, 146);
+    MHF_CHECK(place(hud, sight, kLayer, 100).hidden);
+    auto clock = sprite(8, 8, 60, 56);
+    MHF_CHECK(place(hud, clock, kLayer, 100).hidden);
+    MHF_CHECK(hud.finish_flip(1)); // the quest HUD is known all the same
+
+    MHF_CHECK(parse_screen_display("no-names") == ScreenDisplay::no_names && !parse_screen_display("none"));
+    MHF_CHECK(kept_screen_display(ScreenDisplay::off) == ScreenDisplay::all && kept_screen_display(ScreenDisplay::names_only) == ScreenDisplay::all);
+    MHF_CHECK(kept_screen_display(ScreenDisplay::no_names) == ScreenDisplay::no_names);
+}
+
 } // namespace
 
 // Which draws hang on the camera, from their matrices.
@@ -545,5 +651,6 @@ int main() {
     widescreen();
     wide_backdrop();
     black_flip();
+    screen_display();
     return mhf::test::finish("hud layout");
 }

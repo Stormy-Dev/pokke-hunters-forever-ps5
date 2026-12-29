@@ -2,11 +2,16 @@
 #include "saved_settings.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <string_view>
 
 namespace mhf::ps5 {
 namespace {
+
+// The frame rates the menu offers, and the console's.
+constexpr std::string_view kFrameRates[] = {"30", "60", "90", "120", "150", "180"};
+constexpr const char *kFrameRate = "120";
 
 bool is_number(std::string_view text) {
     return !text.empty() && text.size() <= 4 && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; });
@@ -65,7 +70,18 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
     if (const std::string *hud = value("hud-size"); hud != nullptr && is_number(*hud) && std::stoi(*hud) < 100) {
         args.insert(args.end(), {"--hud-size", *hud});
     }
+    // Of the display's settings only this one outlasts the game; the ones for taking pictures do not.
+    if (const std::string *display = value("option.screenDisplay"); display != nullptr && *display == "no-names") {
+        args.insert(args.end(), {"--screen-display", *display});
+    }
 
+    // The internal resolution and the frame rate (a file from before they were kept has neither: the title's own then).
+    if (const std::string *scale = value("option.scale"); scale != nullptr && is_number(*scale) && std::stoi(*scale) >= 1 && std::stoi(*scale) <= 10) {
+        args.insert(args.end(), {"--scale", *scale});
+    }
+    if (const std::string *fps = value("option.fps"); fps != nullptr && std::find(std::begin(kFrameRates), std::end(kFrameRates), *fps) != std::end(kFrameRates)) {
+        args.insert(args.end(), {"--fps", *fps});
+    }
     // The console's picture: the whole TV, smooth edges and the projected shadows, as measured on it with four players.
     if (on_by_default("option.widescreen")) args.push_back("--widescreen");
     if (on_by_default("option.smaa")) args.push_back("--smaa");
@@ -73,6 +89,8 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
         args.insert(args.end(), {"--texture-filter", *filter});
     }
     // A texture pack's filtering (the pack itself comes from game_title.cpp's textures/<disc> folder).
+    // Drawn unless the menu turned it off, which is kept without a pack too.
+    if (const std::string *pack = value("option.texturePack"); pack != nullptr && *pack == "false") args.push_back("--texture-pack-off");
     // Its mipmaps are on unless turned off: without them a detailed pack shimmers far away (the guild hall from the village's
     // start, measured on the console 2026-12-16).
     if (const std::string *mips = value("option.packMipmaps"); mips == nullptr || *mips != "false") args.push_back("--pack-mipmaps");
@@ -126,6 +144,38 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
     number("option.analogCameraTurnSpeed", "--analog-camera-turn-speed", "100");
     number("option.analogCameraTiltSpeed", "--analog-camera-tilt-speed", "100");
     return args;
+}
+
+std::string saved_texture_pack(std::istream &in) {
+    constexpr std::string_view kKey = "option.texturePackUsed=";
+    std::string used;
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.starts_with(kKey)) used = line.substr(kKey.size());
+    }
+    return used;
+}
+
+std::string without_texture_choice(std::istream &in) {
+    std::string kept;
+    for (std::string line; std::getline(in, line);) {
+        if (!line.starts_with("option.texturePackUsed=") && !line.starts_with("option.texturePack=")) kept += line + "\n";
+    }
+    return kept;
+}
+
+void add_extra_args(std::vector<std::string> &args, std::istream &extra) {
+    std::vector<std::string> theirs;
+    for (std::string line; std::getline(extra, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty() && line[0] != '#') theirs.push_back(line);
+    }
+    const auto has = [](const std::vector<std::string> &list, std::string_view what) { return std::find(list.begin(), list.end(), what) != list.end(); };
+    if (has(theirs, "--logic-fps") && !has(theirs, "--fps")) {
+        if (const auto saved = std::find(args.begin(), args.end(), "--fps"); saved != args.end()) args.erase(saved, std::min(saved + 2, args.end()));
+    }
+    args.insert(args.end(), theirs.begin(), theirs.end());
+    if (!has(args, "--fps") && !has(args, "--logic-fps")) args.insert(args.end(), {"--fps", kFrameRate});
 }
 
 } // namespace mhf::ps5

@@ -17,6 +17,12 @@ inline constexpr std::uint64_t kShadowAirTextures[] = {
     0xb40509f9bb505fcbull, // the sky over its cave, zone 7
 };
 
+// Not for the shadows, but known the same way: signs in the 3D world that belong to the game's display
+// (Frontend::set_display_signs).
+inline constexpr std::uint64_t kDisplaySignTextures[] = {
+    0xd297ebb7d0c54404ull, // the red arrow over who has something to say, in the village and the halls
+};
+
 // Haze the game draws right in front of the camera, writing depth: the shadows are worked out before it.
 inline constexpr std::uint64_t kShadowHazeTextures[] = {
     0xfab96254c5ff1085ull, // forest and hills

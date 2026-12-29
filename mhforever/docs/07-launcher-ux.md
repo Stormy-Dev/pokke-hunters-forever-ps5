@@ -160,6 +160,11 @@ WebKitGTK on Linux/Deck) through the header-only `webview` library (MIT). Qt was
 - **HUD scale (2026-11-02)**: **Game settings → Video → HUD scale** (100% down to 50%, steps of 10; `hudSize` per copy,
   passed as `--hud-size`) shrinks the hunting HUD into its corners; the in-game menu's Video tab has the same choice for the
   session. Every PSP game has it (Portable 3rd since 2026-12-24). Only the quest HUD is sized: scaling the menus was tried and dropped (`05-runtime-hle.md`, HUD scale).
+- **Screen display (2026-12-29)**: the in-game menu's Video tab (Freedom Unite, GPU renderers) leaves the game's display out of
+  the picture: **All**, **No names**, **Names only** or **Off** (for scenic screenshots). Menus, dialogs and messages always
+  show. One setting for all players of a split screen. Only *No names* is written to the controls file
+  (`option.screenDisplay`); the other two end with the game. The launcher does not read it back yet; `--screen-display` sets it
+  at the start (`05-runtime-hle.md`, Screen display).
 - **Hunting horn songs (2026-11-02)**: **Game settings → Enhancements → Hunting → Show hunting horn songs** (off by default; `hornSongs` per
   copy, passed as `--horn-songs`) lists the songs the hunter's horn can play over the quest HUD (`06-mhfu-module.md` §9).
   Its position (`hornSongsPlace`, `--horn-songs-place`): next to the horn's note sheet (default), top middle, under the
@@ -291,6 +296,17 @@ OpenGL renderer draws it with the picture; it is hidden while the in-game menu i
   and Right goes back; arrows or the D-pad / stick move between rows and through a row's options and buttons, Enter or A
   selects, Esc or B goes back (and, at the top, closes the menu). A focus ring and the key hints show only while keys or a
   controller are used; moving the mouse hides them.
+- **Graphics preset** (`--graphics-presets`, Freedom Unite, off by default; for a console without the launcher, whose power is
+  known): Video starts with a choice of whole looks, **Enhanced** (8x, 120 fps, widescreen, SMAA, projected shadows with the whole
+  map at high quality, ambient occlusion, the finer fires, the village shown from afar, the texture pack), **Classic HD** (the
+  game's own look at 8x and 120 fps, with widescreen and SMAA) and **Original** (1x, 30 fps, nothing added)
+  (`games/mhfu/host/graphics_presets.hpp`). It sets the rows below, which can still be changed one by one: the row then says
+  **Custom**. Which preset it is comes from the settings, never from the file, so the controls file only
+  gets the settings that were not kept before: `option.scale=`, `option.fps=` and `option.texturePack=` (`--texture-pack-off`).
+  In split screen a preset never draws more than the player's part of the window shows.
+- Two texture packs (`--other-texture-pack` with `--texture-pack-names <first> <second>`, for the program that starts the game):
+  **HD textures** is then a choice of Off and the two, which changes at once; the controls file keeps the last one drawn
+  (`option.texturePackUsed=<name>`, `--use-other-texture-pack` for the second).
 - Joining a friend's room (Online): a click in the field (or Enter on it) and the keyboard types the code (Enter joins,
   Esc stops); with a controller A pops up a small keyboard under the field, the 32 characters a room code can hold plus
   Delete and Join (B closes it; the keyboard types meanwhile too). Paste takes the code from the clipboard.

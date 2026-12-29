@@ -1,0 +1,129 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The steps of the upscaling network (upscale_net.cpp), four channels to a slice. make_spv.sh makes upscale_spv.inc of it.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 8, local_size_y = 4) in;
+layout(constant_id = 0) const uint kStep = 0;   // the numbers below
+layout(constant_id = 1) const uint kInputs = 16; // slices read
+layout(constant_id = 2) const int kReach = 1;    // texels on each side: 0, 1 or 8
+const uint kConvolve = 0, kRows = 1, kTotals = 2, kNormalize = 3, kEnlarge = 4;
+layout(set = 0, binding = 0, std430) buffer Features { f16vec4 f[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Weights { uvec4 w[]; }; // halves: two each for a 4x4 block
+layout(set = 0, binding = 2, std430) buffer Sums { vec2 sums[]; };           // of a group's values and of their squares, by row; then the totals
+layout(push_constant) uniform Push {
+    uvec2 size;       // of one picture, at the output's size
+    uint pictures;
+    uint after;       // a convolution's end. 1: Mish; 2: how much of `also` is let through; 3: the input picture added
+    uint in_at, out_at, also_at; // where they start in f
+    uint weights_at, bias_at;
+    uint totals_at;   // in sums
+} p;
+
+// Every picture has an empty edge of one texel round it: the network's zero padding, however far a filter reaches.
+uint place(uint start, uint slice, uvec2 size, uint picture, ivec2 at) {
+    const uint row = size.x + 2, plane = row * (size.y + 2);
+    return start + (slice * p.pictures + picture) * plane + uint(at.y + 1) * row + uint(at.x + 1);
+}
+
+f16vec4 four(uint start, uint slice) { // of the biases and such: two slices to a uvec4
+    const uvec4 both = w[start + slice / 2];
+    return f16vec4(unpackFloat2x16(both[(slice & 1u) * 2u]), unpackFloat2x16(both[(slice & 1u) * 2u + 1u]));
+}
+
+f16vec4 weigh(uint weight, f16vec4 v) {
+    const uvec4 a = w[weight], b = w[weight + 1u];
+    return f16vec4(unpackFloat2x16(a.x), unpackFloat2x16(a.y)) * v.x + f16vec4(unpackFloat2x16(a.z), unpackFloat2x16(a.w)) * v.y +
+           f16vec4(unpackFloat2x16(b.x), unpackFloat2x16(b.y)) * v.z + f16vec4(unpackFloat2x16(b.z), unpackFloat2x16(b.w)) * v.w;
+}
+
+void convolve(uint picture, ivec2 at) {
+    const uint slice = gl_WorkGroupID.z; // the same for the whole group: the weights are read once for all of it
+    const uint step = p.pictures * (p.size.x + 2) * (p.size.y + 2);
+    const int side = 2 * kReach + 1;
+    f16vec4 sum = four(p.bias_at, slice);
+    uint weight = p.weights_at + slice * kInputs * uint(side * side) * 2u;
+    if (kReach <= 1) {
+        uint from[9];
+        for (int t = 0; t < side * side; ++t) from[t] = place(p.in_at, 0, p.size, picture, at + ivec2(t % side, t / side) - kReach);
+        for (uint i = 0; i < kInputs; ++i) {
+            [[unroll]] for (int t = 0; t < side * side; ++t, weight += 2u) sum += weigh(weight, f[from[t] + i * step]);
+        }
+    } else {
+        for (int y = -kReach; y <= kReach; ++y) {
+            const uint row = place(p.in_at, 0, p.size, picture, ivec2(0, clamp(at.y + y, -1, int(p.size.y))));
+            for (int x = -kReach; x <= kReach; ++x) {
+                const uint from = row + clamp(at.x + x, -1, int(p.size.x));
+                [[unroll]] for (uint i = 0; i < kInputs; ++i, weight += 2u) sum += weigh(weight, f[from + i * step]);
+            }
+        }
+    }
+    if (p.after == 1u) {
+        const vec4 e = exp(min(vec4(sum), 20.0)), q = e * (e + 2.0);
+        sum *= f16vec4(q / (q + 2.0));
+    } else if (p.after == 2u) {
+        sum = f16vec4(vec4(f[place(p.also_at, slice, p.size, picture, at)]) / (1.0 + exp(-vec4(sum))));
+    } else if (p.after == 3u) {
+        sum += f16vec4(f[place(p.also_at, 0, p.size, picture, at)][slice / 4]);
+    }
+    f[place(p.out_at, slice, p.size, picture, at)] = sum;
+}
+
+// The output's texel lies between texels of the input, for each of four groups of channels elsewhere: where, the network says (`also`).
+void enlarge(uint picture, ivec2 at) {
+    const uvec2 size = p.size / 4;
+    const ivec2 texel = at / 4, part = at % 4;
+    const uint inside = uint(part.y * 4 + part.x);
+    f16vec4 sum = four(p.bias_at, 0);
+    for (uint group = 0; group < 4; ++group) {
+        const uint column = group * 4 + inside / 4;
+        const vec2 by = vec2(f[place(p.also_at, column, size, picture, texel)][inside % 4], f[place(p.also_at, column + 16, size, picture, texel)][inside % 4]);
+        const vec2 to = clamp(vec2(texel) + 0.5 * by + (vec2(part) - 1.5) / 4.0, vec2(0), vec2(size) - 1.0);
+        const ivec2 first = ivec2(to), last = min(first + 1, ivec2(size) - 1);
+        const f16vec2 t = f16vec2(to - vec2(first));
+        for (uint i = group * 3; i < group * 3 + 3; ++i) {
+            const f16vec4 above = mix(f[place(p.in_at, i, size, picture, first)], f[place(p.in_at, i, size, picture, ivec2(last.x, first.y))], t.x);
+            const f16vec4 below = mix(f[place(p.in_at, i, size, picture, ivec2(first.x, last.y))], f[place(p.in_at, i, size, picture, last)], t.x);
+            sum += weigh(p.weights_at + i * 2, mix(above, below, t.y));
+        }
+    }
+    f[place(p.out_at, 0, p.size, picture, at)] = sum;
+}
+
+void main() {
+    if (kStep == kRows) {
+        const uint row = gl_GlobalInvocationID.x, group = gl_GlobalInvocationID.y;
+        if (row >= p.size.y * p.pictures) return;
+        vec2 sum = vec2(0);
+        for (uint i = group * 4; i < group * 4 + 4; ++i) {
+            const uint from = place(p.in_at, i, p.size, row / p.size.y, ivec2(0, row % p.size.y));
+            for (uint x = 0; x < p.size.x; ++x) {
+                const vec4 v = vec4(f[from + x]);
+                sum += vec2(dot(v, vec4(1)), dot(v, v));
+            }
+        }
+        sums[row * 4 + group] = sum;
+        return;
+    }
+    if (kStep == kTotals) { // the mean, and one by the deviation
+        const uint picture = gl_GlobalInvocationID.x, group = gl_GlobalInvocationID.y;
+        if (picture >= p.pictures) return;
+        vec2 sum = vec2(0);
+        for (uint y = 0; y < p.size.y; ++y) sum += sums[(picture * p.size.y + y) * 4 + group];
+        sum /= float(p.size.x * p.size.y * 16);
+        sums[p.totals_at + picture * 4 + group] = vec2(sum.x, inversesqrt(max(sum.y - sum.x * sum.x, 0.0) + 1e-5));
+        return;
+    }
+    const uint picture = gl_GlobalInvocationID.y / p.size.y;
+    const ivec2 at = ivec2(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y % p.size.y);
+    if (at.x >= int(p.size.x) || picture >= p.pictures) return;
+    if (kStep == kConvolve) convolve(picture, at);
+    else if (kStep == kEnlarge) enlarge(picture, at);
+    else {
+        const uint slice = gl_WorkGroupID.z, to = place(p.out_at, slice, p.size, picture, at);
+        const vec2 total = sums[p.totals_at + picture * 4 + slice / 4];
+        const vec4 v = (vec4(f[place(p.in_at, slice, p.size, picture, at)]) - total.x) * total.y;
+        f[to] += f16vec4(v * vec4(four(p.weights_at, slice)) + vec4(four(p.bias_at, slice)));
+    }
+}
