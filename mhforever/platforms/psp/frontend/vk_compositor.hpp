@@ -5,8 +5,8 @@
 // (vk::Presenter) or, in tests, a vk::ViewTarget of the window's size.
 //
 // Each picture: wait for the last one's GPU work and release the pictures it held, acquire the target's image (the only
-// wait for the display), latch the latest picture of every view, record one quad per view, submit, present. A view holds
-// at most one latched picture at a time, which is what lets three slots per view suffice.
+// wait for the display), latch every view's picture for now, record one quad per view, submit, present. A view holds
+// at most one latched picture at a time, which is what lets four slots per view suffice.
 //
 // The scene (which views, in which order, and the panels) may change while it runs (players joining and leaving): the
 // new one is taken at the next picture, after the last one's GPU work is done, so once wait_scene() returns nothing of
@@ -18,6 +18,7 @@
 #include "split_layout.hpp"
 #include "vk_view.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -69,7 +70,7 @@ public:
     }
 
     // Composes on its own thread, each time a view publishes a new picture (and at least every 100 ms); where the display's
-    // rate is known (display_period_hook), at most that often and evenly, each time with the newest picture of every view.
+    // rate is known (display_period_hook), at most that often and evenly, each time with every view's picture for that moment (picture_slots.hpp).
     void start();
     // Joins the thread and waits for its last picture's GPU work: afterwards it holds no picture of any view.
     void stop();
@@ -119,6 +120,22 @@ private:
     VkDescriptorPool descriptor_pool_{}; // the last picture's sets, reset for each picture
     std::atomic<std::uint64_t> pictures_{};
     std::atomic<double> compose_us_{0.0}, longest_us_{0.0};
+
+    // The [pictures] line, every ten seconds where the display's rate is known: for every view the pictures it really
+    // showed, and what the longest compose() waited for.
+    enum Step { kGpu, kImage, kRecord, kLock, kSubmit, kPresent, kSteps };
+    void step(Step s); // the time since the last step was this one's
+    void tell_pictures(std::chrono::steady_clock::time_point now);
+    void count_anew(std::chrono::steady_clock::time_point now);
+    // MHF_PICTURE_ORDER=newest|time|turn: which picture of a view is taken where the display's rate is known; compare: each of
+    // them for ten seconds in turn, a [pictures] line for each.
+    [[nodiscard]] PictureOrder order_now(std::chrono::steady_clock::time_point now) const;
+    PictureOrder order_ = PictureOrder::Newest; // the picture's being made
+    std::vector<PictureCount> counts_; // of scene_.views
+    std::chrono::steady_clock::time_point told_{}, step_from_{};
+    std::uint32_t composed_{}; // since told_
+    double told_us_{}, told_longest_us_{};
+    std::array<double, kSteps> steps_us_{}, longest_steps_us_{};
 
     std::chrono::steady_clock::time_point due_{}; // the next picture, at the display's pace
     std::chrono::steady_clock::time_point meant_{}; // when the one being made was due (none: shown as it comes)

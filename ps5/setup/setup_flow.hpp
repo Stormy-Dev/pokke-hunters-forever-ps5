@@ -57,6 +57,10 @@ struct SetupOptions {
     std::function<SetupDrives()> drives;
     std::function<void(const std::string &)> log;
     std::chrono::milliseconds pause{2000}; // between two searches
+    // Whether the game's original icon can be made from this texture pack, for this disc: only then is the player asked about it. May be empty: no.
+    std::function<bool(const std::filesystem::path &, const std::string &)> pack_has_icon;
+    // Brings the icon the player wants to the home screen's tile, at the end of run(). True: the original one is on its way, and the screen says so. May be empty.
+    std::function<bool(const struct ReadyGame &)> tile;
     // The disc's part, for tests without one.
     std::function<SetupError(const std::filesystem::path &, psp::setup::PreparedDisc &, const psp::setup::Control &)> prepare = psp::setup::prepare_disc;
 };
@@ -64,6 +68,7 @@ struct SetupOptions {
 struct ReadyGame {
     std::string disc;
     std::filesystem::path image, folder, executable;
+    bool original_icon{};           // the player wants the game's original icon on the tile, not the app's own; it comes from `textures`
     std::filesystem::path textures; // a folder or a ZIP file; empty: without a pack
     bool textures_gone{};           // the chosen pack is not there now (its drive is not connected)
     psp::setup::SetupErrorCode textures_problem = psp::setup::SetupErrorCode::none; // why the player's pack is not used
@@ -104,6 +109,9 @@ private:
     void take_pack(const std::string &disc, const psp::setup::Findings &found, ReadyGame &game);
     [[nodiscard]] Outcome choose_disc(SetupModel &model, const psp::setup::Findings &found, bool choose, Chosen &chosen);
     [[nodiscard]] Outcome choose_pack(SetupModel &model, const psp::setup::Findings &found, bool choose, const std::string &disc);
+    // Only with a texture pack that has the original icon: at the first setup, with a pack just chosen, and when asked to choose again.
+    // Never asked: the app's own ("icon" in setup.txt: "original" or "own").
+    [[nodiscard]] Outcome choose_icon(SetupModel &model, const psp::setup::Findings &found, bool choose, const std::string &disc);
     [[nodiscard]] Outcome copy_from_usb(SetupModel &model, Chosen &chosen);
     [[nodiscard]] Outcome set_up(SetupModel &model, SetupArtBox &art, const Chosen &chosen);
     [[nodiscard]] Outcome tell(SetupModel &model, const SetupError &error, const std::filesystem::path &file);
@@ -118,7 +126,7 @@ private:
     psp::setup::Remembered remembered_;
     SetupDrives drives_;
     std::set<std::filesystem::path> declined_, bad_; // of this run: not to be copied, and not the disc's
-    bool asked_disc_{};
+    bool asked_disc_{}, asked_pack_{}, asked_icon_{};
     std::string last_seen_;
 };
 

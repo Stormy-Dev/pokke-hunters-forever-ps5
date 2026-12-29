@@ -79,7 +79,7 @@ std::string SetupView::fixed_part() const {
     std::string key = std::to_string(static_cast<int>(layout)) + '|' + std::to_string(static_cast<int>(icon)) + '|' + title + '|' + step + '|' + note + '|' +
                       std::to_string(selected) + (bar ? 'b' : '-') + (waiting ? 'w' : '-') + (cheering ? 'c' : '-');
     for (const Line &l : lines) (key += '|') += std::to_string(static_cast<int>(l.style)) + l.text;
-    for (const Option &o : options) (key += '|') += o.title + '/' + o.detail;
+    for (const Option &o : options) (key += '|') += o.title + '/' + o.detail + std::to_string(static_cast<int>(o.box));
     for (const Key &k : keys) (key += '|') += k.shape + k.text;
     return key;
 }
@@ -194,6 +194,7 @@ int SetupModel::ask(SetupQuestion question) {
     answer_.reset();
     set(State::question);
     selected_ = std::clamp(question_.selected, 0, std::max(0, option_count() - 1));
+    if (question_.kind == SetupQuestion::Kind::icon) ticked_ = question_.selected == 1, selected_ = 1; // on "Continue"
     answered_.wait(lock, [this] { return answer_.has_value() || stopped_; });
     set(State::searching);
     return stopped_ ? -1 : *answer_;
@@ -219,8 +220,9 @@ bool SetupModel::failed(const SetupError &error, const std::string &file) {
     return !stopped_;
 }
 
-void SetupModel::finished() {
+void SetupModel::finished(bool new_tile) {
     const std::lock_guard lock(mutex_);
+    new_tile_ = new_tile;
     set(State::finished);
 }
 
@@ -233,6 +235,7 @@ int SetupModel::option_count() const {
     switch (question_.kind) {
     case SetupQuestion::Kind::disc: return static_cast<int>(question_.names.size());
     case SetupQuestion::Kind::usb_copy:
+    case SetupQuestion::Kind::icon:
     case SetupQuestion::Kind::anew: return 2;
     case SetupQuestion::Kind::textures: return static_cast<int>(question_.names.size()) + 1;
     }
@@ -269,7 +272,10 @@ void SetupModel::press(SetupButton button) {
         if (answer_ || count == 0) return;
         if (button == SetupButton::up) selected_ = (selected_ + count - 1) % count;
         else if (button == SetupButton::down) selected_ = (selected_ + 1) % count;
-        else if (button == SetupButton::confirm) answer(selected_);
+        else if (button == SetupButton::confirm && question_.kind == SetupQuestion::Kind::icon) {
+            if (selected_ == 0) ticked_ = !ticked_;
+            else answer(ticked_ ? 1 : 0);
+        } else if (button == SetupButton::confirm) answer(selected_);
         else close();
         return;
     }
@@ -323,6 +329,13 @@ void SetupModel::show_question(SetupView &v) const {
         v.title = say(SetupText::anew);
         v.lines = {{Style::body, say(anew_body)}};
         v.options = {{say(anew_yes), say(anew_yes_detail)}, {say(anew_no), say(anew_no_detail)}};
+        break;
+    case SetupQuestion::Kind::icon:
+        v.icon = Icon::disc;
+        v.title = say(icon_title);
+        v.lines = {{Style::body, say(icon_body)}};
+        v.options = {{say(icon_use), say(icon_use_detail), ticked_ ? SetupView::Option::Box::ticked : SetupView::Option::Box::empty}, {say(icon_go_on), ""}};
+        v.note = say(choose_disc_later);
         break;
     case SetupQuestion::Kind::textures:
         v.icon = Icon::textures;
@@ -436,6 +449,7 @@ SetupView SetupModel::view() const {
         v.icon = Icon::check;
         v.title = say(ready);
         v.note = say(ready_body);
+        if (new_tile_) v.note += " " + say(ready_tile), v.news = true;
         v.cheering = true;
         break;
     }

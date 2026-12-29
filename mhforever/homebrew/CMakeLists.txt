@@ -212,6 +212,16 @@ if(TARGET mhf_psp_frontend AND TARGET mhf_vulkan_headers AND TARGET SDL3::SDL3-s
                              ENVIRONMENT "SDL_VIDEO_DRIVER=offscreen;SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1;ASAN_OPTIONS=detect_leaks=0"
                              RESOURCE_LOCK ${pwork}/memstick-${name})
     endforeach()
+    # The same at a display's rate, as on a console: the compositor keeps it and tells what every view showed.
+    add_test(NAME homebrew_motiontest_drop_in_paced
+             COMMAND hb_players_motiontest ${pwork}/motiontest.elf --memstick ${pwork}/memstick-paced --drop-in --rounds 1)
+    set_tests_properties(homebrew_motiontest_drop_in_paced PROPERTIES
+                         PASS_REGULAR_EXPRESSION "\\[pictures\\].*view 1: .* different a second.*drop-in: 1 round\\(s\\), players joined and left"
+                         FAIL_REGULAR_EXPRESSION "check\\(s\\) failed;Vulkan device was lost;FAILED"
+                         SKIP_REGULAR_EXPRESSION "no Vulkan: using OpenGL"
+                         SKIP_RETURN_CODE 77 TIMEOUT 300 LABELS vulkan
+                         ENVIRONMENT "SDL_VIDEO_DRIVER=offscreen;SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1;ASAN_OPTIONS=detect_leaks=0;MHF_TEST_DISPLAY_RATE=60;MHF_PICTURE_ORDER=compare;MHF_FPS=60"
+                         RESOURCE_LOCK ${pwork}/memstick-paced)
     add_test(NAME homebrew_motiontest_players4_rounds
              COMMAND hb_players_motiontest ${pwork}/motiontest.elf --memstick ${pwork}/memstick-players4r
                      --players 4 --rounds 10 --shows-picture)

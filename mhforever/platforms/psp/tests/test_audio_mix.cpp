@@ -136,6 +136,45 @@ void check_two_runtimes(mhf::psp::Runtime &a, mhf::psp::Runtime &b) {
     audio_test_reserve(b, 0, 0);
 }
 
+// The game's main thread stops the music that thread 2 plays: two silent blocks of 64 frames on that thread's channel. They
+// wait for the music queued there, or not with --smooth-music-changes; the music thread's own next block comes at the same
+// time either way, and so does every other output.
+void check_music_stop(mhf::psp::Runtime &rt) {
+    constexpr std::uint32_t kMain = 1, kMusic = 2;
+    std::uint64_t next[2]{}, other[2]{};
+    for (const bool smooth : {false, true}) {
+        mhf::psp::set_smooth_music_changes(rt, smooth);
+        const auto output = [&](std::uint32_t block, std::uint64_t now, std::uint32_t thread, bool silent) {
+            return mhf::psp::hle::audio_test_output(rt, 0, block, now, thread, silent);
+        };
+        audio_test_reserve(rt, 0, 2048);
+        const std::uint64_t start = 1'000'000;
+        MHF_CHECK(output(2048, start, kMusic, false) == 0);
+        MHF_CHECK(output(2048, start, kMusic, false) == start + 26'439); // two blocks ahead, less the 20 ms
+        const std::uint64_t first = output(64, start + 27'000, kMain, true);
+        const std::uint64_t second = output(64, std::max(first, start + 27'000), kMain, true);
+        MHF_CHECK(first == (smooth ? 0 : start + 72'878));
+        MHF_CHECK(second == (smooth ? 0 : start + 74'329));
+        next[smooth] = output(2048, start + 75'000, kMusic, false);
+        // Sound from another thread, silence of the music thread itself, and silence far ahead of time still wait.
+        audio_test_reserve(rt, 0, 2048);
+        for (int i = 0; i < 2; ++i) (void)output(2048, start, kMusic, false);
+        MHF_CHECK(output(64, start, kMain, false) != 0);
+        MHF_CHECK(output(64, start, kMusic, true) != 0);
+        for (int i = 0; i < 2; ++i) (void)output(2048, start, kMusic, false);
+        other[smooth] = output(64, start, kMain, true);
+        MHF_CHECK(other[smooth] != 0);
+        // A channel no music thread has used: the silence is the game's own pacing.
+        audio_test_reserve(rt, 0, 64);
+        for (int i = 0; i < 20; ++i) (void)output(64, start, kMain, true);
+        MHF_CHECK(output(64, start, kMain, true) != 0);
+    }
+    MHF_CHECK(next[0] == next[1] && next[0] != 0);
+    MHF_CHECK(other[0] == other[1]);
+    mhf::psp::set_smooth_music_changes(rt, false);
+    audio_test_reserve(rt, 0, 0);
+}
+
 double ms(std::size_t frames) { return static_cast<double>(frames) * 1000.0 / kRate; }
 
 } // namespace
@@ -144,6 +183,7 @@ int main() {
     mhf::psp::RuntimeOptions options; // a runtime without a program or a window: nothing is played
     mhf::psp::Runtime rt(options);
     check_stereo_mix(rt);
+    check_music_stop(rt);
     {
         mhf::psp::Runtime other(options);
         check_two_runtimes(rt, other);

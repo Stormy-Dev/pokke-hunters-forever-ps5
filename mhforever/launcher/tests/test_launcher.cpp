@@ -324,6 +324,15 @@ int main(int argc, char **argv) {
         loadouts["loadouts"] = "no";
         l.set_settings(loadouts);
         CHECK(l.state()["settings"]["loadouts"].as_bool());
+        // Smooth music changes: the same.
+        CHECK(!l.state()["settings"]["smoothMusicChanges"].as_bool(true));
+        Json music_changes;
+        music_changes["smoothMusicChanges"] = true;
+        l.set_settings(music_changes);
+        CHECK(l.state()["settings"]["smoothMusicChanges"].as_bool());
+        music_changes["smoothMusicChanges"] = "no";
+        l.set_settings(music_changes);
+        CHECK(l.state()["settings"]["smoothMusicChanges"].as_bool());
         // Smithy browsing: off by default, a bool turns it on, anything else is ignored.
         CHECK(!l.state()["settings"]["smithyBrowse"].as_bool(true));
         Json smithy;

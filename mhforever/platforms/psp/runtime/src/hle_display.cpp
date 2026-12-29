@@ -77,7 +77,7 @@ void DisplaySetFrameBuf(Runtime &rt, Context &ctx) {
         const std::uint64_t cpu = host_thread_cpu_us();
         const std::string &tag = rt.options().log_tag;
         const Kernel::LongWait w = rt.kernel().take_longest_wait();
-        if (p.late) p.late->flip(tag, now, cpu, Kernel::wait_name(w.type), w.object, w.us);
+        if (p.late) p.late->flip(tag, now, cpu, Kernel::wait_name(w.type), w.object, w.us, rt.kernel().take_waited());
         if (p.last_frame != 0 && now - p.last_frame > 100'000u) {
             // The busiest system calls in it (a game polling something in a loop).
             Runtime::HotCalls &calls = rt.hot_calls();

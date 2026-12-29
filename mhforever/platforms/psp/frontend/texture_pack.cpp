@@ -798,6 +798,21 @@ Match Pack::match(const TextureFacts &t, const MemoryReader &memory, Key &key) c
 }
 
 fs::path Pack::path_of(const std::string &image) const {
+    {
+        const std::lock_guard lock(paths_mutex_);
+        if (const auto it = paths_.find(image); it != paths_.end()) return it->second;
+    }
+    bool found = false;
+    fs::path p = look_for(image, found);
+    if (found) {
+        const std::lock_guard lock(paths_mutex_);
+        paths_.emplace(image, p);
+    }
+    return p;
+}
+
+fs::path Pack::look_for(const std::string &image, bool &found) const {
+    found = true;
     fs::path p = folder_ / from_utf8(image);
     std::error_code ec;
     if (zip_ ? zip_->find(inside_ + image) != nullptr : fs::is_regular_file(p, ec)) return p;
@@ -823,6 +838,7 @@ fs::path Pack::path_of(const std::string &image) const {
     std::replace(wanted.begin(), wanted.end(), '\\', '/');
     wanted = with_slashes(from_utf8(wanted).lexically_normal()); // "./a.png"
     if (const auto it = folded_names_.find(wanted); it != folded_names_.end()) return it->second;
+    found = false;
     return p;
 }
 

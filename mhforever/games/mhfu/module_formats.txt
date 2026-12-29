@@ -8,3 +8,7 @@ ULUS10391 2 ebdd7363735185ec360fd109e14fa6c9b4b33f8eee7659f253ac0f2634cfdbbf wha
 ULES01213 2 073123ce300861853187a002e0b12f5767c132f92fde06f97075646ad2f189e7 what reads the overlays: a library, and the disc image is opened again after a read error; the recompiled code is the same
 ULUS10391 3 5d71166b8d4e649782792e46388e0b35649983a165cc0b7e95b8f9a558665a12 the poison search is in C++ and the hooks have a list of their own, hooks.txt; the recompiled code is the same
 ULES01213 3 39d2b5aa6928627e220816888a6df48e30a782b1cf4f3d71c36dca994efc23b6 the poison search is in C++ and the hooks have a list of their own, hooks.txt; the recompiled code is the same
+ULUS10391 4 95ccac87d8e7e2a76f7fd154ca376d8214886ad880cbb3851465df889067c3c3 the game menu without DATA INSTALL and DOWNLOAD: four call patches in demo_task.ovl
+ULES01213 4 31fe0e67e42e831ebd03e51a65dcd6196e0f3ded617d6e711a82b67a4a843c51 the game menu without DATA INSTALL and DOWNLOAD: four call patches in demo_task.ovl
+ULUS10391 5 1ed9604cbab7a6e8a6351c876004bf2c03f9b908d7df06ccbe12f1ec0fbd9955 the save's checksum is the host's work: a skip patch in the executable
+ULES01213 5 97952149ea862aac0805f31f4a3be8d8ebe0c2018426571029d96de301109986 the save's checksum is the host's work: a skip patch in the executable

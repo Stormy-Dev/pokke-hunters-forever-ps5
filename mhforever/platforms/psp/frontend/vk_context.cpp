@@ -252,8 +252,10 @@ std::unique_lock<std::mutex> Context::lock_queue() {
     return std::unique_lock(queue_mutex_);
 }
 
-VkResult Context::submit(const VkSubmitInfo &info, VkFence fence) {
+VkResult Context::submit(const VkSubmitInfo &info, VkFence fence, std::chrono::steady_clock::duration *waited) {
+    const auto from = waited != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const std::unique_lock lock = lock_queue();
+    if (waited != nullptr) *waited = std::chrono::steady_clock::now() - from;
     return api.vkQueueSubmit(queue, 1, &info, fence);
 }
 

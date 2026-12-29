@@ -17,9 +17,10 @@ int failures = 0;
         }                                                                                                             \
     } while (0)
 
-// `file` with the mipmaps and the finer fires turned off where it does not say: their default (on) is checked on its own.
+// `file` with the mipmaps, the finer fires, the smooth music changes and the console's picture (widescreen, SMAA, shadows, draw distance) turned off where it does not say: their default (on) is checked on its own.
 std::string joined(const std::string &file) {
-    std::istringstream in("option.packMipmaps=false\noption.fire=original\n" + file);
+    std::istringstream in("option.packMipmaps=false\noption.fire=original\noption.smoothMusicChanges=false\n"
+                          "option.widescreen=false\noption.smaa=false\noption.projectedShadows=false\noption.shadowQuality=0\noption.villageDrawDistance=100\n" + file);
     std::string out;
     for (const std::string &a : mhf::ps5::saved_settings_args(in)) (out += a) += ' ';
     return out;
@@ -29,7 +30,8 @@ std::string joined(const std::string &file) {
 int main() {
     EXPECT(joined("").empty());
     std::istringstream nothing("");
-    EXPECT((mhf::ps5::saved_settings_args(nothing) == std::vector<std::string>{"--pack-mipmaps", "--fire", "enhanced"})); // on unless turned off
+    EXPECT((mhf::ps5::saved_settings_args(nothing) == std::vector<std::string>{"--widescreen", "--smaa", "--pack-mipmaps", "--projected-shadows", "--fire", "enhanced",
+                                                                                 "--shadow-quality", "2", "--village-draw-distance", "400", "--smooth-music-changes"})); // on unless turned off
     // What session.cpp save_controls writes (the keyboard left out on the console).
     const std::string file = "keymap=south=KeyK,east=KeyL\r\n"
                              "padmap=south=east,east=south\n"
@@ -51,6 +53,8 @@ int main() {
     // The monster health and its numbers (games/mhfu/host/main.cpp, monsterHealth).
     EXPECT(joined("option.monsterHealth=true\noption.monsterHealthNumbers=true\n") == "--monster-health --monster-health-numbers ");
     EXPECT(joined("option.monsterHealth=false\noption.monsterHealthNumbers=false\n").empty());
+    EXPECT(joined("option.smoothMusicChanges=true\n") == "--smooth-music-changes ");
+    EXPECT(joined("option.smoothMusicChanges=no\n") == "--smooth-music-changes "); // only "false" turns it off
     EXPECT(joined("option.skipIntro=true\n") == "--skip-intro ");
     EXPECT(joined("option.skipIntro=false\n").empty());
     // The options that came with MHForever 0.21.0.

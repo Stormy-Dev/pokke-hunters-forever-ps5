@@ -330,6 +330,13 @@ mh_camera_aspect_culling = "executable 0x08814664 call" # the culling planes are
 mh_village_fade       = "lobby_task.ovl 0x09ABD9F4 call"
 mh_village_fade_start = "lobby_task.ovl 0x09ABB8CC call"
 
+# The game menu without DATA INSTALL (--data-install-from-disc) and DOWNLOAD (--hide-download): games/mhfu/host/game_menu.hpp,
+# found 2026-12-28. The menu's cursor is a u32 in GameSys (+0x498).
+mh_game_menu_opened = "demo_task.ovl 0x09A615B8 call" # the menu opens (its first step)
+mh_game_menu_up     = "demo_task.ovl 0x09A6166C call" # Up: v1 is the cursor less 1, stored next
+mh_game_menu_down   = "demo_task.ovl 0x09A616D8 call" # Down: v1 is the cursor plus 1, stored next
+mh_game_menu_drawn  = "demo_task.ovl 0x09A61B64 call" # a row is drawn: s2 is the next one, s1 the one before's text id (u16*)
+
 # --logic-fps 60/120 (games/mhfu/host/logic_rate.cpp; found 2026-12-11). Call patches: the motion update's frame and
 # blend steps, and the timers of Madwig's 60 fps patch for the European release (pastebin.com/aGK9rYjj; the executable
 # at the same addresses, game_task.ovl 0x100 higher).
@@ -485,3 +492,7 @@ mh_hall_guide_stand_up      = "executable 0x08836C78 call"     # the action guid
 mh_hall_guide_done          = "executable 0x088375A4 call"     # the action guide is drawn (s2 its frame's width)
 mh_hall_seat_buttons        = "lobby_task.ovl 0x09AAC1E0 call" # the local hunter seated: a0 its pressed buttons (Square stands up)
 mh_lobby_peers_update       = "lobby_task.ovl 0x09A6DED0 call" # each frame in the hall: a0 the lobby, its slot MACs at +0x50 + slot * 8
+
+# The checksum over the saved game as it is loaded and written (found 2026-12-28; run beside SHA-1 for 15 lengths and all
+# alignments: the same digests): (data, size, digest[20]), returns 0. The host does it (host_sha1.hpp).
+mh_save_sha1 = "executable 0x089041C0 skip"

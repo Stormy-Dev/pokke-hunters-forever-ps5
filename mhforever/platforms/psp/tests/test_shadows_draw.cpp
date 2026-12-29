@@ -167,17 +167,24 @@ public:
             box(kBox, 150.0f, 400.0f);
             draw(at, 3u, 36u);
         }
+        if (passing_) { // something small in front of the see-through sheet (set_passing)
+            world({1, 0, 0, 0, 1, 0, 0, 0, 1, passing_x_, 90.0f, 110.0f});
+            const std::uint32_t at = vertex_bytes();
+            box(kBox, 25.0f, 60.0f);
+            draw(at, 3u, 36u);
+        }
         if (figures_) {
             // Characters (skinned, one bone that leaves them as they are): the hunter, with the most triangles, and another.
             put(0x2Au << 24u);
             for (const float v : {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}) put(float_command(0x2Bu, v));
             put((0x12u << 24u) | (7u << 2u) | (3u << 7u) | (1u << 9u)); // and an 8-bit weight
             for (const int who : {0, 1}) {
+                const float wide = who == 0 ? 40.0f : figure_wide_, tall = who == 0 ? 170.0f : figure_tall_;
                 world({1, 0, 0, 0, 1, 0, 0, 0, 1, who == 0 ? 800.0f : figure_x_, 0.0f, who == 0 ? 200.0f : kFigureZ});
                 const std::uint32_t at = vertex_bytes();
                 weighted_ = true;
                 const int rounds = who == 0 ? 3 : 1;
-                for (int i = 0; i < rounds; ++i) box(kBox, 40.0f, 170.0f);
+                for (int i = 0; i < rounds; ++i) box(kBox, wide, tall);
                 weighted_ = false;
                 draw(at, 3u, static_cast<std::uint32_t>(rounds) * 36u);
             }
@@ -192,6 +199,17 @@ public:
             put((0xE7u << 24u) | 1u);      // depth not written
             const std::uint32_t at = vertex_bytes();
             quad(kSheet, {-400.0f, 60.0f, 200.0f}, {-180.0f, 60.0f, 200.0f}, {-180.0f, 60.0f, 0.0f}, {-400.0f, 60.0f, 0.0f});
+            draw(at, 3u, 6u);
+            put(0x21u << 24u);
+            put(0xE7u << 24u);
+        }
+        if (dust_) { // dust (kSheet's grey, half its alpha) upright before the box's front and the ground at its foot, 100 away
+            world({1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0});
+            put((0x21u << 24u) | 1u);
+            put((0xDFu << 24u) | 0x32u);
+            put((0xE7u << 24u) | 1u);
+            const std::uint32_t at = vertex_bytes();
+            quad(kSheet, {-140.0f, 20.0f, 250.0f}, {140.0f, 20.0f, 250.0f}, {140.0f, 300.0f, 250.0f}, {-140.0f, 300.0f, 250.0f});
             draw(at, 3u, 6u);
             put(0x21u << 24u);
             put(0xE7u << 24u);
@@ -211,9 +229,15 @@ public:
         ge_.run(kList, 0, {});
     }
     void set_effect(bool on) { effect_ = on; }
+    void set_dust(bool on) { dust_ = on; }
     void set_figures(bool on, float x = 0.0f) {
         figures_ = on;
         figure_x_ = x;
+    }
+    void set_figure_size(float wide, float tall) { figure_wide_ = wide, figure_tall_ = tall; }
+    void set_passing(float x) {
+        passing_ = true;
+        passing_x_ = x;
     }
     static constexpr float kFigureZ = 1400.0f;
     void set_lens(float lens) { lens_ = lens; }
@@ -290,8 +314,9 @@ private:
 
     psprecomp::GuestMemory &memory_;
     mhf::psp::gpu::Ge ge_;
-    bool effect_{}, figures_{}, weighted_{};
-    float figure_x_{};
+    bool effect_{}, dust_{}, figures_{}, weighted_{}, passing_{};
+    float figure_x_{}, passing_x_{};
+    float figure_wide_ = 40.0f, figure_tall_ = 170.0f;
     float lens_ = kLens;
     std::vector<std::uint32_t> list_;
     std::vector<std::uint8_t> vertices_;
@@ -511,6 +536,54 @@ void check_between(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memor
     MHF_CHECK(shaded == between);
 }
 
+// Something solid passes in front of a see-through sheet that hangs over shaded ground: where it stood at the flip, an in-between
+// picture shows the sheet as light as beside it (the effects' mask is the flip's: a hole in it was a dark copy of the thing).
+void check_passing(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) {
+    using namespace mhf::psp;
+    auto view = vk::ViewTarget::create(context, 480, 272);
+    MHF_CHECK(view != nullptr);
+    if (!view) return;
+    LiveSettings live;
+    live.shadow = true;
+    auto backend = make_vulkan_backend(context, view.get(), 1, memory, TextureFilter::Auto, nullptr, &live, 120);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    scene.set_effect(true);
+    // The part of the picture looked at: the sheet over the box's shadow, in from its edges.
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    const float far_left[3] = {-340.0f, 60.0f, 50.0f}, near_right[3] = {-210.0f, 60.0f, 150.0f};
+    screen_of(far_left, x0, y0);
+    screen_of(near_right, x1, y1);
+    int pictures = 0, seen = 0, most = 0;
+    std::vector<std::uint32_t> picture;
+    std::uint32_t w = 0, h = 0;
+    for (int i = 0; i < 12; ++i) {
+        scene.set_passing(i % 2 == 0 ? -330.0f : -210.0f);
+        scene.picture(i % 2 == 0 ? 460.0f : 470.0f);
+        backend->flush();
+        backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+        while (backend->next_wakeup()) {
+            backend->tick();
+            if (i < 4 || !view->read(picture, w, h) || w != 480u || h != 272u) continue;
+            int dark = 0, solid = 0;
+            for (auto y = static_cast<std::uint32_t>(y0); y < static_cast<std::uint32_t>(y1); ++y) {
+                for (auto x = static_cast<std::uint32_t>(x0); x < static_cast<std::uint32_t>(x1); ++x) {
+                    const std::uint32_t c = picture[y * w + x];
+                    if (grey(c) > static_cast<int>((c >> 8u) & 0xFFu) + 20) ++solid;
+                    else if (grey(c) < 140) ++dark;
+                }
+            }
+            ++pictures;
+            if (solid > 0) ++seen;
+            most = std::max(most, dark);
+        }
+    }
+    std::printf("something passing a see-through sheet: %d pictures, seen in %d, dark pixels at most %d\n", pictures, seen, most);
+    MHF_CHECK(pictures > 0 && seen > 0);
+    MHF_CHECK(most == 0);
+}
+
 // A camera that zooms (talking to someone, the game narrows its lens from flip to flip): the in-between pictures blend
 // the lens, and their shadows must lie where a picture drawn with that lens has them. Each in-between picture caught is
 // compared with one drawn at once with its lens (found from the 2D square, which moves with the same blend), pixel by
@@ -722,6 +795,91 @@ void check_figures(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memor
 #else
     unsetenv("MHF_SHADOW_FIGURES");
 #endif
+}
+
+// The ambient occlusion under dust: it is the ground's, so the dust before it takes off as much as it covers (half). It was
+// multiplied over the dust whole, and the shade under an overhang hung in the desert's dust as a dark streak.
+void check_dust(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) {
+    using namespace mhf::psp;
+    LiveSettings live;
+    live.shadow = true;
+    live.shadow_strength = 1.0f; // the occlusion follows it: more to measure
+    auto backend = make_vulkan_backend(context, nullptr, 1, memory, TextureFilter::Auto, nullptr, &live);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    // The most the occlusion takes off the ground at the box's foot, in hundredths of what is there without it.
+    const auto taken = [&](bool dust) {
+        scene.set_dust(dust);
+        std::vector<int> greys[2];
+        for (const bool on : {false, true}) {
+            live.ambient_occlusion = on;
+            for (int i = 0; i < 3; ++i) {
+                scene.picture();
+                backend->flush();
+                backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+            }
+            scene.dump(std::string(dust ? "dust" : "clear") + (on ? "_occlusion" : ""));
+            for (float x = -100.0f; x <= 100.0f; x += 10.0f) {
+                for (float z = 160.0f; z <= 200.0f; z += 10.0f) {
+                    const float ground[3] = {x, 0.0f, z};
+                    float sx = 0, sy = 0;
+                    screen_of(ground, sx, sy);
+                    greys[on ? 1 : 0].push_back(grey(scene.vram(static_cast<std::uint32_t>(sx), static_cast<std::uint32_t>(sy))));
+                }
+            }
+        }
+        int most = 0;
+        for (std::size_t i = 0; i < greys[0].size(); ++i) most = std::max(most, 100 * (greys[0][i] - greys[1][i]) / std::max(greys[0][i], 1));
+        return most;
+    };
+    const int clear = taken(false), dust = taken(true);
+    std::printf("the occlusion at the box's foot: %d hundredths, under dust that covers half %d\n", clear, dust);
+    MHF_CHECK(clear >= 10);
+    MHF_CHECK(dust > 0 && dust * 100 <= clear * 65);
+}
+
+// A monster that moves fast, with four pictures in the window: one shadow in every picture. Without a map of its own it was in the big
+// one, and the pictures between showed the flip before's shadow and this one's, each half as dark.
+void check_monster(mhf::psp::vk::Context &context, psprecomp::GuestMemory &memory) {
+    using namespace mhf::psp;
+    auto view = vk::ViewTarget::create(context, 480, 272);
+    MHF_CHECK(view != nullptr);
+    if (!view) return;
+    LiveSettings live;
+    live.shadow = true;
+    live.ambient_occlusion = false;
+    live.views = 4;
+    auto backend = make_vulkan_backend(context, view.get(), 1, memory, TextureFilter::Auto, nullptr, &live, 120);
+    MHF_CHECK(backend != nullptr);
+    if (!backend) return;
+    Scene scene(memory, *backend);
+    scene.set_figure_size(150.0f, 700.0f);
+    std::vector<std::uint32_t> picture;
+    std::uint32_t w = 0, h = 0;
+    int pictures = 0, least = 1 << 30, most = 0, half = 0;
+    for (int i = 0; i < 24; ++i) {
+        scene.set_figures(true, i % 2 == 0 ? -250.0f : 250.0f);
+        scene.picture(i % 2 == 0 ? 460.0f : 470.0f);
+        backend->flush();
+        backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+        while (backend->next_wakeup()) {
+            backend->tick();
+            if (i < 14 || !view->read(picture, w, h) || w != 480u || h != 272u) continue;
+            int whole = 0, light = 0; // pixels of the ground with all of the shade, and with some of it
+            for (const std::uint32_t c : picture) {
+                if ((c & 0xFFu) != (c >> 8u & 0xFFu) || (c & 0xFFu) != (c >> 16u & 0xFFu) || grey(c) < 40) continue; // not the ground
+                if (grey(c) <= 108) ++whole;
+                else if (grey(c) < grey(kGround) - 6) ++light;
+            }
+            ++pictures;
+            least = std::min(least, whole), most = std::max(most, whole), half = std::max(half, light);
+            if (std::getenv("MHF_TEST_TELL") != nullptr) std::printf("  flip %d: whole %d, light %d\n", i, whole, light);
+        }
+    }
+    std::printf("a monster moving, four views: %d pictures, the whole shade on %d to %d pixels, a part of it on at most %d\n", pictures, least, most, half);
+    MHF_CHECK(pictures > 0 && most > 200);
+    MHF_CHECK(least * 100 >= most * 80);
 }
 
 // The internal resolution changed while in-between pictures with everything on (shadows, occlusion, smoothing) are shown and
@@ -1074,8 +1232,11 @@ int main() {
     });
     psprecomp::GuestMemory memory(32u * 1024u * 1024u);
     check_between(*context, memory);
+    check_passing(*context, memory);
+    check_dust(*context, memory);
     check_zoom(*context, memory);
     check_figures(*context, memory);
+    check_monster(*context, memory);
     check_scale(*context, memory);
     check_load(*context, memory);
     check_rate(*context, memory);

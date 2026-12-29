@@ -38,7 +38,7 @@ Measured on 2026-10-16 with PSPRecomp's analyzer on the decrypted EBOOT: **272 f
 | P2 | `sceNetAdhocDiscover` | 5 | Ad-hoc discovery |
 | P2 | `sceWlanDrv` | 2 | Wi-Fi switch state, MAC |
 | P2 | `sceNet` | 4 | Network init |
-| P3 | `sceHttp` | 28 | **Infrastructure mode**: downloading DLC/event quests from Capcom's long-gone servers `[VERIFY]` |
+| P3 | `sceHttp` | 28 | **Infrastructure mode**: downloading event quests and bonuses from Capcom's long-gone servers (`06` §9) |
 | P3 | `sceNetInet` | 16 | Sockets for infrastructure mode |
 | P3 | `sceNetApctl` | 6 | Access point connection |
 | P3 | `sceSsl` | 2 | HTTPS |
@@ -259,6 +259,7 @@ that would write or delete there succeed without doing anything. An install the 
 disc leaves everything to the memory stick; one that cannot be read for the moment is asked again later. The game compares every
 file it reads from the install with its table. On a changed disc image one can differ: the game says so, turns its option off and
 reads from the disc. The runtime then compares the file it gave last itself, and has the option left off until the next start. While mods are on there is no data install, as before (`23-mods.md`).
+While the disc stands in for it, the game's menu has no DATA INSTALL (`06` §9).
 
 **Save encryption (2026-10-22).** The original system encrypts the data file with a 16-byte key that the game passes in the
 request (offset 0x5DC of `SceUtilitySavedataParam`; one key per version of the game: the European and American releases
@@ -346,9 +347,26 @@ opening scene: 18 → 25 fps; the software renderer is now the bottleneck (~28 m
 `MHF_LATE_FLIPS=1` prints a `[late]` line for each of the game's pictures that came more than 40 ms after the one before
 (`MHF_LATE_FLIPS=<ms>`: another limit), for every player's game, two seconds after it: how long after the screen was last
 covered (a zone change) and how far a fade covers it (255: all of it), the game thread's CPU time, its longest wait, disc
-reads, overlays, calls of the interpreter and its wait for the drawing; then the drawing thread's gap, CPU time and steps (display lists, the
-shadows' plan, textures, pipelines, waits for the GPU and for the queue the players share), each with how often. Steps can
-lie within others. Each thread fills its own ring without a lock; without the variable nothing is timed.
+reads, overlays, calls of the interpreter, its wait for the drawing and what the guest thread that flips waited for, with the places in the
+game's code that led there; then the drawing thread's gap, CPU time and steps (display lists, the
+shadows' plan, their pipelines and maps when they are made, textures, their checks, looks, pack look-ups and HD text
+pages, pipelines, waits for the GPU and for the queue the players share), each with how often. With `MHF_GE_TIMES=1` the lists' time is told apart
+into the vertices and what is made of them. Steps can lie within others. Each thread fills its own ring without a lock; without the variable nothing is timed.
+`MHF_LOOK=1` lets every player of a test run turn the camera now and then as a person does, standing, walking and fighting
+(Freedom Unite, `games/mhfu/host/look_bot.hpp`): only the right stick is held, on a controller's way, so `--analog-camera` belongs
+to it (without it the game's d-pad camera turns, at its one speed), and each player needs a scripted input. `MHF_LOOK_SEED=<n>`
+draws other swings; one number gives every run the same ones, by game time. Each is told in a `[look p1]` line (when, how
+long, the angle, the largest step of a frame); `MHF_LOOK=2` also logs every frame's view. A `[late]` picture of that time says
+`turning`, and `[pictures]` counts it apart too.
+Where the display's rate is known and a compositor puts the pictures on the screen, a `[pictures]` line every 10 s says for
+every view how many different pictures it really showed a second, how often one was shown again, how many never were and how
+long they waited, and what the compositor's longest picture was busy with. Pictures made a second (`[vulkan]`) do not tell that. There a
+picture shows as late after its moment as the slowest of the last second or two, at most 4 ms (`picture_slots.hpp`): the
+in-between pictures take time to draw, the flip's own hardly any. And the compositor takes a view's pictures in turn, not the
+newest: both at one rate but not in step, one was shown twice and the next never as often as once in four. One picture at
+most waits for that (8 ms at 120 a second; below 100 a second this is left out), and goes when it was not needed for two
+seconds. `MHF_PICTURE_ORDER=newest` shows
+the newest as it is done, `time` the newest at its moment, `compare` changes between the three ways every 10 s.
 
 **Hardware renderer, OpenGL 3.3 (2026-10-17)**: `platforms/psp/frontend/gl_backend.cpp`, behind the
 `gpu::Backend` interface (`platforms/psp/gpu/backend.hpp`). The Ge keeps list processing, vertex decoding, T&L and
@@ -543,7 +561,9 @@ until it has been played enough. What it does:
   in-between pictures get theirs at the same place in their batches. With the in-game menu open
   (`OverlayImage::continuous`) the picture shown is cropped to the view's shape, shrunk to 320x180, blurred three times
   (`vk_shaders/blur.*`, the OpenGL renderer's shader) and darkened, and fills the window or the player's part of it
-  in split screen, with the menu on top. Both are made on first use and cost nothing while off. Unlike the OpenGL
+  in split screen, with the menu on top. Both cost nothing while off; what is on when the game starts (SMAA, the projected
+  shadows' pipelines, the flames) is made with the renderer, since made with its first picture it could hold that up for a
+  fifth of a second where the driver had not kept the pipelines yet; the rest on first use. Unlike the OpenGL
   renderer, the Vulkan one does not draw the last picture again while the game shows nothing new behind the menu.
   `psp_post_vk` checks that SMAA smooths slanted 3D edges and nothing else (flat areas and the 2D after it stay as they
   were), in the flip's pictures and in between at 60 fps, and that the menu's background fills a 2:1 view, cropped,
@@ -581,13 +601,18 @@ until it has been played enough. What it does:
 - *Small maps for the characters near the camera* (2026-12-28; Vulkan only): the big map covers 32000 units, 3.9 to 15.6 a
   texel, and is drawn at each flip; the player's own has 1.56 and follows the in-between pictures. Next to it, in one atlas of
   2048 x 2048, lie one large field (a monster: 1.56 or 3.1 units a texel) and eight small ones (villagers, cats, other
-  hunters: 1.56), four small ones alone with three or four views. `shadow::FigureFields` (`frontend/shadow_figures.hpp`)
+  hunters: 1.56), four small ones with three or four views. `shadow::FigureFields` (`frontend/shadow_figures.hpp`)
   gives them to the characters that are biggest in the picture and lets them keep them until another is 1.3 times as big; one
   that changes maps does so softly. A character with a field is left out of the big map, and where several shadows meet
-  the darkest counts, so none is twice as dark. OpenGL asks for no fields and draws as before.
+  the darkest counts, so none is twice as dark. The player's own map is only for its hunter (`shadow::HunterFinder`): with a
+  long weapon swung the hunter is bigger than the 300 units people are, and the monster beside it was taken for it. Each time
+  that one went back to the big map, its shadow was missing in the in-between pictures, whose map of the flip before did not
+  have it: it flickered. OpenGL asks for no fields and draws as before.
   `MHF_SHADOW_FIGURES=0` turns them off, `=ab` in turns of three seconds (with `MHF_VK_GPU_TIME=1 MHF_VK_GPU_STEPS=1` the
-  GPU's steps of each turn are logged as `[lab] variant 1` with them, `0` without), `MHF_SHADOW_FIGURES_LOG=1` tells who has
-  which. `psp_shadow_figures`, `psp_shadows_vk` (`check_figures`).
+  GPU's steps of each turn are logged as `[lab] variant 1` with them, `0` without), `=large` the
+  same with the monster's field alone, `MHF_SHADOW_FIGURES_LOG=1` tells who has which, and whenever the biggest monster's
+  shadow goes to another map, with the number of such changes within half a second. `psp_shadow_figures`, `psp_shadows_vk` (`check_figures`,
+  `check_monster`).
 - *Fires* (enhancement, off by default; `--fire enhanced`, *Fire* in the Video tab; Freedom Unite): the light of a fire, whose
   strength the game rolls anew for each of its 30 pictures a second (64 to 127), is led softly, each fire with a rhythm of
   its own, and its flame is worked out in a shader in place of the 16 pictures of 16x16 pixels, with a glow and a little

@@ -27,10 +27,9 @@ set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/../../mhforever/games/mhfu/host/
              TARGET_DIRECTORY mhfu APPEND PROPERTY COMPILE_DEFINITIONS main=mhf_game_main)
 target_sources(mhfu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/game_title.cpp ${CMAKE_CURRENT_SOURCE_DIR}/profiler.cpp
                             ${CMAKE_CURRENT_SOURCE_DIR}/saved_settings.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tile_icon.cpp
-                            ${CMAKE_CURRENT_SOURCE_DIR}/title_code.cpp)
-# The tile's icon from the disc (tile_icon.cpp): the ISO reader and stb (its implementation is the frontend's).
-set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tile_icon.cpp TARGET_DIRECTORY mhfu APPEND PROPERTY INCLUDE_DIRECTORIES
-             ${CMAKE_CURRENT_SOURCE_DIR}/../../mhforever/platforms/psp/tools ${CMAKE_CURRENT_SOURCE_DIR}/../../mhforever/third_party/stb)
+                            ${CMAKE_CURRENT_SOURCE_DIR}/tile_refresh.cpp ${CMAKE_CURRENT_SOURCE_DIR}/title_code.cpp)
+# The tile's icon from the player's texture pack (tile_icon.cpp): MHForever's reader of packs and their pictures.
+target_link_libraries(mhfu PRIVATE mhf_texture_pack mhf_texture_images)
 set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/game_title.cpp TARGET_DIRECTORY mhfu APPEND PROPERTY
              COMPILE_DEFINITIONS MHF_BUILD_ID="${MHF_BUILD_ID}")
 # The releases this package plays.

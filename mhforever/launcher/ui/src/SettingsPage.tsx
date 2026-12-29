@@ -834,7 +834,7 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
   ].filter(Boolean).join(' · ');
   // The enhancements: what changes how the game is played, in one section with a part for each moment. A game gets the
   // section with its first one.
-  const hunting = [s.sharpnessGauge, s.holdToGather, ...(damage ? [s.damageNumbers] : []), ...(enhanced ? [s.monsterHealth, s.gatheringAssistance, s.hornSongs] : [])];
+  const hunting = [s.sharpnessGauge, s.holdToGather, ...(damage ? [s.damageNumbers] : []), ...(enhanced ? [s.smoothMusicChanges, s.monsterHealth, s.gatheringAssistance, s.hornSongs] : [])];
   const village = enhanced ? [s.loadouts, s.questReturn, s.keyQuests, s.hallChat, s.hallChangeEquipment, s.hallFelyneMeal] : [];
   const smithy = enhanced ? [!!s.weaponTree, s.smithyBrowse, s.trueWeaponValues] : [];
   const start = [s.skipIntro, s.fastTransitions, s.fastSupplyBox];
@@ -1023,6 +1023,10 @@ export function GameSettingsPage({ state, onChange, onChangeCopy, onRemoveCopy, 
             <div className="slabel"><b>Sharpness gauge</b><span>Shows how much of the sharpness colour is left, on the blade, in steps of 5%.</span></div>
             <Toggle on={s.sharpnessGauge ?? false} onToggle={() => onChange({ sharpnessGauge: !(s.sharpnessGauge ?? false) })} label="Sharpness gauge" />
           </div>
+          {enhanced && <div className="srow">
+            <div className="slabel"><b>Smooth music changes</b><span>Keeps the pictures even when the music changes, as at the start of a fight.</span></div>
+            <Toggle on={s.smoothMusicChanges ?? false} onToggle={() => onChange({ smoothMusicChanges: !(s.smoothMusicChanges ?? false) })} label="Smooth music changes" />
+          </div>}
           {game?.id === 'mhfu' && <div className="srow">
             <div className="slabel"><b>Monster health</b><span>Shows the health left of each large monster in your zone, at the top of the screen.</span></div>
             <Toggle on={s.monsterHealth ?? false} onToggle={() => onChange({ monsterHealth: !(s.monsterHealth ?? false) })} label="Monster health" />

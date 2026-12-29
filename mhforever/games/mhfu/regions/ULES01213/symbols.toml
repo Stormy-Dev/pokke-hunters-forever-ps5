@@ -387,3 +387,14 @@ mh_camera_aspect_culling = "executable 0x08814664 call" # the culling planes are
 # 2000 or 3000 to the camera, and start shown nearer than that to the hunter; at both comparisons (c.lt.s) f20 holds it.
 mh_village_fade       = "lobby_task.ovl 0x09ABD8F4 call"
 mh_village_fade_start = "lobby_task.ovl 0x09ABB7CC call"
+
+# The game menu without DATA INSTALL (--data-install-from-disc) and DOWNLOAD (--hide-download): games/mhfu/host/game_menu.hpp,
+# found 2026-12-28. The menu's cursor is a u32 in GameSys (+0x498).
+mh_game_menu_opened = "demo_task.ovl 0x09A61580 call" # the menu opens (its first step)
+mh_game_menu_up     = "demo_task.ovl 0x09A61634 call" # Up: v1 is the cursor less 1, stored next
+mh_game_menu_down   = "demo_task.ovl 0x09A616A0 call" # Down: v1 is the cursor plus 1, stored next
+mh_game_menu_drawn  = "demo_task.ovl 0x09A61B2C call" # a row is drawn: s2 is the next one, s1 the one before's text id (u16*)
+
+# The checksum over the saved game as it is loaded and written (found 2026-12-28; run beside SHA-1 for 15 lengths and all
+# alignments: the same digests): (data, size, digest[20]), returns 0. The host does it (host_sha1.hpp).
+mh_save_sha1 = "executable 0x089040A0 skip"

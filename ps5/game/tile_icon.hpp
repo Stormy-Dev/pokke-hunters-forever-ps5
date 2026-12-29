@@ -1,33 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// The home screen tile's icon, made on the console from the player's own disc image: the disc's background picture
-// (PSP_GAME/PIC1.PNG, 480×272) fills a 512×512 square, darker towards the bottom, and the game's logo from the disc's
-// information panel (PSP_GAME/PIC0.PNG, 310×180, its top left corner) sits over it with a soft shadow. The package
-// carries a neutral icon of its own, as it carries nothing of the game; this replaces it in the title's sce_sys once
-// the disc is there. The system copies sce_sys/icon0.png to the tile when it registers the app (a new registration,
-// e.g. through ShadowMountPlus, shows it).
+// The game's original icon for the home screen's tile, made on the console from the player's own texture pack: a square of the
+// pack's picture behind the menus, and over it the game's logo, cut out of the pack's title picture, with a soft shadow. Both are
+// found by the textures they stand for (the pack's ini), not by their files' names. Nothing of it is in the package. Without such a
+// pack, or when the logo cannot be cut out well, there is no such icon and the app's own stays. tile_refresh.hpp brings it to the tile.
 
-#include <cstdint>
+#include "texture_images.hpp"
+
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
-#include <vector>
 
 namespace mhf::ps5 {
 
-struct Rgba {
-    int width = 0, height = 0;
-    std::vector<std::uint8_t> pixels; // 4 bytes a pixel, top row first
-};
-
 constexpr int kTileIconSize = 512;
 
-// The icon from the disc's two pictures; nothing without a background. `panel` may be empty (no logo then).
-std::optional<Rgba> compose_tile_icon(const Rgba &background, const Rgba &panel);
+// The icon from the pack's two pictures, whatever their size (both show the whole screen, 480:272). `title` is let go as soon as it has
+// been used. Nothing when they do not fit; `note` says why, or how much of the title picture the logo is and how much memory it took.
+std::optional<psp::textures::Image> compose_original_icon(psp::textures::Image background, psp::textures::Image title, std::string &note);
 
-// Reads the pictures from `iso`, makes the icon and writes it to `icon_png` when it differs from what is there.
-// Returns whether it wrote; `note` says what happened (for the log).
-bool update_tile_icon(const std::filesystem::path &iso, const std::filesystem::path &icon_png, std::string &note);
+// Whether the pack (a folder or a ZIP file) has both pictures. It decodes nothing.
+bool pack_has_icon(const std::filesystem::path &pack, const std::string &disc);
+
+// The icon as a PNG; empty without one. Made once: it is kept as original-icon.png in `keep`, with original-icon.txt for what it was made
+// from (also when that gave none), and made again when the pack's files are others. `note` says what happened, for the log: no file names.
+std::string original_icon(const std::filesystem::path &pack, const std::string &disc, const std::filesystem::path &keep, std::string &note);
 
 } // namespace mhf::ps5

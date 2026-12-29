@@ -193,5 +193,28 @@ int main() {
         fields.update(f, 8, 1);
         MHF_CHECK(small(f[0]) && f[0].soft == 0.0f && f[1].field < 0);
     }
+    { // The hunter among a monster, a small monster and a cat: the same in every pose, a long weapon swung past a person's size too.
+        using Object = mhf::psp::shadow::HunterFinder::Object;
+        mhf::psp::shadow::HunterFinder finder;
+        const auto find = [&](float size) { return finder.find(std::vector<Object>{{5200, 2128.0f}, {900, 420.0f}, {1400, size}, {600, 85.0f}}); };
+        for (const float size : {232.0f, 306.0f, 331.0f, 260.0f, 420.0f, 301.0f}) MHF_CHECK(find(size) == 2);
+        // It is out of the picture: never the monster, whose shadow the player's own map would cut off.
+        MHF_CHECK(finder.find(std::vector<Object>{{5200, 2128.0f}, {900, 420.0f}}) == -1);
+        MHF_CHECK(find(310.0f) == 2);
+        // Another weapon or armour: found again as soon as it is no bigger than a person.
+        MHF_CHECK(finder.find(std::vector<Object>{{5200, 2128.0f}, {1650, 230.0f}}) == 1);
+        MHF_CHECK(finder.find(std::vector<Object>{{5200, 2128.0f}, {1650, 325.0f}}) == 1);
+        MHF_CHECK(finder.find({}) == -1);
+    }
+    { // The counter of the maps a monster's shadow goes through.
+        using mhf::psp::shadow::ShadowChanges;
+        ShadowChanges changes;
+        int soon = 0;
+        MHF_CHECK(changes.flip(10, ShadowChanges::kBig, soon) && soon == 1);
+        MHF_CHECK(!changes.flip(11, ShadowChanges::kBig, soon));
+        MHF_CHECK(changes.flip(12, ShadowChanges::kHunters, soon) && soon == 2);
+        MHF_CHECK(changes.flip(14, ShadowChanges::kBig, soon) && soon == 3);
+        MHF_CHECK(changes.flip(60, ShadowChanges::kNone, soon) && soon == 1);
+    }
     return mhf::test::finish("the characters' small maps");
 }

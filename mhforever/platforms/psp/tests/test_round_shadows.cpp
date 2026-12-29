@@ -80,6 +80,8 @@ int main() {
         return planner.hidden_round_shadow(ge, t[0], t[1], t[2]);
     };
     MHF_CHECK(!hidden(0.6f, 0.1f, 50, 50, 50, 200)); // nothing is known of this image yet
+    MHF_CHECK(!hidden(0.6f, 0.1f, 28, 20, 16, 195)); // smoke, nearly burnt out
+    MHF_CHECK(hidden(0.6f, 0.1f, 25, 25, 25, 16));   // a hunter's all the same, fading in as a zone begins
     MHF_CHECK(hidden(0.6f, 0.1f, 25, 25, 25, 255));  // a hunter's
     MHF_CHECK(hidden(0.6f, 0.1f, 25, 25, 25, 96));   // fading
     MHF_CHECK(hidden(0.2f, 0.1f, 50, 50, 50, 209));  // a monster's: another place of that size, as dark

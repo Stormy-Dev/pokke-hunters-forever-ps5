@@ -44,6 +44,8 @@ std::vector<SetupPage> setup_pages() {
         {"textures-many", [](SetupModel &m, const Pass &) {
              m.ask({Question::textures, {"MHFU HD Project", "Kaneda HD Text", "Textures_ULUS10391_final_version_2_really_final_with_all_the_monsters_and_maps", "UI only", "Village", "Test"}, 0, 3});
          }},
+        {"icon", [](SetupModel &m, const Pass &) { m.ask({Question::icon, {}, 0, 0}); }},
+        {"icon-ticked", [](SetupModel &m, const Pass &) { m.ask({Question::icon, {}, 0, 1}); }},
         {"set-up-again", [](SetupModel &m, const Pass &) { m.ask({Question::anew, {}, 0, 0}); }},
         {"checking", [](SetupModel &m, const Pass &pass) { m.begin(false), work_until(m, pass, SetupStep::check_disc, 40, 1.0); }},
         {"decrypting", [](SetupModel &m, const Pass &pass) { m.begin(false), work_until(m, pass, SetupStep::decrypt, 50, 1.0); }},
@@ -59,6 +61,7 @@ std::vector<SetupPage> setup_pages() {
         {"stop-copying", [](SetupModel &m, const Pass &) { m.progress({SetupStep::copy_files, 1, 2, {}}), m.press(SetupButton::cancel); }},
         {"drive-gone", [](SetupModel &m, const Pass &) { m.drive_gone(); }},
         {"ready", [](SetupModel &m, const Pass &) { m.finished(); }, true},
+        {"ready-tile", [](SetupModel &m, const Pass &) { m.finished(true); }, true},
     };
     for (const SetupErrorCode code : psp::setup::kSetupErrorCodes) {
         if (code == SetupErrorCode::stopped) continue;

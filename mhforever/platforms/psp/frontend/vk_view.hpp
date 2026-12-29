@@ -1,7 +1,7 @@
 #pragma once
 
 // A picture of its own for one renderer in split screen: where vk::Presenter puts a renderer's pictures in the window,
-// this keeps them in a ring of three RGBA8 images of a given size (the player's part of the window) for the compositor
+// this keeps them in a ring of four RGBA8 images of a given size (the player's part of the window) for the compositor
 // (vk_compositor.hpp) to put together. The renderer records the same letterboxed presentation pass into it; present()
 // publishes the picture once its submit was made (picture_slots.hpp).
 //
@@ -40,6 +40,7 @@ public:
     bool acquire(VkSemaphore acquired, std::uint32_t &index) override;
     void record(VkCommandBuffer cmd, std::uint32_t index, const Layer *layers, std::size_t count) override;
     [[nodiscard]] VkSemaphore rendered(std::uint32_t) const override { return VK_NULL_HANDLE; }
+    void meant(std::chrono::steady_clock::time_point when) override { meant_ = when; }
     // Publishes the picture: it becomes the latest. Call it after the submit that drew it.
     bool present(std::uint32_t index) override;
 
@@ -47,12 +48,15 @@ public:
     struct Picture {
         int slot = -1; // -1: nothing published yet
         std::uint64_t serial = 0;
+        PictureSlots::Clock::time_point published{};
         VkImage image{};
         VkImageView view{}; // in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
     };
     // Holds the latest picture: it is not drawn into again before release(slot), which may only be called once the GPU
     // is done with everything submitted that reads it.
-    Picture latch();
+    Picture latch() { return picture(slots_.latch()); }
+    // The compositor's, for `now`.
+    Picture latch(PictureOrder order, PictureSlots::Clock::time_point now) { return picture(slots_.latch(order, now)); }
     void release(int slot) { slots_.release(slot); }
     [[nodiscard]] std::uint64_t serial() const { return slots_.serial(); }
     [[nodiscard]] VkImageView view(int slot) const { return images_[static_cast<std::size_t>(slot)].view; }
@@ -88,6 +92,8 @@ private:
     PicturePass pass_;
     std::array<Slot, PictureSlots::kSlots> images_{};
     PictureSlots slots_;
+    PictureSlots::Clock::time_point meant_{}; // of the next present(); the renderer's thread only
+    [[nodiscard]] Picture picture(const PictureSlots::Latched &l) const;
     std::mutex listener_mutex_;
     std::function<void()> listener_;
 
@@ -135,6 +141,7 @@ public:
     bool acquire(VkSemaphore acquired, std::uint32_t &index) override;
     void record(VkCommandBuffer cmd, std::uint32_t index, const Layer *layers, std::size_t count) override;
     [[nodiscard]] VkSemaphore rendered(std::uint32_t) const override { return VK_NULL_HANDLE; }
+    void meant(std::chrono::steady_clock::time_point when) override;
     bool present(std::uint32_t index) override;
 
 private:

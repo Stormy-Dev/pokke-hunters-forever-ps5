@@ -307,14 +307,23 @@ struct SetupRenderer::Impl {
                 const Color dark{0.40f, 0.08f, 0.03f}, bright{0.60f, 0.16f, 0.06f};
                 block(left - 6, y - 6, w + 12, height + 12, 20, kAmber);
                 block(left, y, w, height, 15, bright, 1.0f, 0.0f, &dark);
-                line(left + 30, middle - 13, left + 45, middle, 7, kAmber);
-                line(left + 45, middle, left + 30, middle + 13, 7, kAmber);
+                if (o.box == SetupView::Option::Box::none) {
+                    line(left + 30, middle - 13, left + 45, middle, 7, kAmber);
+                    line(left + 45, middle, left + 30, middle + 13, 7, kAmber);
+                }
             } else {
                 block(left, y, w, height, 15, {0.99f, 0.93f, 0.78f}, 0.55f);
                 block(left, y, w, height, 15, kDimInk, 0.75f, 3.0f);
             }
-            fitted(left + 74, o.detail.empty() ? middle + 14 : middle - 4, o.title, 38, 28, w - 110, on ? kCream : kInk, Face::bold, false);
-            if (!o.detail.empty()) fitted(left + 74, middle + 36, o.detail, 30, 24, w - 110, on ? kCream : kDimInk, Face::semibold, false);
+            const bool box = o.box != SetupView::Option::Box::none;
+            const float in = box ? 98.0f : 74.0f;
+            if (box) {
+                block(left + 28, middle - 23, 46, 46, 9, on ? kAmber : kDimInk);
+                block(left + 33, middle - 18, 36, 36, 5, kCream);
+                if (o.box == SetupView::Option::Box::ticked) line(left + 40, middle + 1, left + 48, middle + 9, 7, kRed), line(left + 48, middle + 9, left + 62, middle - 9, 7, kRed);
+            }
+            fitted(left + in, o.detail.empty() ? middle + 14 : middle - 4, o.title, 38, 28, w - in - 36, on ? kCream : kInk, Face::bold, false);
+            if (!o.detail.empty()) fitted(left + in, middle + 36, o.detail, 30, 24, w - in - 36, on ? kCream : kDimInk, Face::semibold, false);
         }
         if (visible < count) { // there are more: where this part of the list is
             const float all = static_cast<float>(visible) * (height + gap) - gap, part = all * static_cast<float>(visible) / static_cast<float>(count);

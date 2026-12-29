@@ -20,7 +20,8 @@ class LateFlips {
 public:
     using Clock = std::chrono::steady_clock;
     // The first are the game's thread's, the others the drawing thread's. Some lie within others (the lists hold all the drawing).
-    enum Step { kDisc, kOverlay, kInterpreted, kDrawWait, kLists, kShadowPlan, kTextures, kPackTextures, kPipelines, kMemory, kWaitGpu, kAcquire,
+    enum Step { kDisc, kOverlay, kInterpreted, kDrawWait, kLists, kVertices, kAssembled, kShadowPlan, kShadowSetup, kShadowMaps, kTextures,
+                kTextureChecks, kTextureLooks, kPackLookups, kHdText, kPackTextures, kPipelines, kMemory, kWaitGpu, kAcquire,
                 kQueueLock, kSubmit, kPresent, kReadback, kBetween, kSteps };
     static constexpr int kFirstDrawing = kLists;
 
@@ -68,8 +69,19 @@ public:
         s.fade = fade;
     }
 
-    // The game's thread, at its flip: the run's time, its CPU time so far, and the longest wait of one of its threads since the last flip.
-    void flip(const std::string &tag, std::uint64_t now_us, std::uint64_t cpu_us, const char *wait, const std::string &object, std::uint64_t wait_us) {
+    // The game's thread: the test autopilot turns this player's view (from 0) now, so that [late] and [pictures] can tell it.
+    static void turning(int player, bool now) {
+        seen().turning = now;
+        if (player >= 0 && player < kPlayers) views_turning()[static_cast<std::size_t>(player)].store(now, std::memory_order_relaxed);
+    }
+    [[nodiscard]] static bool turning(std::size_t player) {
+        return player < views_turning().size() && views_turning()[player].load(std::memory_order_relaxed);
+    }
+
+    // The game's thread, at its flip: the run's time, its CPU time so far, the longest wait of one of its guest threads since the last
+    // flip, and what the guest thread that flips waited for.
+    void flip(const std::string &tag, std::uint64_t now_us, std::uint64_t cpu_us, const char *wait, const std::string &object, std::uint64_t wait_us,
+              std::string waited = {}) {
         Flip &f = flips_[flipped_ % kSize];
         const Screen &s = seen();
         const auto now = Clock::now();
@@ -79,11 +91,13 @@ public:
         f.spent = std::exchange(spent(), Spent{});
         f.covered = s.covered;
         f.fade = s.fade;
+        f.turning = s.turning;
         f.since = s.until != Clock::time_point{} ? std::chrono::duration<float>(now - s.until).count() : -1.0f;
         f.wait = wait;
         f.wait_ms = static_cast<float>(wait_us) / 1000.0f;
         f.object.fill('\0');
         std::copy_n(object.begin(), std::min(object.size(), f.object.size() - 1u), f.object.begin());
+        f.waited = std::move(waited);
         last_us_ = now_us;
         last_cpu_ = cpu_us;
         ++flipped_;
@@ -106,15 +120,18 @@ public:
 private:
     static constexpr std::size_t kSize = 256; // pictures kept: the drawing thread is never this far behind the game's
     static constexpr std::uint64_t kLater = 60;
-    static constexpr std::array<const char *, kSteps> kNames{"disc", "overlay", "interpreted", "waiting for the drawing", "lists", "shadow plan", "textures",
-                                                             "pack textures", "pipelines", "new memory", "wait gpu", "acquire", "queue lock", "submit",
+    static constexpr int kPlayers = 4;
+    static constexpr std::array<const char *, kSteps> kNames{"disc", "overlay", "interpreted", "waiting for the drawing", "lists", "vertices",
+                                                             "assembled and drawn", "shadow plan", "shadow setup", "shadow maps", "textures",
+                                                             "texture checks", "texture looks", "pack lookups", "HD text", "pack textures",
+                                                             "pipelines", "new memory", "wait gpu", "acquire", "queue lock", "submit",
                                                              "present", "readback", "in-between"};
     struct Spent {
         std::array<float, kSteps> ms{};
         std::array<std::uint32_t, kSteps> count{};
     };
     struct Screen {
-        bool covered{};
+        bool covered{}, turning{};
         int fade{};
         Clock::time_point from{}, until{};
     };
@@ -122,15 +139,20 @@ private:
         double at{};
         float gap{}, cpu{}, since{}, wait_ms{};
         Spent spent;
-        bool covered{};
+        bool covered{}, turning{};
         int fade{};
         const char *wait{""};
         std::array<char, 24> object{};
+        std::string waited; // the flipping thread's own waits (Kernel::take_waited)
     };
     struct Drawn {
         float gap{}, cpu{};
         Spent spent;
     };
+    static std::array<std::atomic<bool>, kPlayers> &views_turning() {
+        static std::array<std::atomic<bool>, kPlayers> views{};
+        return views;
+    }
     static Spent &spent() {
         static thread_local Spent mine;
         return mine;
@@ -162,10 +184,12 @@ private:
             std::snprintf(part, sizeof part, ", %.2f s after a cover, fade %d", static_cast<double>(f.since), f.fade);
             line += part;
         }
+        if (f.turning) line += ", turning";
         std::snprintf(part, sizeof part, "; game: cpu %.1f, longest wait %.1f (%s '%s')", static_cast<double>(f.cpu), static_cast<double>(f.wait_ms), f.wait,
                       f.object.data());
         line += part;
         steps(line, f.spent, 0, kFirstDrawing);
+        if (!f.waited.empty()) line += "; its thread waited: " + f.waited;
         if (drawn) {
             std::snprintf(part, sizeof part, "; drawing: gap %.1f, cpu %.1f", static_cast<double>(d.gap), static_cast<double>(d.cpu));
             line += part;

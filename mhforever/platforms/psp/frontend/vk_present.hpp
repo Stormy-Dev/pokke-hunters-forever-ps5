@@ -15,6 +15,7 @@
 #include "vk_context.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -53,6 +54,8 @@ public:
     [[nodiscard]] virtual VkSemaphore rendered(std::uint32_t index) const = 0;
     // Hands the image on, once the command buffer drawing it was submitted. False when the device is lost.
     virtual bool present(std::uint32_t index) = 0;
+    // Before present: when that picture was meant to show, where whoever shows it can wait for that (none: as it comes).
+    virtual void meant(std::chrono::steady_clock::time_point) {}
 };
 
 // The presentation pass both kinds of target record: pictures letterboxed into a colour image cleared to black.

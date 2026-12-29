@@ -1688,7 +1688,7 @@ GLuint GlBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
         // A 512-tall texture drawn lower than before has another pack key.
         const bool rekey = packs_on && info.height == 512 && t.max_seen_v != t.keyed_max_v;
         // A text page drawn before a glyph sheet arrived: drawn again with it.
-        const bool hd_outdated = t.shown == kHdTextImage && hd_text_->outdated(info.address);
+        const bool hd_outdated = t.shown == kHdTextImage && hd_text_->outdated(info.address, frame_);
         t.hash = hash;
         t.texels = texels;
         if (t.texture == 0 || changed || rekey || hd_outdated) {
@@ -1792,11 +1792,11 @@ GLuint GlBackend::draw_hd_text(const gpu::Ge &ge, const gpu::Ge::TextureInfo &in
     sent_params_.clear(); // the name may have been another texture's
     gl_.BindTexture(GL_TEXTURE_2D, texture);
     if (update.whole) {
-        gl_.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, hw, hh, 0, GL_RGBA, GL_UNSIGNED_BYTE, page.pixels.data());
+        gl_.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, hw, hh, 0, GL_RGBA, GL_UNSIGNED_BYTE, page.pixels.get());
     } else {
         gl_.PixelStorei(GL_UNPACK_ROW_LENGTH, hw);
         gl_.TexSubImage2D(GL_TEXTURE_2D, 0, update.x, update.y, update.width, update.height, GL_RGBA, GL_UNSIGNED_BYTE,
-                          page.pixels.data() + static_cast<std::size_t>(update.y) * static_cast<std::size_t>(hw) + static_cast<std::size_t>(update.x));
+                          page.pixels.get() + static_cast<std::size_t>(update.y) * static_cast<std::size_t>(hw) + static_cast<std::size_t>(update.x));
         gl_.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     }
     gl_.GenerateMipmap(GL_TEXTURE_2D);
@@ -3044,6 +3044,9 @@ void GlBackend::shadow_mask_effect(RenderTarget &rt, GLint first, GLsizei count,
     const bool lifted = use.lifted;
     gl_.ColorMask(lifted ? GL_FALSE : GL_TRUE, lifted ? GL_TRUE : GL_FALSE, GL_FALSE, GL_TRUE); // a glow into g, the rest into r
     gl_.DepthMask(GL_FALSE);
+    // The in-between pictures take this mask too, where what moves stands elsewhere already: what it hides of an effect goes in as
+    // well, or its outline at the flip stayed as a dark copy of it (as VulkanBackend::mask_pipeline).
+    if (interpolate_) gl_.Disable(GL_DEPTH_TEST);
     gl_.Enable(GL_BLEND);
     gl_.BlendEquationSeparate(GL_FUNC_ADD, GL_MIN); // covered gathered; the nearest depth kept
     gl_.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ONE, GL_ONE);

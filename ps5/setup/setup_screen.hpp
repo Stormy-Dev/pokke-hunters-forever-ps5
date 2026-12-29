@@ -45,12 +45,12 @@ private:
 // then what is left of the page, the bar's end and "Ready!" take less than two seconds together.
 class SetupPacer {
 public:
-    static constexpr double kPage = 1.0, kReady = 0.9; // seconds
+    static constexpr double kPage = 1.0, kReady = 0.9, kNews = 3.0; // seconds
     [[nodiscard]] const SetupView &show(SetupView now, double seconds);
     // Whether what is shown is where the buttons go: a page that is still to come takes none.
     [[nodiscard]] bool current() const { return current_; }
     void pressed() { answered_ = true; } // after an answer the next page comes at once
-    [[nodiscard]] bool over(double seconds) const { return shown_.cheering && seconds - since_ >= kReady; }
+    [[nodiscard]] bool over(double seconds) const { return shown_.cheering && seconds - since_ >= (shown_.news ? kNews : kReady); }
 
 private:
     SetupView shown_;

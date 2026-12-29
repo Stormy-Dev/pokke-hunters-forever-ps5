@@ -54,6 +54,10 @@ too little memory: `JOBS=2 toolchain/make-app.sh`.
 If something is missing or wrong with the image, the screen says what, and goes on by itself once it is there.
 With both discs on the console it asks which one to play; hold L1 at the start to choose again.
 
+The app has its own icon on the home screen. With a texture pack that has the pictures for it (the background of the
+menus and the title screen), the setup also offers "Use the original game icon": the app then makes the tile's icon from your pack. To
+change that later hold L1 at the start. Without the pack the tile has the app's own icon again.
+
 **Yours alone.** The app may be shared under the GPL-3. What it makes on your console (`/data/mhforever/games/`) comes from your disc, like the image itself:
 keep it to yourself.
 
@@ -84,7 +88,8 @@ yourself.
 |---|---|
 | your disc image | an `.iso` with any name, in `/data/mhforever/games/` or anywhere sensible on the console or a drive; the app finds it, and offers to copy it from a USB drive |
 | `/data/mhforever/games/<DISC_ID>/` | what the app makes from it (`executable.elf`, `mhfu-<DISC_ID>.code`, and `starts.txt` while a start has not proven good), and an image it copied from USB; for a development build without recompiled code also `mhfu-<DISC_ID>.so` |
-| `/data/mhforever/setup.txt` | the disc image and texture pack used last; delete it to have the app look for everything again |
+| `/data/mhforever/setup.txt` | the disc image and texture pack used last, and which icon the tile has; delete it to have the app look for everything again |
+| `/data/mhforever/original-icon.png`, `original-icon.txt` | the icon made from your texture pack, and what it was made from; made again when the pack changes |
 | `/data/mhforever/disc.txt` | only with both discs there: the one to start, `US` or `EU`. The app asks once and writes it; hold L1 at the start to choose again |
 | `/data/mhforever/memstick/` | the saves of the player who starts the game |
 | `/data/mhforever/users/user-<id>/memstick/` | the saves of every other PS5 user who joins |

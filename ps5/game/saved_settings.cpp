@@ -30,6 +30,11 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
         const std::string *v = value(name);
         return v != nullptr && *v == "true";
     };
+    // What is on for a new player: only the menu's "false" turns it off.
+    auto on_by_default = [&](const std::string &name) {
+        const std::string *v = value(name);
+        return v == nullptr || *v != "false";
+    };
     // A number, passed on unless it is the game's default.
     auto number = [&](const std::string &name, const char *flag, std::string_view default_value) {
         const std::string *v = value(name);
@@ -61,8 +66,9 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
         args.insert(args.end(), {"--hud-size", *hud});
     }
 
-    if (on("option.widescreen")) args.push_back("--widescreen");
-    if (on("option.smaa")) args.push_back("--smaa");
+    // The console's picture: the whole TV, smooth edges and the projected shadows, as measured on it with four players.
+    if (on_by_default("option.widescreen")) args.push_back("--widescreen");
+    if (on_by_default("option.smaa")) args.push_back("--smaa");
     if (const std::string *filter = value("option.textureFilter"); filter != nullptr && (*filter == "linear" || *filter == "nearest")) {
         args.insert(args.end(), {"--texture-filter", *filter});
     }
@@ -72,7 +78,7 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
     if (const std::string *mips = value("option.packMipmaps"); mips == nullptr || *mips != "false") args.push_back("--pack-mipmaps");
     number("option.anisotropy", "--anisotropy", "16");
     // The shadows' settings travel even while they are off, so that turning them on in the menu finds them.
-    if (on("option.projectedShadows")) args.push_back("--projected-shadows");
+    if (on_by_default("option.projectedShadows")) args.push_back("--projected-shadows");
     if (const std::string *whole = value("option.wholeMapShadows"); whole != nullptr && *whole == "false") {
         args.push_back("--no-whole-map-shadows");
     }
@@ -81,6 +87,7 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
     }
     // The fires' softer light and finer flames are on unless turned off.
     if (const std::string *fire = value("option.fire"); fire == nullptr || *fire != "original") args.insert(args.end(), {"--fire", "enhanced"});
+    if (value("option.shadowQuality") == nullptr) args.insert(args.end(), {"--shadow-quality", "2"});
     number("option.shadowQuality", "--shadow-quality", "0");
     number("option.shadowDarkness", "--shadow-darkness", "50");
 
@@ -90,6 +97,7 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
     if (on("option.holdToGather")) args.push_back("--hold-to-gather");
     if (on("option.trueWeaponValues")) args.push_back("--true-weapon-values");
     if (on("option.fastSupplyBox")) args.push_back("--fast-supply-box");
+    if (value("option.villageDrawDistance") == nullptr) args.insert(args.end(), {"--village-draw-distance", "400"}); // the menu's most
     number("option.villageDrawDistance", "--village-draw-distance", "100");
     if (on("option.sharpnessGauge")) args.push_back("--sharpness-gauge");
     if (on("option.fpsCounter")) args.push_back("--fps-counter");
@@ -98,6 +106,8 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
     }
     if (on("option.loadouts")) args.push_back("--loadouts");
     if (on("option.fastTransitions")) args.push_back("--fast-transitions");
+    // On unless turned off: otherwise the game stands still while the music it stops plays out.
+    if (const std::string *music = value("option.smoothMusicChanges"); music == nullptr || *music != "false") args.push_back("--smooth-music-changes");
     if (on("option.questReturn")) args.push_back("--quest-return");
     if (on("option.keyQuests")) args.push_back("--key-quests");
     if (on("option.hallChat")) args.push_back("--hall-chat");

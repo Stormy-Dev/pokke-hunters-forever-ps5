@@ -530,6 +530,7 @@ Json default_settings() {
     s["widescreen"] = false; // the 3D fills a window wider than the PSP's screen (the in-game menu changes it too)
     s["trueWeaponValues"] = false; // menus show attack and element without the game's display multipliers
     s["fastTransitions"] = false; // the black and loading screens outside quests run without waiting
+    s["smoothMusicChanges"] = false; // no standing still while the music that is stopped plays out
     s["questReturn"] = false; // "Return from Quest" in the Start menu once a solo quest is done
     s["keyQuests"] = false; // a label on the key quests at the quest counters
     s["hallChat"] = false; // the players of an online hall write to each other (T key)
@@ -2274,7 +2275,7 @@ void Launcher::import_game_controls() {
                 // the launcher's own names. Only these settings; apply_settings checks each value.
                 static constexpr std::string_view kGameOptions[] = {"damageNumbers", "damageOnlyMine", "damageStyle",
                                                                     "damageSize", "damageDuration", "damageSpread",
-                                                                    "gatheringAssistance", "holdToGather", "trueWeaponValues", "fastSupplyBox", "fastTransitions", "questReturn", "keyQuests", "loadouts", "weaponTree", "hallChat", "sharpnessGauge", "monsterHealth", "monsterHealthNumbers", "analogCamera", "pspControls", "scale", "fps",
+                                                                    "gatheringAssistance", "holdToGather", "trueWeaponValues", "fastSupplyBox", "fastTransitions", "smoothMusicChanges", "questReturn", "keyQuests", "loadouts", "weaponTree", "hallChat", "sharpnessGauge", "monsterHealth", "monsterHealthNumbers", "analogCamera", "pspControls", "scale", "fps",
                                                                     "analogCameraTurnSpeed", "analogCameraTiltSpeed",
                                                                     "mouseCamera", "mouseCameraSpeed", "textureFilter", "smaa", "fpsCounter", "packMipmaps", "anisotropy",
                                                                     "projectedShadows", "wholeMapShadows", "shadowQuality",
@@ -2661,7 +2662,7 @@ void Launcher::apply_settings(const std::string &disc_id, const Json &partial) {
         s["smoothTextures"] = smooth;
         s["textureFilter"] = smooth ? "linear" : "auto";
     }
-    for (const char *key : {"fullscreen", "smaa", "fpsCounter", "packMipmaps", "projectedShadows", "wholeMapShadows", "widescreen", "integerScale", "controlsHintSeen", "trueWeaponValues", "fastSupplyBox", "fastTransitions", "questReturn", "keyQuests", "loadouts", "hallChat", "hallChangeEquipment", "hallFelyneMeal", "sharpnessGauge", "monsterHealth", "monsterHealthNumbers", "smithyBrowse", "smithyLayout",
+    for (const char *key : {"fullscreen", "smaa", "fpsCounter", "packMipmaps", "projectedShadows", "wholeMapShadows", "widescreen", "integerScale", "controlsHintSeen", "trueWeaponValues", "fastSupplyBox", "fastTransitions", "smoothMusicChanges", "questReturn", "keyQuests", "loadouts", "hallChat", "hallChangeEquipment", "hallFelyneMeal", "sharpnessGauge", "monsterHealth", "monsterHealthNumbers", "smithyBrowse", "smithyLayout",
                             "analogCamera", "pspControls", "mouseCamera", "hornSongs", "gatheringAssistance", "holdToGather", "skipIntro", "fucDosAudio", "fucHornTweak", "fucLaoEarlyKill", "fucFullChest",
                             "fucDrinkBuff", "fdxHoldToGather", "fdxTrueRaw", "fdxLaoEarlyKill", "fdxSnsDebuff", "fdxFileReplacer",
                             "fdxFelyneSkills", "fdxDrinkBuff", "fdxInstantSupply", "fdxOfflineTreasure"}) {
@@ -3543,6 +3544,7 @@ Launcher::LaunchPlan Launcher::plan_launch(const std::string &game_id) {
         plan.args.push_back("--true-weapon-values");
     }
     if (s["fastTransitions"].as_bool()) plan.args.push_back("--fast-transitions");
+    if (s["smoothMusicChanges"].as_bool()) plan.args.push_back("--smooth-music-changes");
     if (s["questReturn"].as_bool()) plan.args.push_back("--quest-return");
     if (s["keyQuests"].as_bool()) plan.args.push_back("--key-quests");
     if (s["hallChat"].as_bool()) plan.args.push_back("--hall-chat");

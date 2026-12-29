@@ -81,14 +81,16 @@ bool Planner::quality_changed() {
 }
 
 TextureLook Planner::look_at_texture(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, std::uint16_t max_seen_v,
-                                     std::vector<std::uint32_t> &pixels) {
+                                     std::vector<std::uint32_t> &pixels, bool decoded) {
     TextureLook look;
     // Which textures really have holes (leaves, fronds): the game leaves the alpha test on for plain rock and ground too.
     if (info.format == 0) {
         look.holes = 0.0f; // 5650: no alpha
     } else {
-        pixels.resize(static_cast<std::size_t>(info.width) * info.height);
-        ge.decode_texture(pixels.data());
+        if (!decoded) {
+            pixels.resize(static_cast<std::size_t>(info.width) * info.height);
+            ge.decode_texture(pixels.data());
+        }
         std::size_t clear = 0;
         for (const std::uint32_t px : pixels) clear += (px >> 24u) < 128u ? 1u : 0u;
         look.holes = pixels.empty() ? 0.0f : static_cast<float>(clear) / static_cast<float>(pixels.size());
@@ -241,11 +243,14 @@ bool Planner::hidden_round_shadow(const gpu::Ge &ge, const gpu::Vertex &a, const
 }
 
 // The game's own round shadows under hunters and monsters: over the ground without writing the depth, always the same dark
-// grey, and nothing else that dark was drawn with this alpha test.
+// grey, and nothing else that dark was drawn with this alpha test. One that fades is one too when it is truly grey: after a load the
+// characters fade in with their round shadows, before the image was learnt from a whole one, and for eight flips both shadows
+// were in the picture.
 bool Planner::hidden_round_shadow_rule(const gpu::Ge &ge, const gpu::Vertex &a) {
-    if ((ge.reg(kZWriteDisable) & 1u) == 0 || ge.reg(kBlendMode) != 0x32u || a.a < 250.0f || ge.reg(kAlphaTest) != 0x00FF0006u) return false;
+    if ((ge.reg(kZWriteDisable) & 1u) == 0 || ge.reg(kBlendMode) != 0x32u || ge.reg(kAlphaTest) != 0x00FF0006u) return false;
     const auto dark_grey = [](float value) { return value >= 15.0f && value <= 35.0f; };
     if (!dark_grey(a.r) || !dark_grey(a.g) || !dark_grey(a.b)) return false;
+    if (a.a < 250.0f && std::max({a.r, a.g, a.b}) - std::min({a.r, a.g, a.b}) > 1.0f) return false;
     return live_ != nullptr && live_->shadow.load(std::memory_order_relaxed);
 }
 
@@ -533,15 +538,22 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
         float c[3];
         centre_of(g, c);
         const float distance = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
-        // The player's model is the most detailed of the people on screen (monsters are bigger; villagers, even close to the
-        // camera, have about half its triangles).
-        if (g.skinned && g.size() <= 300.0f && (hunter == nullptr || g.triangles > hunter->triangles)) hunter = &g;
         if (g.skinned && distance < hunter_distance) {
             hunter_distance = distance;
             if (fallback == nullptr || distance <= hunter_distance) fallback = &g;
         }
     }
-    if (hunter == nullptr) hunter = fallback; // only something big is around: the nearest
+    skinned_.clear();
+    skinned_groups_.clear();
+    for (const Group &g : groups_) {
+        if (g.triangles == 0 || !g.skinned) continue;
+        skinned_.push_back({g.triangles, g.size()});
+        skinned_groups_.push_back(&g);
+    }
+    if (const int found = hunter_finder_.find(skinned_); found >= 0) hunter = skinned_groups_[static_cast<std::size_t>(found)];
+    if (hunter == nullptr) hunter = fallback; // only something big is around: the nearest, for where the map lies
+    // The player's own map is for no monster: its shadow would be cut off at the map's edge.
+    const bool own_map = hunter != nullptr && hunter->size() <= HunterFinder::kArmed;
     float center[3] = {0.0f, 0.0f, -reach_ * 0.5f};
     if (hunter != nullptr) centre_of(*hunter, center);
 
@@ -1088,10 +1100,12 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
         normals_.clear();
         points_.clear();
         std::vector<std::uint32_t> &points = sources_;
-        points.resize(vertices_.size() / 5u);
+        constexpr std::uint32_t kUnknown = ~0u;
+        points.assign(vertices_.size() / 5u, kUnknown);
         // Points are told apart by where they are in the world, not by their memory: the scenery is cut into pieces that do not
         // share vertices, and each piece would show its own edge otherwise.
-        const auto point_of = [&](std::uint32_t vertex) {
+        const auto point_of = [&](std::uint32_t vertex) { // three times its number, which is where its normal is; looked up once
+            if (points[vertex] != kUnknown) return points[vertex];
             const float *p = vertices_.data() + static_cast<std::size_t>(vertex) * 5u;
             const float d[3] = {p[0] - world_origin[0], p[1] - world_origin[1], p[2] - world_origin[2]};
             const auto cell = [&](const float *axis) {
@@ -1099,9 +1113,12 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
                 return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(along / 6.0f + 0.5f)) & 0x1FFFFF);
             };
             const std::uint64_t key = (cell(right) << 42u) | (cell(up) << 21u) | cell(dir);
-            const auto [it, added] = points_.try_emplace(key, static_cast<std::uint32_t>(normals_.size() / 3u));
-            if (added) normals_.insert(normals_.end(), 3u, 0.0f);
-            return it->second;
+            std::uint32_t &known = points_[key | 1ull << 63u]; // 0: new; the map's keys are never 0
+            if (known == 0u) {
+                normals_.insert(normals_.end(), 3u, 0.0f);
+                known = static_cast<std::uint32_t>(normals_.size() / 3u);
+            }
+            return points[vertex] = (known - 1u) * 3u;
         };
         // Rock the game's list names is never a buried wall, and neither is a piece that rises well over the ground: a face of rock is
         // cut into triangles, and its lower one looks like a buried wall while its upper one shows what it is part of.
@@ -1122,6 +1139,9 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
             return d.count != 0 && d.target == address && (!d.cutout || (d.holes < 0.3f && !d.translucent)) && !air(d) && !g.skinned &&
                    !backdrop(g) && (!shell(d) || d.listed == 2);
         };
+        solid_.resize(draws_.size());
+        for (std::size_t i = 0; i < draws_.size(); ++i) solid_[i] = solid(draws_[i]) ? 1 : 0;
+        const auto is_solid = [&](const Draw &d) { return solid_[static_cast<std::size_t>(&d - draws_.data())] != 0; };
         // Which side of a triangle is the outside. A piece of the scenery keeps the order of its corners, so the same order means the
         // same side all over it. Turned to the camera triangle by triangle instead, the faces it cannot see (the back of a mound)
         // turned upside down and bent the light of their neighbours as it walked and turned (zone 8 of the forest and hills). A
@@ -1200,11 +1220,12 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
         // the hunter came in); only a zone with no clear order waits for the camera to settle.
         const bool settled = frame_ - piece_sides_since_ >= kSidesSettle;
         if (!zone_order_final_ && !judged) {
+            constexpr std::int8_t kEdgeTold = 2;
             edges_.clear();
             float up_area = 0.0f, down_area = 0.0f;
             std::size_t pieces = 0, triangles = 0, opposite = 0, along = 0, up_count = 0, down_count = 0;
             for (const Draw &d : draws_) {
-                if (!solid(d)) continue;
+                if (!is_solid(d)) continue;
                 ++pieces;
                 for (std::uint32_t v = d.first; v + 3u <= d.first + d.count; v += 3u, ++triangles) {
                     const float *a = vertices_.data() + static_cast<std::size_t>(v) * 5u, *b = a + 5, *c = a + 10;
@@ -1221,8 +1242,9 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
                     for (int k = 0; k < 3; ++k) {
                         const std::uint32_t p = at[k], q = at[(k + 1) % 3];
                         const std::int8_t way = p < q ? 1 : -1;
-                        const auto [it, added] = edges_.try_emplace(static_cast<std::uint64_t>(std::min(p, q)) << 32u | std::max(p, q), way);
-                        if (!added && it->second != 0) (it->second == way ? along : opposite)++, it->second = 0; // the first two at it
+                        std::int8_t &seen = edges_[static_cast<std::uint64_t>(std::min(p, q)) << 32u | std::max(p, q)]; // never 0: p != q
+                        if (seen == 0) seen = way;
+                        else if (seen != kEdgeTold) (seen == way ? along : opposite)++, seen = kEdgeTold; // the first two at it
                     }
                 }
             }
@@ -1253,7 +1275,7 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
         sides_built_settling_ = frame_ - piece_sides_since_ < kSidesSettle;
         draw_sides_.assign(draws_.size(), 0);
         for (std::size_t i = 0; i < draws_.size(); ++i) {
-            if (solid(draws_[i])) draw_sides_[i] = static_cast<std::int8_t>((zone_order_ == 1 || zone_order_ == -1) && !zone_flat_by_piece_ ? zone_order_ : outside(draws_[i]));
+            if (solid_[i] != 0) draw_sides_[i] = static_cast<std::int8_t>((zone_order_ == 1 || zone_order_ == -1) && !zone_flat_by_piece_ ? zone_order_ : outside(draws_[i]));
         }
         static const bool sides_log = std::getenv("MHF_SHADOW_LOG") != nullptr;
         if (sides_log) {
@@ -1261,7 +1283,7 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
             int pieces = 0, changed_lying = 0, changed_upright = 0, ups[2] = {}, upright[2] = {}, side_up[2] = {};
             for (std::size_t i = 0; i < draws_.size(); ++i) {
                 const Draw &d = draws_[i];
-                if (!solid(d)) continue;
+                if (!is_solid(d)) continue;
                 ++pieces;
                 float facing_up = 0.0f, total = 0.0f, to_camera = 0.0f;
                 for (std::uint32_t v = d.first; v + 3u <= d.first + d.count; v += 3u) {
@@ -1285,21 +1307,20 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
                          pieces, changed_lying, changed_upright, ups[1], ups[0], side_up[1], side_up[0], upright[1], upright[0]);
         }
         for (const Draw &d : draws_) {
-            if (!solid(d)) continue;
+            if (!is_solid(d)) continue;
             const int side = draw_sides_[static_cast<std::size_t>(&d - draws_.data())];
             for (std::uint32_t v = d.first; v + 3u <= d.first + d.count; v += 3u) {
                 const float *a = vertices_.data() + static_cast<std::size_t>(v) * 5u, *b = a + 5, *c = a + 10;
                 const float e0[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, e1[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
                 float n[3];
                 cross(e0, e1, n);
-                if (seam(d, a) || (may_be_buried(d) && buried_wall(a))) { // neither must bend the ground around them
-                    for (std::uint32_t k = 0; k < 3u; ++k) points[v + k] = point_of(v + k) * 3u;
+                if (seam(d, a) || (buried_wall(a) && may_be_buried(d))) { // neither must bend the ground around them
+                    for (std::uint32_t k = 0; k < 3u; ++k) (void)point_of(v + k);
                     continue;
                 }
                 turn_out(a, n, side);
                 for (std::uint32_t k = 0; k < 3u; ++k) {
-                    const std::uint32_t at = point_of(v + k) * 3u;
-                    points[v + k] = at;
+                    const std::uint32_t at = point_of(v + k);
                     for (std::uint32_t j = 0; j < 3u; ++j) normals_[at + j] += n[j];
                 }
             }
@@ -1311,13 +1332,13 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
             return x * x * (3.0f - 2.0f * x);
         };
         for (const Draw &d : draws_) {
-            if (!solid(d)) continue;
+            if (!is_solid(d)) continue;
             const int side = draw_sides_[static_cast<std::size_t>(&d - draws_.data())];
             for (std::uint32_t v = d.first; v + 3u <= d.first + d.count; v += 3u) {
                 float r[3] = {reach(points[v]), reach(points[v + 1u]), reach(points[v + 2u])};
                 // Thin upright strips between pieces of the ground are seams, not sides of anything.
                 const float *t = vertices_.data() + static_cast<std::size_t>(v) * 5u;
-                if (seam(d, t) || (may_be_buried(d) && buried_wall(t))) continue;
+                if (seam(d, t) || (buried_wall(t) && may_be_buried(d))) continue;
                 // Normals are shared at the corners, which keeps low polygons from showing, but where a face of rock meets the ground its
                 // corners lean up with the ground and its lower triangles would take the sun. What clearly turns away from it stays dark.
                 // Only steep faces that stand tall: the ground's slopes and its small steps (the jungle's camp showed them as dark lines)
@@ -1447,7 +1468,7 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
     // The player and what it carries, on a small map of its own.
     player_groups_.clear();
     p.player_half = 0.0f;
-    if (hunter != nullptr) {
+    if (own_map) {
         p.player_half = 800.0f;
         float c[3];
         centre_of(*hunter, c);
@@ -1471,7 +1492,7 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
             if (&g == hunter || (!g.skinned && g.size() <= 400.0f && dx * dx + dy * dy + dz * dz < 350.0f * 350.0f)) player_groups_.push_back(i);
         }
     }
-    place_figures(hunter, world_origin, p);
+    place_figures(own_map ? hunter : nullptr, world_origin, p);
     // What was mapped stays, for the in-between pictures to map it again with the characters where they are by then.
     Kept &kept = kept_[p.generation % 3u];
     kept.generation = p.generation;
@@ -1492,7 +1513,7 @@ bool Planner::plan(std::uint32_t address, std::uint64_t frame, Plan &result) {
         // Trunks and posts are scenery to the game, but as thin as the soft edge of the scenery's shadows: theirs would vanish.
         k.scenery = !(d.cutout || casts(groups_[d.group]) || d.height() >= 1.5f * d.width());
         k.player = std::find(player_groups_.begin(), player_groups_.end(), d.group) != player_groups_.end();
-        k.own = hunter != nullptr && &groups_[d.group] == hunter;
+        k.own = own_map && &groups_[d.group] == hunter;
         if (k.player) {
             k.field = 0;
         } else if (const std::int32_t at = figure_of_[d.group]; at >= 0) {
@@ -1935,7 +1956,20 @@ void Planner::place_figures(const Group *hunter, const float *world_origin, Pass
     }
     // Debugging (MHF_SHADOW_FIGURES_LOG=1): every 60th flip, the characters, their fields and the units of the world a texel takes.
     static const bool told = std::getenv("MHF_SHADOW_FIGURES_LOG") != nullptr;
-    if (!told || p.generation % 60u != 0u) return;
+    if (!told) return;
+    // And each time the biggest one's shadow (a monster's) goes to another map: more than two within half a second flicker.
+    const Figure *big = nullptr;
+    for (const Figure &f : figures_) {
+        if (f.size > 1200.0f && (big == nullptr || f.size > big->size)) big = &f;
+    }
+    const ShadowChanges::Where was = shadow_changes_.where();
+    int soon = 0;
+    if (shadow_changes_.flip(p.generation, big == nullptr ? ShadowChanges::kNone : big->player ? ShadowChanges::kHunters : big->field > 0 ? ShadowChanges::kField : ShadowChanges::kBig, soon)) {
+        static constexpr const char *kPlaces[] = {"none", "the hunter's map", "its field", "the big map"};
+        std::fprintf(stderr, "[figures] flip %llu: the monster's shadow from %s to %s, %d changes in 0.5 s\n", static_cast<unsigned long long>(p.generation),
+                     kPlaces[was], kPlaces[shadow_changes_.where()], soon);
+    }
+    if (p.generation % 60u != 0u) return;
     std::string line;
     char part[120];
     for (const Figure &f : figures_) {

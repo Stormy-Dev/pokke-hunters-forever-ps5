@@ -9,7 +9,7 @@ import re
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-FILES = re.compile(r"(eboot\.bin|build-id\.txt|licenses/[^/]+|sce_module/libc\.prx|sce_sys/(param\.json|icon0\.png)|testdata/fonts/.+)")
+FILES = re.compile(r"(eboot\.bin|tile\.elf|icon\.png|build-id\.txt|licenses/[^/]+|sce_module/libc\.prx|sce_sys/(param\.json|icon0\.png|pic0\.dds)|testdata/fonts/.+)")
 LICENCES = ("LICENSE-GPL-3.0.txt", "SOURCES.txt", "MHForever-THIRD_PARTY.md", "libc-LICENSES.txt", "LLVM-runtime-LICENSE.txt", "Mesa-MIT.txt",
             "FFmpeg-LICENSE.txt", "FFmpeg-SOURCE.txt", "zlib-LICENSE.txt", "stb-LICENSE.txt", "enet-LICENSE.txt", "cityhash-LICENSE.txt")
 FOUND = {
@@ -35,11 +35,20 @@ for folder, _, names in os.walk(app):
         if not FILES.fullmatch(rel):
             print("not a package's file:", rel)
             bad += 1
+        if rel == "sce_sys/pic0.dds" and (len(data) != 148 + 3840 * 2160 or data[:4] != b"DDS " or data[84:88] != b"DX10" or data[128] != 98
+                                          or data[12:20] != (2160).to_bytes(4, "little") + (3840).to_bytes(4, "little")):
+            print("not the home screen's format (tools/make-background.c):", rel)
+            bad += 1
         for what, pattern in FOUND.items():
             hit = re.search(pattern, data, re.S)
             if hit:
                 print(f"{what} in {rel} at {hit.start()}")
                 bad += 1
+if os.path.exists(os.path.join(app, "tile.elf")): # the tile gets its own icon back from icon.png
+    icons = [open(p, "rb").read() if os.path.exists(p) else b"" for p in (os.path.join(app, "icon.png"), os.path.join(app, "sce_sys", "icon0.png"))]
+    if not icons[0].startswith(b"\x89PNG") or icons[0] != icons[1]:
+        print("icon.png is not the package's icon (sce_sys/icon0.png)")
+        bad += 1
 for name in LICENCES:
     path = os.path.join(app, "licenses", name)
     if not os.path.exists(path) or os.path.getsize(path) < 200:

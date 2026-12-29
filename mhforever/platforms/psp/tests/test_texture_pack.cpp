@@ -281,6 +281,15 @@ int main() {
         MHF_CHECK(m.entry != nullptr && m.entry->levels.size() == 2); // level 3 does not follow level 1
         MHF_CHECK(m.entry->image() == "Sub/B.png");
         MHF_CHECK(fs::exists(pack->path_of(m.entry->image()))); // found again in another case where that matters
+        // Looked for until it is there, and then never again: gone since, its path is still the one it was found at.
+        for (int round = 0; round < 3; ++round) {
+            if (round == 1) write_test_png(dir.path / "pack" / "sub" / "later.png", 4);
+            if (round == 2) fs::rename(dir.path / "pack" / "sub" / "later.png", dir.path / "later.png");
+            MHF_CHECK(pack->path_of("sub/later.png") == pack->folder() / "sub" / "later.png");
+        }
+        fs::rename(dir.path / "pack" / "sub" / "b.png", dir.path / "b.png");
+        MHF_CHECK(pack->path_of("Sub/B.png").filename() == "b.png" || pack->path_of("Sub/B.png").filename() == "B.png");
+        fs::rename(dir.path / "b.png", dir.path / "pack" / "sub" / "b.png");
         m = pack->find(Key{0x0880000000000000ull, 0xccccccccu});
         MHF_CHECK(m.entry != nullptr && m.entry->image() == "full.png");
         MHF_CHECK(pack->find(Key{0x0990000000000000ull, 0xccccccccu}).entry == nullptr); // another address

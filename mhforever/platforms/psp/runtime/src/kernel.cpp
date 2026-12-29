@@ -1,4 +1,6 @@
 #include "kernel.hpp"
+
+#include "mhf/psp/late_flips.hpp"
 #include "hle.hpp"
 
 #include "psprecomp/common.hpp"
@@ -278,21 +280,9 @@ std::uint32_t Kernel::wait(WaitType type, int object, std::uint64_t deadline, st
         longest_wait_.us = took;
         longest_wait_.type = type;
         longest_wait_.thread = t->name;
-        longest_wait_.object.clear();
-        const auto name_in = [&](const auto &objects) {
-            if (const auto it = objects.find(object); it != objects.end()) longest_wait_.object = it->second.name;
-        };
-        switch (type) {
-        case WaitType::Semaphore: name_in(semaphores); break;
-        case WaitType::EventFlag: name_in(event_flags); break;
-        case WaitType::Mutex: name_in(mutexes); break;
-        case WaitType::LwMutex: name_in(lw_mutexes); break;
-        case WaitType::ThreadEnd:
-            if (const auto it = threads_.find(object); it != threads_.end()) longest_wait_.object = it->second->name;
-            break;
-        default: break;
-        }
+        longest_wait_.object = object_name(type, object);
     }
+    if (gpu::LateFlips::on()) note_wait(*t, type, object, now_us() - began);
     // Resumed: report the remaining time when the guest gave a timeout.
     if (timeout_address != 0 && deadline != kNoDeadline) {
         const std::uint64_t now = now_us();
@@ -300,6 +290,66 @@ std::uint32_t Kernel::wait(WaitType type, int object, std::uint64_t deadline, st
                                   now >= deadline ? 0u : static_cast<std::uint32_t>(deadline - now));
     }
     return t->wait_result;
+}
+
+std::string Kernel::object_name(WaitType type, int object) const {
+    const auto name_in = [&](const auto &objects) {
+        const auto it = objects.find(object);
+        return it != objects.end() ? it->second.name : std::string();
+    };
+    switch (type) {
+    case WaitType::Semaphore: return name_in(semaphores);
+    case WaitType::EventFlag: return name_in(event_flags);
+    case WaitType::Mutex: return name_in(mutexes);
+    case WaitType::LwMutex: return name_in(lw_mutexes);
+    case WaitType::ThreadEnd:
+        if (const auto it = threads_.find(object); it != threads_.end()) return it->second->name;
+        return {};
+    default: return {};
+    }
+}
+
+void Kernel::note_wait(Thread &t, WaitType type, int object, std::uint64_t us) {
+    const std::uint32_t from = t.ctx.gpr[31];
+    auto it = std::ranges::find_if(t.waited, [&](const Waited &w) { return w.type == type && w.object == object && w.from == from; });
+    if (it == t.waited.end()) {
+        if (t.waited.size() >= 16) return; // a thread that never flips: nobody takes them
+        Waited w{type, object, from, 0, 0, {}};
+        // Return addresses on the stack: words that point behind a jal or jalr.
+        psprecomp::GuestMemory &memory = runtime_.memory();
+        std::size_t found = 0;
+        for (std::uint32_t at = t.ctx.gpr[29], end = at + 0x600u; at < end && found < w.callers.size() && memory.contains(at, 4); at += 4) {
+            const std::uint32_t back = memory.load32(at);
+            if (back < 0x08804008u || back >= 0x0A000000u || back % 4u != 0 || back == from) continue;
+            const std::uint32_t call = memory.load32(back - 8u);
+            if ((call >> 26u) == 3u || ((call >> 26u) == 0u && (call & 0x3Fu) == 9u)) w.callers[found++] = back;
+        }
+        it = t.waited.insert(t.waited.end(), w);
+    }
+    it->us += us;
+    ++it->count;
+}
+
+std::string Kernel::take_waited() {
+    std::string out;
+    if (current_ == nullptr) return out;
+    auto &waited = current_->waited;
+    std::ranges::sort(waited, [](const Waited &a, const Waited &b) { return a.us > b.us; });
+    for (std::size_t i = 0; i < waited.size() && i < 4; ++i) {
+        const Waited &w = waited[i];
+        char part[96];
+        std::snprintf(part, sizeof part, "%s%s %.1f (%u) at %08X", i != 0 ? ", " : "", wait_name(w.type), static_cast<double>(w.us) / 1000.0, w.count, w.from);
+        out += part;
+        if (const std::string name = object_name(w.type, w.object); !name.empty()) out += " '" + name + "'";
+        if (w.us < 5000) continue;
+        for (const std::uint32_t c : w.callers) {
+            if (c == 0) break;
+            std::snprintf(part, sizeof part, " < %08X", c);
+            out += part;
+        }
+    }
+    waited.clear();
+    return out;
 }
 
 Kernel::LongWait Kernel::take_longest_wait() {

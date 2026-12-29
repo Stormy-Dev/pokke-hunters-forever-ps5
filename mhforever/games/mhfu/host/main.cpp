@@ -4,7 +4,7 @@
 //             [--window] [--auto-dialogs] [--dump-frames <dir> [--dump-every N] [--dump-from S]] [--seconds S] [--quiet-overlays]
 //             [--input "<seconds>:<button>,..."] [--name <text>] [--software] [--renderer gl|vulkan] [--scale N] [--fullscreen]
 //             [--texture-filter auto|linear|nearest] [--smaa] [--texture-pack <folder or ZIP file> [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 30..180] [--fps-counter] [--logic-fps 30|60|120] [--hud-size 50-100] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--village-draw-distance 100-400]
-//             [--fast-transitions] [--quest-return] [--key-quests] [--loadouts] [--weapon-tree | --weapon-tree-all]
+//             [--fast-transitions] [--smooth-music-changes] [--quest-return] [--key-quests] [--loadouts] [--weapon-tree | --weapon-tree-all]
 //             [--hall-chat] [--hall-change-equipment] [--hall-felyne-meal]
 //             [--damage-numbers] [--damage-only-mine] [--damage-style 0|1] [--damage-size N] [--damage-duration MS] [--damage-spread N]
 //             [--sharpness-gauge] [--monster-health [--monster-health-numbers]] [--extract-wiki <file>]
@@ -26,12 +26,14 @@
 //             [--players-at-once] (measuring: every seat plays at once, without its controller)
 //             [--profiles <dir>] (a save folder per player the host knows, profiles.hpp)
 //             [--data-install-from-disc | --no-data-install-from-disc] (the game's Data Install without making it; off by default)
+//             [--hide-download | --no-hide-download] (the game's menu without DOWNLOAD, whose server is gone; off by default)
 // The executable supplies the initial data sections. The launcher's installer prepares it from the player's own disc image
 // (launcher/native/install/); developer builds can also point --exe at a file that matches region.toml's dev_executable.
 
 #include "../../shared/enhancements.hpp"
 #include "../../shared/sharpness_gauge.hpp"
 #include "fight_bot.hpp"
+#include "game_menu.hpp"
 #include "gathering.hpp"
 #include "gathering_game_art.hpp"
 #include "monster_health.hpp"
@@ -49,6 +51,7 @@
 #include "mhf/psp/frame_dump.hpp"
 #include "mhf/psp/generated.hpp"
 #include "mhf/psp/host.hpp"
+#include "mhf/psp/host_sha1.hpp"
 #include "mhf/psp/runtime.hpp"
 #include "iso9660.hpp"
 #include "mhf/psp/late_flips.hpp"
@@ -86,6 +89,7 @@
 #include "guide.hpp"
 #include "horn_songs.hpp"
 #include "logic_rate.hpp"
+#include "look_bot.hpp"
 #include "action_state.hpp"
 #include "achievement_notices.hpp"
 #include "loadouts.hpp"
@@ -149,6 +153,7 @@ struct Switches {
     bool log_overlays = true;                  // --quiet-overlays turns it off
     std::atomic<bool> fast_supply_box{false};  // --fast-supply-box
     bool data_install_from_disc = false;       // --data-install-from-disc
+    bool hide_download = false;                // --hide-download
     std::atomic<bool> sharpness_gauge{false};  // --sharpness-gauge
     std::atomic<bool> monster_health{false};   // --monster-health
     std::atomic<bool> monster_health_numbers{false}; // --monster-health-numbers
@@ -1264,6 +1269,28 @@ void keep_data_install_option(Runtime &rt) {
         const std::uint8_t wanted = use == mhf::psp::DataInstallUse::Disc ? 1 : 0;
         if (now != wanted) memory.store8(option, wanted);
     }
+}
+
+// The game menu without the rows that have no use here (game_menu.hpp). DATA INSTALL goes while the disc stands in for the
+// files: it would copy what is not needed, and nothing of it is kept (docs/05-runtime-hle.md). It stays without
+// --data-install-from-disc, with mods, and with a disc whose files the game refused. DOWNLOAD (--hide-download) is a browser
+// for a server of Capcom's that is gone, and the game never reaches the internet here (hle_net.cpp).
+constexpr std::uint32_t kGameSysGameMenuRow = 0x498; // u32 in GameSys: the game menu's cursor
+void on_game_menu_opened(Runtime &rt, Context &) {
+    if constexpr (region::mh_game_sys.has_value()) {
+        auto &memory = rt.memory();
+        const std::uint32_t row = memory.load32(*region::mh_game_sys) + kGameSysGameMenuRow, now = memory.load32(row);
+        const bool disc = mhf::psp::data_install_use(rt, true) == mhf::psp::DataInstallUse::Disc;
+        const std::uint32_t wanted = rt.state<mhf::mhfu::GameMenu>().opened(rt.state<Switches>().hide_download, disc, now);
+        if (now != wanted) memory.store32(row, wanted);
+    }
+}
+void on_game_menu_up(Runtime &rt, Context &ctx) { ctx.gpr[3] = rt.state<mhf::mhfu::GameMenu>().up(ctx.gpr[3] + 1u); }     // v1
+void on_game_menu_down(Runtime &rt, Context &ctx) { ctx.gpr[3] = rt.state<mhf::mhfu::GameMenu>().down(ctx.gpr[3] - 1u); } // v1
+void on_game_menu_drawn(Runtime &rt, Context &ctx) {
+    const std::uint32_t skipped = rt.state<mhf::mhfu::GameMenu>().skipped(ctx.gpr[18]);
+    ctx.gpr[18] += skipped;      // s2
+    ctx.gpr[17] += 2u * skipped; // s1
 }
 
 constexpr std::uint32_t kGameSysCameraSetting = 0x6ADE1; // u8 in GameSys: the camera setting, not 0 reverses the tilt
@@ -2536,6 +2563,17 @@ void party_frame(Runtime &rt) {
     }
 }
 
+// MHF_LOOK (look_bot.hpp): the camera turned as a player does. Not while the autopilot goes through a menu.
+void look_frame(Runtime &rt) {
+    if (mhf::mhfu::look_level() <= 0) return;
+    bool quest = false;
+    if constexpr (region::mh_task_overlay_code.has_value()) quest = quest_overlay_at(rt, *region::mh_task_overlay_code);
+    const std::uint32_t hunter = local_player(rt.memory());
+    const bool may = g_abandon_at < 0 && (g_auto_buttons & mhf::psp::buttons::kStart) == 0;
+    rt.state<mhf::mhfu::LookDriver>().frame(rt, g_live_player, quest, hunter != 0 ? hunter_view_camera(rt, hunter) : 0,
+                                            1.0 / (30.0 * mhf::mhfu::logic_rate::factor(rt)), may);
+}
+
 void director_frame(Runtime &rt);
 void trace_hunter(Runtime &rt) {
     music_frame(rt);
@@ -2545,6 +2583,7 @@ void trace_hunter(Runtime &rt) {
     live_frame(rt);
     autopilot_frame(rt);
     autotest_frame(rt);
+    look_frame(rt);
     director_frame(rt);
     static const bool on = std::getenv("MHF_TRACE_HUNTER") != nullptr; // the same for every game
     if (!on) return;
@@ -2975,6 +3014,7 @@ void keep_camera_aspect(Runtime &rt, float aspect) {
 void on_camera_buttons_copied(Runtime &rt, Context &ctx) {
     AnalogCamera &cam = rt.state<AnalogCamera>();
     if (&rt == g_auto_rt) g_fight_camera = ctx.gpr[kRegS0];
+    if (mhf::mhfu::look_level() > 0 && ctx.gpr[kRegA0] == 1u) rt.state<mhf::mhfu::LookDriver>().camera_took_pad(ctx.gpr[kRegS0]);
     cam.has_pad = cam.on.load() && ctx.gpr[kRegA0] == 1u; // off: the stick is the d-pad, as on the PSP
     // The mouse's motion since the last frame. It is read every frame, so motion while a menu or a scene had the pad is
     // dropped rather than turning the camera all at once afterwards.
@@ -3420,10 +3460,12 @@ struct GameSetup {
     bool key_quests = false; // --key-quests: a label on the key quests at the quest counters
     bool fast_transitions = false; // --fast-transitions: no waiting between frames on the black and loading screens
     bool hall_chat = false; // --hall-chat: the players of a hall write to each other (T key), over the ad hoc server
+    bool smooth_music_changes = false; // --smooth-music-changes: no standing still while the old music plays out
     bool loadouts = false; // --loadouts: item sets and equipment set pages from an item box's menu (loadouts.hpp)
     // --weapon-tree, --weapon-tree-all: the smithy's Create and Improve Weapon open a weapon tree (weapon_tree.hpp)
     mhf::mhfu::WeaponTreeMode weapon_tree = mhf::mhfu::WeaponTreeMode::off;
     bool fast_supply_box = false; // --fast-supply-box: the supply box takes the next button soon after a take-out
+    bool hide_download = false; // --hide-download: the game menu without DOWNLOAD
     bool fps_counter = false; // --fps-counter: frames shown per second, in the top right corner
     bool hall_felyne_meal = false;      // --hall-felyne-meal: Triangle at a hall table opens the Felyne Kitchen's meals
     bool hall_change_equipment = false; // --hall-change-equipment: the hall's Small Item Box offers Change Equipment
@@ -3489,6 +3531,8 @@ GameSetup parse_args(int argc, char **argv) {
         else if (a == "--memstick" && i + 1 < argc) options.memstick_root = argv[++i];
         else if (a == "--data-install-from-disc") options.data_install_from_disc = true; // enhancement, off by default
         else if (a == "--no-data-install-from-disc") options.data_install_from_disc = false; // where a host turns it on
+        else if (a == "--hide-download") s.hide_download = true; // off by default
+        else if (a == "--no-hide-download") s.hide_download = false; // where a host turns it on
         else if (a == "--trace") options.trace_imports = true;
         else if (a == "--quiet-overlays") s.log_overlays = false;
         else if (a == "--dump-frames" && i + 1 < argc) s.dump_folder = argv[++i];
@@ -3511,6 +3555,7 @@ GameSetup parse_args(int argc, char **argv) {
         else if (a == "--key-quests") s.key_quests = true; // enhancement, off by default
         else if (a == "--fast-transitions") s.fast_transitions = true; // enhancement, off by default
         else if (a == "--hall-chat") s.hall_chat = true;               // enhancement, off by default
+        else if (a == "--smooth-music-changes") s.smooth_music_changes = true; // enhancement, off by default
         else if (a == "--loadouts") s.loadouts = true;                 // enhancement, off by default
         else if (a == "--weapon-tree") s.weapon_tree = mhf::mhfu::WeaponTreeMode::discovered; // enhancement, off by default
         else if (a == "--weapon-tree-all") s.weapon_tree = mhf::mhfu::WeaponTreeMode::all;    // the same, with every weapon
@@ -3872,6 +3917,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
     // Nobody chose a nickname: the others see the hunter's name, in the chat and in the hall's list.
     if (setup.hall_chat && options.adhoc_nickname == mhf::psp::RuntimeOptions{}.osk_default_text) runtime.set_adhoc_name_source(&hunter_name);
     runtime.register_hook("mh_overlay_prepare", &on_overlay_prepare);
+    runtime.register_hook("mh_save_sha1", &mhf::psp::host_sha1);
 #if defined(MHF_HAS_FRONTEND)
     mhf::mhfu::damage::Hud &damage = runtime.state<mhf::mhfu::damage::Hud>();
     damage.enabled = setup.damage_numbers;
@@ -3912,9 +3958,17 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
     // Hooks that read a switch every time, so the in-game menu can turn their enhancement on and off.
     Transitions &transitions = runtime.state<Transitions>();
     transitions.on = setup.fast_transitions;
+    mhf::psp::set_smooth_music_changes(runtime, setup.smooth_music_changes);
     if (kFastTransitionsMapped) runtime.kernel_idle_poll([rt = &runtime] { return hurry_transition(*rt); });
     switches.fast_supply_box = setup.fast_supply_box;
     switches.data_install_from_disc = options.data_install_from_disc;
+    switches.hide_download = setup.hide_download;
+    if (options.data_install_from_disc || setup.hide_download) {
+        runtime.register_hook("mh_game_menu_opened", &on_game_menu_opened);
+        runtime.register_hook("mh_game_menu_up", &on_game_menu_up);
+        runtime.register_hook("mh_game_menu_down", &on_game_menu_down);
+        runtime.register_hook("mh_game_menu_drawn", &on_game_menu_drawn);
+    }
     switches.village_draw_distance = setup.village_draw_distance;
     runtime.register_hook("mh_supply_box_update", &on_supply_box_update);
     if (setup.hall_change_equipment && kHallEquipmentMapped) {
@@ -4097,6 +4151,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
                     pad.ly = static_cast<std::uint8_t>(128 + g_auto_ly);
                 }
                 if (press_language) pad.buttons |= mhf::psp::buttons::kCross;
+                if (mhf::mhfu::look_level() > 0) right_stick |= rt->state<mhf::mhfu::LookDriver>().hold(pad);
                 pad.dpad_buttons = pad.buttons & ~right_stick & (mhf::psp::buttons::kUp | mhf::psp::buttons::kDown |
                                                   mhf::psp::buttons::kLeft | mhf::psp::buttons::kRight);
                 mhf::psp::set_controller_state(*rt, pad);
@@ -4275,6 +4330,10 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
                                       false, transitions.on ? 1 : 0, 0, 1, 1, "",
                                       [&transitions](int v) { transitions.on = v != 0; }});
         }
+        frontend.add_enhancement("Hunting", {"smoothMusicChanges", "Smooth music changes",
+                                  "Keeps the pictures even when the music changes, as at the start of a fight.",
+                                  false, setup.smooth_music_changes ? 1 : 0, 0, 1, 1, "",
+                                  [rt = &runtime](int v) { mhf::psp::set_smooth_music_changes(*rt, v != 0); }});
         if (mhf::mhfu::kQuestReturnMapped) {
             frontend.add_enhancement("Village and hall", {"questReturn", "Return from Quest",
                                       "Once a solo quest is done, the Start menu's last entry goes to the rewards without the wait.",

@@ -180,6 +180,8 @@ ReadyGame SetupFlow::game_of(const Chosen &chosen, const Findings &found) {
     game.image = chosen.file;
     game.folder = options_.data / "games" / chosen.disc;
     game.executable = game.folder / "executable.elf";
+    const auto icon = remembered_.values.find("icon");
+    game.original_icon = icon != remembered_.values.end() && icon->second == "original";
     take_pack(chosen.disc, found, game);
     return game;
 }
@@ -287,6 +289,7 @@ SetupFlow::Outcome SetupFlow::choose_pack(SetupModel &model, const Findings &fou
     }
     const int answer = model.ask(std::move(question));
     if (answer < 0) return Outcome::stopped;
+    asked_pack_ = true;
     std::erase_if(values, [&](const auto &v) { return v.first.starts_with(key); });
     values[key] = static_cast<std::size_t>(answer) < packs.size() ? shown(packs[static_cast<std::size_t>(answer)].path) : "";
     for (std::size_t i = 0; i < packs.size(); ++i) values[key + ".seen" + std::to_string(i)] = shown(packs[i].path);
@@ -327,6 +330,22 @@ SetupFlow::Outcome SetupFlow::copy_from_usb(SetupModel &model, Chosen &chosen) {
             return tell(model, told, chosen.file);
         }
     }
+}
+
+SetupFlow::Outcome SetupFlow::choose_icon(SetupModel &model, const Findings &found, bool choose, const std::string &disc) {
+    const auto known = remembered_.values.find("icon");
+    // Who has the app set up already and was never asked keeps its own icon.
+    if (asked_icon_ || !options_.pack_has_icon) return Outcome::done;
+    if (!choose && (known != remembered_.values.end() || (!asked_pack_ && known_disc(remembered_).state != KnownDisc::State::none))) return Outcome::done;
+    ReadyGame game;
+    take_pack(disc, found, game);
+    if (game.textures.empty() || !options_.pack_has_icon(game.textures, disc)) return Outcome::done;
+    const int answer = model.ask({SetupQuestion::Kind::icon, {}, 0, known != remembered_.values.end() && known->second == "original" ? 1 : 0});
+    if (answer < 0) return Outcome::stopped;
+    asked_icon_ = true;
+    remembered_.values["icon"] = answer == 1 ? "original" : "own";
+    log(answer == 1 ? "setup: the tile gets the game's original icon" : "setup: the tile keeps the app's icon");
+    return Outcome::done;
 }
 
 SetupFlow::Outcome SetupFlow::set_up(SetupModel &model, SetupArtBox &art, const Chosen &chosen) {
@@ -404,6 +423,7 @@ bool SetupFlow::run(SetupModel &model, SetupArtBox &art, bool choose, ReadyGame 
             }
             // Everything there is to ask comes before the long part: the player may walk away then.
             if (outcome = choose_pack(model, found, choose, chosen.disc); outcome == Outcome::stopped) return false;
+            if (outcome = choose_icon(model, found, choose, chosen.disc); outcome == Outcome::stopped) return false;
             if (const fs::path folder = options_.data / "games" / chosen.disc; code_.can_be_made_again() && failed_starts(folder) >= kFailedStarts) {
                 const int answer = model.ask({SetupQuestion::Kind::anew, {}, 0, 0});
                 if (answer < 0) return false;
@@ -424,7 +444,7 @@ bool SetupFlow::run(SetupModel &model, SetupArtBox &art, bool choose, ReadyGame 
             if (options_.asked.empty() && !want.empty() && wanted() != chosen.disc) static_cast<void>(remember_disc(options_.data, chosen.disc));
             game = game_of(chosen, found);
             log("setup: ready, " + chosen.disc);
-            model.finished();
+            model.finished(options_.tile && options_.tile(game));
             return true;
         }
     } catch (const std::exception &) {

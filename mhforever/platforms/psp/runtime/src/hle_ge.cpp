@@ -116,6 +116,7 @@ struct GeState {
         std::vector<GeEvent> raised;
         auto &trace = gpu::FlipTrace::get();
         if (trace.on() && id != traced_) trace.mark("list", traced_ = id);
+        const auto before = renderer().stats();
         const auto result = renderer().run(list.pc, list.stall, [&](bool finish, std::uint32_t value) {
             raised.push_back({list.callback, finish, value, list.pc});
         });
@@ -125,7 +126,15 @@ struct GeState {
             took -= std::min(took, static_cast<std::uint64_t>(theirs.count()));
         }
         perf->ge_us.fetch_add(took, std::memory_order_relaxed);
-        if (perf->late) gpu::LateFlips::add(gpu::LateFlips::kLists, std::chrono::microseconds(took));
+        if (perf->late) {
+            gpu::LateFlips::add(gpu::LateFlips::kLists, std::chrono::microseconds(took));
+            // Of it, with MHF_GE_TIMES, the vertices, and what is made of them: triangles, textures, draws.
+            const auto &after = renderer().stats();
+            if (after.groups != before.groups) {
+                gpu::LateFlips::add(gpu::LateFlips::kVertices, std::chrono::nanoseconds(after.transform_ns - before.transform_ns));
+                gpu::LateFlips::add(gpu::LateFlips::kAssembled, std::chrono::nanoseconds(after.assemble_ns - before.assemble_ns));
+            }
+        }
         lock.lock();
         auto &stored = lists[id];
         stored.pc = result.pc;

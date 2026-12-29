@@ -26,6 +26,7 @@ struct SetupQuestion {
         disc,     // `names`: disc numbers ("ULUS10391"); the answer is the place in it
         usb_copy, // the game is played only from the console: `bytes` it needs there; 0 copy, 1 not now
         textures, // `names`: the packs; the answer is the place in it, names.size() for none
+        icon,     // a box to tick, `selected` 1: it is ticked already. The answer: 1 the game's own icon, 0 this app's
         anew      // the game did not start properly, twice: 0 set it up again, 1 start it all the same
     } kind{};
     std::vector<std::string> names{};
@@ -42,7 +43,9 @@ struct SetupView {
         std::string text;
     };
     struct Option {
+        enum class Box : std::uint8_t { none, empty, ticked };
         std::string title, detail;
+        Box box{Box::none}; // confirming it changes the box, the page stays
     };
     struct Key {
         std::string shape, text; // the button's sign (UTF-8) and what it does
@@ -58,6 +61,7 @@ struct SetupView {
     bool bar{};
     float fraction{};  // 0..1
     bool cheering{};   // the end
+    bool news{};       // with something to read on it
     std::vector<Key> keys;
 
     // Everything but what changes while a step goes on.
@@ -96,7 +100,7 @@ public:
     bool failed(const SetupError &error, const std::string &file = {});
     // The same page for a file that was found but cannot be used, while the work keeps looking: goes on by itself.
     void trouble(const SetupError &error, const std::string &file = {});
-    void finished();
+    void finished(bool new_tile = false); // new_tile: the home screen's tile gets the game's original icon
     // The player has closed the app or stopped the work. The work ends soon after it sees this.
     [[nodiscard]] const std::atomic<bool> &stopped() const { return stopped_; }
 
@@ -132,6 +136,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable answered_;
     State state_{State::searching};
+    bool new_tile_{};
     bool update_{}, asks_stop_{};
     SetupErrorCode pack_trouble_ = SetupErrorCode::none;
     Search search_;
@@ -148,6 +153,7 @@ private:
     bool keeps_looking_{};
     std::optional<int> answer_;
     int selected_{}, stop_selected_{};
+    bool ticked_{};
 };
 
 } // namespace mhf::ps5

@@ -65,6 +65,10 @@ void set_controller_state(Runtime &rt, const ControllerState &state);
 // 16-bit, 44.1 kHz) and returns `frames`. Channels are jitter-buffered (see hle_media.cpp).
 std::size_t mix_audio(Runtime &rt, std::int16_t *out, std::size_t frames);
 
+// Off by default: the game's main thread does not wait for the music it stops to play out (hle_media.cpp). From any thread,
+// once the runtime is set up.
+void set_smooth_music_changes(Runtime &rt, bool on);
+
 // Hardware rendering: the factory runs once on the GE thread (where the backend then lives) before the first display
 // list. Returning nullptr keeps the software renderer. While a backend is active it also presents the displayed
 // framebuffer (sceDisplaySetFrameBuf). Returns whether a backend is currently active.

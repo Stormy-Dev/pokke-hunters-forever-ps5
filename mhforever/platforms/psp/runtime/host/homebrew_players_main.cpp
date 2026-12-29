@@ -25,6 +25,8 @@
 // the players shown, each one's picture there, not black, at the size of its part of the window, the hint for the
 // controllers that could join while one plays, no picture left behind (vk::ViewTarget::live) and every run of the
 // program that was not ended by a leave ending as it does alone.
+//
+// MHF_TEST_DISPLAY_RATE=<Hz>: the compositor keeps that rate and prints its [pictures] lines, as on a console.
 
 #include "mhf/psp/generated.hpp"
 #include "mhf/psp/runtime.hpp"
@@ -558,6 +560,12 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "unknown option %s\n", argv[i]);
             return 2;
         }
+    }
+    // As on a console whose display's rate is known: the compositor keeps it, and tells what every view showed.
+    static std::uint64_t period = 0;
+    if (const char *rate = std::getenv("MHF_TEST_DISPLAY_RATE"); rate != nullptr && std::atof(rate) > 0.0) {
+        period = static_cast<std::uint64_t>(1e9 / std::atof(rate));
+        mhf::psp::vk::display_period_hook = [] { return period; };
     }
     const std::filesystem::path fonts = std::filesystem::absolute(argv[0]).parent_path() / "fonts";
     if (alone > 0) return alone_round(argv[1], root, fonts, drop_in, alone) < 0 ? kSkipCode : 0;

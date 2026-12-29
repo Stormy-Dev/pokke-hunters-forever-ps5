@@ -410,6 +410,12 @@ if(MHF_BUILD_TESTS)
         target_link_libraries(test_smaa_gl PRIVATE mhf_smaa_shaders SDL3::SDL3-static)
         mhf_target_warnings(test_smaa_gl)
         add_test(NAME psp_smaa_gl COMMAND test_smaa_gl)
+        # HD text's pages against a plain drawing of them.
+        add_executable(test_hd_text tests/test_hd_text.cpp)
+        target_include_directories(test_hd_text PRIVATE gpu ${PROJECT_SOURCE_DIR}/tests/support)
+        target_link_libraries(test_hd_text PRIVATE mhf_psp_frontend mhf_texture_images)
+        mhf_target_warnings(test_hd_text)
+        add_test(NAME psp_hd_text COMMAND test_hd_text)
         # Texture packs and HD text drawn (the same checks as psp_texture_pack_vk for Vulkan).
         add_executable(test_texture_pack_gl tests/test_texture_pack_draw.cpp)
         target_include_directories(test_texture_pack_gl PRIVATE gpu ${PROJECT_SOURCE_DIR}/tests/support)
@@ -508,6 +514,9 @@ if(MHF_BUILD_TESTS)
                 list(APPEND _mhf_vk_scale_env SDL_VIDEO_DRIVER=offscreen ASAN_OPTIONS=detect_leaks=0)
             endif()
             set_tests_properties(psp_vk_scale PROPERTIES SKIP_RETURN_CODE 77 LABELS vulkan ENVIRONMENT "${_mhf_vk_scale_env}")
+            # Shadows on at the start: their pipelines are not left for the first picture with them. Only the first renderer's
+            # are turned on later.
+            set_tests_properties(psp_shadows_vk PROPERTIES FAIL_REGULAR_EXPRESSION "made during play.*made during play")
             set_tests_properties(psp_vk_present psp_frame_pacing_vk psp_widescreen_vk psp_post_vk psp_texture_pack_vk psp_shadows_vk psp_horn_songs_vk PROPERTIES SKIP_RETURN_CODE 77 LABELS vulkan)
             if(NOT WIN32)
                 set_tests_properties(psp_vk_present psp_frame_pacing_vk psp_widescreen_vk psp_post_vk psp_texture_pack_vk psp_shadows_vk psp_horn_songs_vk PROPERTIES
@@ -630,6 +639,12 @@ if(MHF_BUILD_TESTS)
     target_link_libraries(test_late_flips PRIVATE mhf_psp_runtime mhf_core)
     mhf_target_warnings(test_late_flips)
     add_test(NAME psp_late_flips COMMAND test_late_flips)
+
+    add_executable(test_host_sha1 tests/test_host_sha1.cpp)
+    target_include_directories(test_host_sha1 PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_host_sha1 PRIVATE mhf_psp_runtime)
+    mhf_target_warnings(test_host_sha1)
+    add_test(NAME psp_host_sha1 COMMAND test_host_sha1)
 
     add_executable(test_shared_music tests/test_shared_music.cpp)
     target_include_directories(test_shared_music PRIVATE ${PROJECT_SOURCE_DIR}/tests/support ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src)

@@ -112,7 +112,7 @@ void check_release(const std::string &disc_id, const std::vector<std::string> &o
     std::set<std::string> damage_patches;
     std::set<std::uint32_t> damage_addresses;
     bool pad_updated = false, key_quest_title = false;
-    std::set<std::string> smithy_patches, camera_patches, aspect_patches, gathering_patches, hall_patches, box_patches, tree_patches, return_patches, rate_calls, rate_gates;
+    std::set<std::string> smithy_patches, camera_patches, aspect_patches, gathering_patches, hall_patches, box_patches, tree_patches, return_patches, menu_patches, rate_calls, rate_gates;
     std::map<std::string, std::string> rate60, rate120; // name after the rate -> "<module> <address>"
     for (const auto &p : mhf::psp::recomp::region_patches(map_path)) {
         const std::string where = p.module + " " + std::to_string(p.address);
@@ -162,6 +162,13 @@ void check_release(const std::string &disc_id, const std::vector<std::string> &o
             // --quest-return: the countdown and the quest's Start menu.
             MHF_CHECK(p.module == "executable" && p.patch.kind == mhf::psp::recomp::InstructionPatch::Kind::Call);
             return_patches.insert(p.patch.name);
+        } else if (p.patch.name.starts_with("mh_game_menu_")) {
+            // The game menu without DATA INSTALL and DOWNLOAD (mapped for the US and the European release).
+            MHF_CHECK(p.patch.kind == mhf::psp::recomp::InstructionPatch::Kind::Call && p.module == "demo_task.ovl");
+            MHF_CHECK(in_overlay("demo_task.ovl", p.address));
+            menu_patches.insert(p.patch.name);
+        } else if (p.patch.name == "mh_save_sha1") { // mapped for the US and the European release
+            MHF_CHECK(p.module == "executable" && p.patch.kind == mhf::psp::recomp::InstructionPatch::Kind::Skip);
         } else if (p.patch.name.starts_with("mh_gathering_")) {
             MHF_CHECK(p.module == "executable" && p.patch.kind == mhf::psp::recomp::InstructionPatch::Kind::Call);
             gathering_patches.insert(p.patch.name);
@@ -181,6 +188,9 @@ void check_release(const std::string &disc_id, const std::vector<std::string> &o
     MHF_CHECK(return_patches ==
               std::set<std::string>({"mh_quest_return_countdown", "mh_quest_return_menu_draw", "mh_quest_return_menu_input"}));
     MHF_CHECK(entries.contains("mh_quest_return_timer_offset") && entries.at("mh_quest_return_timer_offset").has_value());
+    MHF_CHECK(menu_patches == (disc_id == "ULES01213" || disc_id == "ULUS10391"
+                                   ? std::set<std::string>({"mh_game_menu_opened", "mh_game_menu_up", "mh_game_menu_down", "mh_game_menu_drawn"})
+                                   : std::set<std::string>{}));
     MHF_CHECK(gathering_patches == std::set<std::string>{"mh_gathering_prompt_update"});
     MHF_CHECK(box_patches.empty() ||
               box_patches == std::set<std::string>({"mh_box_buttons", "mh_box_draw", "mh_box_menu_buttons", "mh_box_guide_frame", "mh_box_guide_lines", "mh_box_menu_drawn"}));

@@ -257,6 +257,35 @@ private:
         in_ram(ecx);
         done();
     }
+    // The two halves of a word that need not be aligned. ecx: the bits the word moves by, edx: the aligned word in RAM.
+    void unaligned_word(const DecodedInstruction &d, bool store_it, bool left) {
+        if (d.rt == 0 && !store_it) return execute(d.word);
+        address(d, static_cast<std::int16_t>(d.immediate));
+        check((store_it ? kStoreLimits : kLoadLimits) + 8, Helper::Execute, d.word);
+        bytes({0x89, 0xC1, 0x83, 0xE1, 0x03, 0xC1, 0xE1, 0x03}); // mov ecx, eax; and ecx, 3; shl ecx, 3
+        if (left) bytes({0x83, 0xF1, 0x18});                      // xor ecx, 24: 24 less them
+        bytes({0x83, 0xE2, 0xFC});                                // and edx, ~3
+        const std::uint32_t row = left != store_it ? 4u : 5u;     // shl for lwl and swr, shr for lwr and swl
+        const auto by_cl = [&](Register r) { bytes({0xD3, 0xC0u | row << 3u | r}); };
+        const auto kept = [&](Register r) { mov(r, 0xFFFFFFFFu); by_cl(r); bytes({0xF7, 0xD0u | r}); }; // the bits that stay
+        if (store_it) {
+            load(eax, d.rt);
+            by_cl(eax);
+            bytes({0x41, 0x89, 0xC0}); // mov r8d, eax
+            kept(eax);
+            bytes({0x41, 0x23}); in_ram(eax); // and eax, [the word]
+            bytes({0x44, 0x09, 0xC0});        // or eax, r8d
+            bytes({0x41, 0x89}); in_ram(eax);
+        } else {
+            bytes({0x41, 0x8B}); in_ram(eax);
+            by_cl(eax);
+            kept(edx);
+            byte(0x23); at_context(edx, gpr(d.rt)); // and edx, [rt]
+            bytes({0x09, 0xD0});                    // or eax, edx
+            store(d.rt, eax);
+        }
+        done();
+    }
     void load_quad(const DecodedInstruction &d, bool store_it) {
         const std::uint32_t vector = ((d.word >> 16u) & 0x1Fu) | ((d.word & 1u) << 5u);
         const auto first = Ctx::vfpu_vector_lane_index(vector, 4u, 0u);
@@ -421,6 +450,10 @@ private:
         case K::Lh: address(d, imm); read(Helper::Load16Signed); return store(d.rt, eax);
         case K::Lhu: address(d, imm); read(Helper::Load16); return store(d.rt, eax);
         case K::Lb: address(d, imm); read(Helper::Load8Signed); return store(d.rt, eax);
+        case K::Lwl: return unaligned_word(d, false, true);
+        case K::Lwr: return unaligned_word(d, false, false);
+        case K::Swl: return unaligned_word(d, true, true);
+        case K::Swr: return unaligned_word(d, true, false);
         case K::Lbu: address(d, imm); read(Helper::Load8); return store(d.rt, eax);
         case K::Sw: address(d, imm); load(ecx, d.rt); return write(Helper::Store32);
         case K::Sh: address(d, imm); load(ecx, d.rt); return write(Helper::Store16);

@@ -138,6 +138,10 @@ if(MHF_BUILD_TESTS)
     target_include_directories(test_mhfu_fight_bot PRIVATE host ${PROJECT_SOURCE_DIR}/tests/support)
     mhf_target_warnings(test_mhfu_fight_bot)
     add_test(NAME mhfu_fight_bot COMMAND test_mhfu_fight_bot)
+    add_executable(test_mhfu_look_bot tests/test_look_bot.cpp)
+    target_include_directories(test_mhfu_look_bot PRIVATE host ${PROJECT_SOURCE_DIR}/tests/support)
+    mhf_target_warnings(test_mhfu_look_bot)
+    add_test(NAME mhfu_look_bot COMMAND test_mhfu_look_bot)
     add_executable(test_mhfu_logic_rate tests/test_logic_rate.cpp)
     target_include_directories(test_mhfu_logic_rate PRIVATE host ${PROJECT_SOURCE_DIR}/tests/support)
     mhf_target_warnings(test_mhfu_logic_rate)
@@ -146,6 +150,10 @@ if(MHF_BUILD_TESTS)
     target_include_directories(test_mhfu_boot_list PRIVATE host ${PROJECT_SOURCE_DIR}/tests/support)
     mhf_target_warnings(test_mhfu_boot_list)
     add_test(NAME mhfu_boot_list COMMAND test_mhfu_boot_list)
+    add_executable(test_mhfu_game_menu tests/test_game_menu.cpp)
+    target_include_directories(test_mhfu_game_menu PRIVATE host ${PROJECT_SOURCE_DIR}/tests/support)
+    mhf_target_warnings(test_mhfu_game_menu)
+    add_test(NAME mhfu_game_menu COMMAND test_mhfu_game_menu)
     add_executable(test_mhfu_players tests/test_players.cpp)
     target_include_directories(test_mhfu_players PRIVATE host ${PROJECT_SOURCE_DIR}/tests/support)
     mhf_target_warnings(test_mhfu_players)
@@ -296,7 +304,7 @@ if(MHF_MHFU_GENERATED OR MHF_MHFU_MODULE)
     mhf_add_game_program(mhfu host/main.cpp host/action_state.cpp ../shared/hunter_state.cpp ../shared/analog_camera.cpp
         ../shared/enhancements.cpp ../shared/fast_start.cpp ../shared/hold_to_gather.cpp host/horn_songs.cpp host/guide.cpp host/gathering.cpp ../shared/gathering_logic.cpp host/gathering_art.cpp
         host/gathering_game_art.cpp ../shared/sharpness_gauge.cpp ../shared/sharpness_logic.cpp host/monster_health.cpp
-        host/monster_health_logic.cpp host/logic_rate.cpp host/fight_bot.cpp host/fight_bot_logic.cpp
+        host/monster_health_logic.cpp host/logic_rate.cpp host/fight_bot.cpp host/fight_bot_logic.cpp host/look_bot.cpp
         host/loadouts.cpp host/loadout_logic.cpp host/weapon_tree.cpp host/weapon_tree_logic.cpp host/game_ui.cpp
         host/quest_return.cpp host/key_quests.cpp)
     # One program per region; the launcher picks it by the disc (launcher.cpp, game_program_name).

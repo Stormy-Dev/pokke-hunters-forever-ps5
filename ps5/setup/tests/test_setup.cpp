@@ -126,6 +126,30 @@ void the_screen_can_be_read() {
     for (std::size_t i = 1; i < pages.size(); ++i) CHECK(pages[i].second - pages[i - 1].second >= 0.8);
     CHECK(pages.back().first == setup_text(SetupText::ready, SetupLanguage::english));
 
+    // The box about the icon: confirming it changes only the box; "Continue", where the page starts, answers.
+    for (const bool ticked : {false, true}) {
+        SetupModel icon(SetupLanguage::german);
+        int answer = -2;
+        std::thread asking([&] { answer = icon.ask({SetupQuestion::Kind::icon, {}, 0, ticked ? 1 : 0}); });
+        wait_for([&] { return icon.view().options.size() == 2; });
+        using Box = SetupView::Option::Box;
+        CHECK(icon.view().selected == 1 && icon.view().options[0].box == (ticked ? Box::ticked : Box::empty) && icon.view().options[1].box == Box::none);
+        const std::string before = icon.view().fixed_part();
+        icon.press(SetupButton::up), icon.press(SetupButton::confirm), icon.press(SetupButton::down);
+        CHECK(icon.view().options[0].box == (ticked ? Box::empty : Box::ticked) && icon.view().fixed_part() != before);
+        icon.press(SetupButton::confirm);
+        asking.join();
+        CHECK(answer == (ticked ? 0 : 1));
+    }
+
+    // The end with a line about the tile stays long enough to be read.
+    SetupModel tile(SetupLanguage::english);
+    SetupPacer reading;
+    tile.finished(true);
+    CHECK(tile.view().note.find(setup_text(SetupText::ready_tile, SetupLanguage::english)) != std::string::npos);
+    static_cast<void>(reading.show(tile.view(), 0.0));
+    CHECK(!reading.over(2.5) && reading.over(3.5));
+
     // Steps of 0.3 s each, then a long one: no title shorter than a second, and the bar without a jump.
     SetupModel slow(SetupLanguage::english, [&now] { return now; });
     SetupPacer second;

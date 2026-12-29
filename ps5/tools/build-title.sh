@@ -316,6 +316,11 @@ rm -rf -- "$APPDIR"; mkdir -p "$APPDIR/sce_sys" "$APPDIR/sce_module"
 "$TOOL" self --sign --in "$BUILD/eboot.elf" --out "$APPDIR/eboot.bin" --magic "$FSELF_MAGIC"
 sed "s/$PARAM_ID/$TITLE_ID/g; s/\"conceptId\": \"${PARAM_ID:4}\"/\"conceptId\": \"${TITLE_ID:4}\"/" "$PARAM" > "$APPDIR/sce_sys/param.json"
 cp "$LIBC_PRX" "$APPDIR/sce_module/libc.prx"
+# The game title's helper: a payload of its own (not part of the title), it brings the disc's picture to the home screen's tile.
+if [[ -f "$HERE/tile/tile_helper.c" ]]; then
+    cp "$HERE/sce_sys/icon0.png" "$APPDIR/icon.png" # the app's own icon once more: sce_sys/icon0.png may become the disc's
+    "$TCC" -std=gnu11 -O2 -Wall -Wextra -Werror -o "$APPDIR/tile.elf" "$HERE/tile/tile_helper.c"
+fi
 for asset in icon0.png pic0.png pic1.png pic0.dds pic1.dds; do
     [[ -f "$HERE/sce_sys/$asset" ]] && cp "$HERE/sce_sys/$asset" "$APPDIR/sce_sys/"
 done

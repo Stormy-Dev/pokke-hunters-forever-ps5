@@ -17,6 +17,7 @@
 #include "setup_screen.hpp"
 #include "start_guard.hpp"
 #include "tile_icon.hpp"
+#include "tile_refresh.hpp"
 #include "title_log.hpp"
 #include "vk_present.hpp"
 #if defined(MHF_WITH_GAME_MODULE)
@@ -197,6 +198,20 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
     options.count_places = places != nullptr && places[0] == '1';
     options.drives = mhf::ps5::ps5_setup_drives;
     options.log = [](const std::string &line) { tlog("info %s", line.c_str()); };
+    // The tile has the app's own icon, or the game's original one from the player's texture pack when they ticked that in the setup. Looked
+    // at in every start: the choice, the pack, or with an update of the app the icon in its folder may be another.
+    options.pack_has_icon = mhf::ps5::pack_has_icon;
+    bool tile_done = false;
+    options.tile = [&](const mhf::ps5::ReadyGame &game) {
+        if (tile_done) return false; // the setup goes round twice when the game's code has to be made again
+        tile_done = true;
+        const std::filesystem::path folder(title_dir);
+        mhf::ps5::TilePlaces places{folder.filename().string(), folder, data};
+        const char *again = std::getenv("MHF_TILE_REGISTER"); // for env.txt: 1 = the helper may take the app off the home screen and add it again
+        places.may_register = again != nullptr && again[0] == '1';
+        if (game.original_icon && game.textures.empty()) tlog("info tile: the original icon needs the texture pack, which is not used now");
+        return mhf::ps5::refresh_tile(places, game.original_icon ? game.textures : std::filesystem::path(), game.disc, options.log);
+    };
     const auto game_code = mhf::ps5::game_code();
     tlog("info the game's code: %s", mhf::ps5::game_code_name());
     mhf::ps5::ReadyGame ready;
@@ -222,6 +237,7 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
                 if (!choose) quick = flow.quick();
                 if (quick) {
                     ready = *quick;
+                    options.tile(ready);
                 } else {
                     bool done = false;
                     const bool finished = with_setup_screen(app, data, [&](mhf::ps5::SetupModel &model, mhf::ps5::SetupArtBox &art) { done = flow.run(model, art, choose, ready); });
@@ -284,24 +300,18 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
         const auto text = mhf::ps5::setup_error_text(ready.textures_problem, mhf::ps5::ps5_setup_language());
         ps5_notify(("Pokke Hunters Forever: " + std::string(text.what) + " " + std::string(text.todo)).c_str());
     }
-    // The tile's icon from the player's disc in place of the package's neutral one (tile_icon.hpp): written only when it
-    // changes, so an update of the app (which brings the package's icon back) is followed by the disc's again.
-    {
-        std::string note;
-        const bool wrote = mhf::ps5::update_tile_icon(iso, std::filesystem::path(title_dir) / "sce_sys" / "icon0.png", note);
-        tlog("info tile icon %s: %s", wrote ? "written" : "unchanged", note.c_str());
-    }
-
     // The PS5 has no OpenGL: MHForever's Vulkan renderer draws (OpenGL is the default elsewhere).
     std::vector<std::string> args = {"mhfu", "--iso", iso.string(), "--exe", exe.string(), "--memstick", stick.string(),
                                      "--window", "--renderer", "vulkan", "--language", "en",
+                                     // 4K: eight times the PSP's 480x272 (--scale in args.txt chooses another).
+                                     "--scale", "8",
                                      // Saves per console user (split screen); the owner keeps the memstick above.
                                      "--profiles", (data / "users").string(),
                                      // One player in the whole picture; another console user joins with Cross.
                                      "--drop-in",
                                      // The game's Data Install without anybody making it: its files come from the disc image
                                      // (--no-data-install-from-disc in args.txt turns it off).
-                                     "--data-install-from-disc",
+                                     "--data-install-from-disc", "--hide-download",
                                      // The in-game menu is on the touchpad, which nothing on screen tells.
                                      "--start-hint", "Touchpad: menu",
                                      "--start-hint-detail", "Press the right side of the touchpad for settings and more.",

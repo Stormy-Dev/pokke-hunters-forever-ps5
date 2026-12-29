@@ -57,7 +57,8 @@ public:
 
     // ---- the queue, shared by everything that draws on this device (several renderers and the compositor in split
     // screen): Vulkan wants its submits, presents and waits for idle one at a time, so they all go through these.
-    VkResult submit(const VkSubmitInfo &info, VkFence fence);
+    // `waited`: how long the others held the queue.
+    VkResult submit(const VkSubmitInfo &info, VkFence fence, std::chrono::steady_clock::duration *waited = nullptr);
     VkResult present(const VkPresentInfoKHR &info);
     // Waits until the queue (the device's only one) has nothing left to do.
     void wait_idle();

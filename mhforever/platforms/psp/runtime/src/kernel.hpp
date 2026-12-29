@@ -12,6 +12,7 @@
 #include "mhf/psp/host.hpp" // kVblankPeriodUs
 #include "mhf/psp/runtime.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +34,14 @@ public:
     enum class ThreadState { Ready, Running, Waiting, Suspended, Dormant, Dead };
     enum class WaitType { None, Delay, Sleep, Semaphore, EventFlag, Mutex, LwMutex, ThreadEnd, Vblank, Generic };
 
+    struct Waited { // one kind of wait of a thread, from one place
+        WaitType type{};
+        int object{};
+        std::uint32_t from{};
+        std::uint64_t us{};
+        unsigned count{};
+        std::array<std::uint32_t, 7> callers{};
+    };
     struct Thread {
         Kernel *kernel{}; // the kernel that runs it (thread_main finds its runtime there)
         int uid{};
@@ -62,6 +71,7 @@ public:
         int wakeup_count{};
         bool callback_wait{}; // blocked in a *CB wait: notified callbacks interrupt it to run
         std::uint32_t exit_status{error::kDormant};
+        std::vector<Waited> waited; // MHF_LATE_FLIPS: since take_waited()
     };
 
     struct Semaphore {
@@ -153,6 +163,9 @@ public:
         std::string thread, object;
     };
     LongWait take_longest_wait();
+    // MHF_LATE_FLIPS: what the current thread waited for since the last call, the longest first: "sleep 30.1 ms (1) at 0885914C < ...",
+    // the places in the game's code that called it, innermost first (read off its stack: some may be left over from older calls).
+    [[nodiscard]] std::string take_waited();
     [[nodiscard]] static const char *wait_name(WaitType type);
     void wake(Thread &thread, std::uint32_t result);
     // Lets a higher-priority ready thread run (call after waking threads or changing priorities).
@@ -252,6 +265,8 @@ private:
     std::chrono::steady_clock::time_point boot_;
     std::map<int, std::unique_ptr<Thread>> threads_;
     LongWait longest_wait_;
+    void note_wait(Thread &t, WaitType type, int object, std::uint64_t us);
+    [[nodiscard]] std::string object_name(WaitType type, int object) const;
     std::unique_ptr<Fiber> scheduler_fiber_;
     Thread *current_{};
     bool host_poll_wanted_{}; // the running thread went back to the scheduler only for a host_poll

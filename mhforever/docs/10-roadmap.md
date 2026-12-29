@@ -230,7 +230,9 @@ about 150 there (measured with `MHF_PROFILE=1`, 0.2.3). See `06-mhfu-module.md` 
 
 ## Backlog / ideas
 
-- Local "download server" for event quests the player already owns (`05` §1, P3).
+- Local "download server" for event quests the player already owns (`05` §1, P3). Where the game keeps them and how it checks
+  them: `06` §9, "The game's menu and its downloads". A file as it was downloaded passes the game's own check, so a folder of
+  such files could fill the save's 6 places without the browser; the places are in the save itself, so a backup comes first.
 - Recording, voice chat.
 - macOS port.
 - Clean, progressive reimplementation of modules (camera, UI, network) to depend less on translated code.

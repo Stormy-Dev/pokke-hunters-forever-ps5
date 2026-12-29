@@ -110,8 +110,11 @@ struct World {
     Code code;
     std::string said;
     std::vector<std::string> shown; // the pages' titles, in their order
+    std::string end; // the last page's note
     int prepared = 0;
     bool visible = true;
+    int icon_pages = 0;
+    bool tick = false; // on the page about the icon: change the box before going on
 
     World() {
         fs::create_directories(data);
@@ -156,6 +159,12 @@ struct World {
             if (view.title != before) {
                 before = view.title;
                 shown.push_back(before);
+                if (view.title == setup_text(SetupText::icon_title, SetupLanguage::english)) {
+                    ++icon_pages;
+                    if (tick) model.press(SetupButton::up), model.press(SetupButton::confirm), model.press(SetupButton::down);
+                    model.press(SetupButton::confirm);
+                    continue;
+                }
                 if (player) player(model, view);
             }
             std::this_thread::sleep_for(1ms);
@@ -165,6 +174,7 @@ struct World {
             while (!ended) model.press(SetupButton::cancel), model.press(SetupButton::down), model.press(SetupButton::confirm);
         }
         work.join();
+        end = model.view().note;
         CHECK(good == model.is_finished() || model.stopped());
         return good ? std::optional(game) : std::nullopt;
     }
@@ -182,6 +192,14 @@ void one_disc() {
     CHECK(game && game->disc == "ULUS10391" && game->image == w.root / "data/PSP/GAME/my game.iso" && game->textures.empty() && w.code.made == 1);
     CHECK(game && game->executable == w.data / "games/ULUS10391/executable.elf" && fs::exists(game->executable));
     CHECK(w.quick() && w.code.made == 1 && w.prepared == 1);
+    // The home screen's tile gets the disc's picture at the end, and the last page says so.
+    fs::path picture_of;
+    w.options.tile = [&](const ReadyGame &g) { return picture_of = g.image, true; };
+    w.options.afresh = true;
+    CHECK(w.run());
+    CHECK(picture_of == w.root / "data/PSP/GAME/my game.iso" && w.end.find(setup_text(SetupText::ready_tile, SetupLanguage::english)) != std::string::npos);
+    w.options.afresh = false, w.options.tile = {};
+    w.code.made = w.prepared = 1, w.code.asked = 1;
     // The image was touched: checked again, its code kept.
     fs::last_write_time(w.root / "data/PSP/GAME/my game.iso", fs::file_time_type::clock::now() - 2h);
     CHECK(!w.quick());
@@ -204,6 +222,60 @@ void one_disc() {
     CHECK(!w.quick());
     const auto moved = w.run();
     CHECK(moved && moved->image == w.root / "data/moved.iso" && w.code.made == 2);
+}
+
+// The tile's icon: the app's own unless the player ticks the game's original one, asked once, and again with L1; and only when the
+// texture pack has it.
+void which_icon() {
+    World w;
+    write(w.data / "games/x.iso", disc("ULUS10391"));
+    pack(w.data / "textures/ULUS10391");
+    const auto yes = [](SetupModel &m, const SetupView &v) { if (is(v, SetupText::textures_one)) m.press(SetupButton::confirm); }; // to the pack
+    bool has = true;
+    fs::path looked_in;
+    w.options.pack_has_icon = [&](const fs::path &p, const std::string &d) { return looked_in = p, has && d == "ULUS10391"; };
+    std::optional<bool> brought;
+    w.options.tile = [&](const ReadyGame &g) { return brought = g.original_icon, g.original_icon; };
+    auto game = w.run();
+    CHECK(game && !game->original_icon && brought == false && w.icon_pages == 1 && looked_in == w.data / "textures/ULUS10391"); // only "Continue" pressed: our own
+    CHECK(w.end.find(setup_text(SetupText::ready_tile, SetupLanguage::english)) == std::string::npos);
+    game = w.quick();
+    CHECK(game && !game->original_icon);
+    w.tick = true;
+    game = w.run(yes, true); // L1, with one disc only
+    CHECK(game && game->original_icon && brought == true && w.icon_pages == 2 && w.quick()->original_icon);
+    CHECK(w.end.find(setup_text(SetupText::ready_tile, SetupLanguage::english)) != std::string::npos);
+    w.tick = false;
+    CHECK(w.run(yes, true)->original_icon && w.icon_pages == 3); // ticked already
+    fs::remove(w.data / "games/ULUS10391/code"); // an update of the app: not asked again, the choice stays
+    game = w.run();
+    CHECK(game && game->original_icon && w.icon_pages == 3);
+    w.tick = true;
+    CHECK(!w.run(yes, true)->original_icon && w.icon_pages == 4 && !w.quick()->original_icon);
+
+    // Set up before there was a choice: our own, and no question.
+    Remembered old = Remembered::load(w.data / "setup.txt");
+    old.values.erase("icon");
+    CHECK(old.save(w.data / "setup.txt"));
+    CHECK(!w.quick()->original_icon);
+    fs::remove(w.data / "games/ULUS10391/code");
+    CHECK(!w.run()->original_icon && w.icon_pages == 4);
+    has = false; // the pack has none: no page, not even with L1
+    CHECK(!w.run(yes, true)->original_icon && w.icon_pages == 4);
+
+    // Without a pack no page at the first setup; with the first pack the player chooses it comes.
+    World later;
+    write(later.data / "games/x.iso", disc("ULUS10391"));
+    later.options.pack_has_icon = [](const fs::path &, const std::string &) { return true; };
+    CHECK(!later.run()->original_icon && later.icon_pages == 0);
+    CHECK(!later.run(yes, true)->original_icon && later.icon_pages == 0);
+    pack(later.usb / "PSP/TEXTURES/Better");
+    later.tick = true;
+    game = later.run(yes);
+    CHECK(game && game->original_icon && !game->textures.empty() && later.icon_pages == 1);
+    fs::rename(later.usb, later.root / "away"); // its drive is gone: the wish stays, there is no pack to take it from
+    game = later.quick();
+    CHECK(game && game->original_icon && game->textures.empty() && game->textures_gone);
 }
 
 void nothing_there_yet() {
@@ -486,6 +558,7 @@ void a_real_disc_translated(const char *iso) {
 
 int main() {
     one_disc();
+    which_icon();
     nothing_there_yet();
     wrong_files();
     two_discs();

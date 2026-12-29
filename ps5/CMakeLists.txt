@@ -29,13 +29,17 @@ if(NOT PS5)
     add_executable(test_saved_settings game/tests/test_saved_settings.cpp game/saved_settings.cpp)
     target_include_directories(test_saved_settings PRIVATE game)
     add_test(NAME ps5_saved_settings COMMAND test_saved_settings)
-    # The tile's icon from the disc: composed from made-up pictures; with MHF_TILE_ICON_ISO=<image> it also writes
-    # the icon of a real disc to MHF_TILE_ICON_OUT (to look at, never committed).
-    add_executable(test_tile_icon game/tests/test_tile_icon.cpp game/tile_icon.cpp game/tests/stb_impl.cpp)
-    target_include_directories(test_tile_icon PRIVATE game ${CMAKE_CURRENT_SOURCE_DIR}/../mhforever/platforms/psp/tools
-                               ${CMAKE_CURRENT_SOURCE_DIR}/../mhforever/third_party/stb)
-    target_link_libraries(test_tile_icon PRIVATE mhf_psp_tools)
-    add_test(NAME ps5_tile_icon COMMAND test_tile_icon)
+    # The game's original icon from a texture pack: made of painted pictures; with MHF_TILE_ICON_PACK=<folder or ZIP> it also
+    # writes the icon of a real pack to MHF_TILE_ICON_OUT (to look at, never committed).
+    # Its way to the tile (tile_refresh.cpp, tile/tile_helper.c) against a made-up ShadowMountPlus and loader.
+    add_executable(tile_helper_test game/tile/tile_helper.c)
+    target_compile_options(tile_helper_test PRIVATE -std=gnu11 -Wall -Wextra -Werror)
+    target_compile_definitions(tile_helper_test PRIVATE MHF_TILE_TEST)
+    add_executable(test_tile_icon game/tests/test_tile_icon.cpp game/tile_icon.cpp game/tile_refresh.cpp)
+    find_package(Threads REQUIRED)
+    target_include_directories(test_tile_icon PRIVATE game ${CMAKE_CURRENT_SOURCE_DIR}/../mhforever/tests/support)
+    target_link_libraries(test_tile_icon PRIVATE mhf_texture_pack mhf_texture_images Threads::Threads)
+    add_test(NAME ps5_tile_icon COMMAND test_tile_icon $<TARGET_FILE:tile_helper_test>)
     add_subdirectory(setup)
     add_subdirectory(hbtest)
     return()

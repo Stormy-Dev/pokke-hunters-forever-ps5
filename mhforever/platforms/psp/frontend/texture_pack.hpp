@@ -148,6 +148,7 @@ public:
     // Both for a texture, and what a pack made for one release names by address found in the others too. `key`: the texture's.
     [[nodiscard]] Match match(const TextureFacts &facts, const MemoryReader &memory, Key &key) const;
     // An image file of the pack: the path to read (the name as the ini spells it, or found again in another case).
+    // A file found once is not looked for again: a renderer asks at every look-up of a texture. From any thread.
     [[nodiscard]] std::filesystem::path path_of(const std::string &image) const;
 
 private:
@@ -179,6 +180,9 @@ private:
     // case-sensitive; packs are made on Windows). Loader threads ask concurrently.
     mutable std::unordered_map<std::string, std::filesystem::path> folded_names_;
     mutable std::once_flag folded_once_;
+    [[nodiscard]] std::filesystem::path look_for(const std::string &image, bool &found) const;
+    mutable std::mutex paths_mutex_;
+    mutable std::unordered_map<std::string, std::filesystem::path> paths_; // the files path_of has found
 };
 
 // Paths and UTF-8 text (packs name their images in UTF-8; C++20 spells that std::u8string).

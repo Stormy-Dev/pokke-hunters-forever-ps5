@@ -68,7 +68,7 @@ public:
     std::uint32_t open(psprecomp::GuestMemory &mem, std::uint32_t buffer, std::uint32_t size) {
         if (size < 72) return kErrorSizeTooSmall;
         file_.resize(size);
-        for (std::uint32_t i = 0; i < size; ++i) file_[i] = mem.load8(buffer + i);
+        mem.copy_out(buffer, file_); // at once: byte by byte, a fight's music (1.4 MB) took 6 ms of a picture on the PS5
         buffer_ = buffer;
         key_ = 14695981039346656037ull;
         for (std::uint32_t i = 0; i < std::min(size, 4096u); ++i) key_ = (key_ ^ file_[i]) * 1099511628211ull;

@@ -837,7 +837,7 @@ private:
     void destroy_target(Target &rt);
     Target *find_target(std::uint32_t vram_offset, bool drawn_only);
     VkImageView texture_for(const gpu::Ge &ge, float uv_xform[4]);
-    bool upload_game_texture(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, CachedTexture &t);
+    bool upload_game_texture(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, CachedTexture &t, bool &decoded);
     const Image *copy_of(Target &rt);
     VkSampler sampler_for(std::uint32_t bits);
     [[nodiscard]] std::uint32_t sampler_bits(const TextureSampling &sampling, bool clamp_s, bool clamp_t, bool mips) const;
@@ -927,7 +927,8 @@ private:
     void set_scale(int scale);
 
     // ---- post-processing (docs/05-runtime-hle.md §6): SMAA on the 3D of a picture before the 2D over it, and the
-    // in-game menu's blurred background, as the OpenGL renderer does them. Made on first use.
+    // in-game menu's blurred background, as the OpenGL renderer does them. Made on first use
+    // (SMAA with the renderer where it is on).
     [[nodiscard]] static bool screen_sized(const Target &rt) {
         return rt.width >= 480u && rt.width <= 512u && rt.height >= 272u && rt.height <= 274u;
     }
@@ -940,6 +941,8 @@ private:
     void post_draw(VkRenderPass pass, VkFramebuffer framebuffer, VkExtent2D area, VkPipeline pipeline,
                    const VkDescriptorSet *sets, std::uint32_t count, const PostConstants &constants);
     bool ensure_smaa(std::uint32_t w, std::uint32_t h);
+    bool smaa_setup();
+    bool smaa_fail(const char *what);
     void drop_smaa_targets();
     void apply_smaa(Target &rt);
     const Image *blur(const Image &picture, float uv_max_x, float uv_max_y, float aspect, VkExtent2D window);
@@ -960,6 +963,7 @@ private:
     void check_copy(const ShadowMap &map, std::uint32_t size);
     void mark_drawn(const shadow::Pass &p, const shadow::Kept &kept, shadow::MapTiles &out) const;
     bool shadow_setup();
+    bool shadow_pipelines();
     bool make_shadow_map(std::uint32_t size, ShadowMap &out);
     bool make_shadow_maps();
     void drop_shadow_map(ShadowMap &map);
@@ -1210,6 +1214,7 @@ private:
     bool even_pictures_ = std::getenv("MHF_VK_DUMP_EVEN") != nullptr && std::getenv("MHF_VK_DUMP_GATE") == nullptr;
     unsigned long long dump_gate_at_{}; // the picture the gate opened at
     // MHF_VK_BURST (see burst()): the pictures of a stretch of play, kept in memory until it is over.
+    int burst_view_{}; // in split screen: which of the renderers this is
     void burst(const Image &picture, std::uint32_t width, std::uint32_t height);
     Image burst_small_;
     Buffer burst_buffer_;
@@ -1285,6 +1290,8 @@ private:
     std::unique_ptr<shadow::Planner> shadow_;
     bool depth_sampled_{};             // the render targets' depth can be read by a shader (else no shadows)
     bool shadow_tried_{}, shadow_ready_{};
+    bool started_{}; // init() is done
+    bool shadow_made_{}, shadow_made_ok_{}; // shadow_pipelines()
     bool shadow_no_maps_{};     // not ready for want of memory alone
     bool shadow_quality_due_{}; // the maps change their size with the next picture: no in-between picture needs those there are
     VkFormat shadow_depth_format_{}, shadow_mask_format_{};
@@ -1633,9 +1640,17 @@ bool VulkanBackend::init() {
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     api_.vkCmdClearColorImage(f.main, fallback_texture_.image, VK_IMAGE_LAYOUT_GENERAL, &white, 1, &range);
     barrier(f.main);
+    // The effects that are on, now: made with their first picture they held it up for a fifth of a second where the driver
+    // had not kept them yet (the first start after an update).
+    const auto from = Clock::now();
+    if (live_->shadow.load(std::memory_order_relaxed)) shadow_pipelines();
+    if (live_->smaa.load(std::memory_order_relaxed)) smaa_setup();
+    if (fire_level_ >= fire::kFlames) fire_setup();
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - from).count();
+    if (ms >= 1.0) std::fprintf(stderr, "[vulkan] effects made in %.1f ms\n", ms);
     std::fprintf(stderr, "[vulkan] renderer ready: scale %d, depth format %d%s\n", scale_, static_cast<int>(depth_format_),
                  target_ != nullptr ? "" : ", off screen");
-    return true;
+    return started_ = true;
 }
 
 VulkanBackend::~VulkanBackend() {
@@ -2069,6 +2084,7 @@ bool VulkanBackend::submit(bool wait, bool presenting, std::uint32_t image_index
             vk::present_late_hook(static_cast<std::uint64_t>(std::max<std::int64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(late).count(), 0)));
         }
+        target_->meant(meant_at_);
         if (!target_->present(image_index)) failed_ = true;
     }
     if (wait) {
@@ -2343,7 +2359,9 @@ VkImageView VulkanBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
         t.view = page != hd_images_.end() ? page->second.view : VK_NULL_HANDLE;
     }
     const bool stale = t.view == VK_NULL_HANDLE || t.checked_frame != frame_ || (indexed && t.checked_clut != ge.clut_generation());
+    bool decoded = false; // this texture is in pixels_: what looks at its texels below does not decode it again
     if (stale) {
+        std::optional<gpu::LateFlips::Scope> checking(std::in_place, gpu::LateFlips::kTextureChecks);
         // With the palette in the key only the bytes can have changed; 16- and 32-bit indices go by all of it, and so
         // does a pack's key (it can go by the rest of the palette's memory too).
         const std::uint64_t hash = (palette != 0 && !pack_on_) || !indexed ? ge.texel_checksum() : ge.texture_hash();
@@ -2353,12 +2371,13 @@ VkImageView VulkanBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
             if (shadow_hash != t.shadow_hash) t.holes = -1.0f; // the content changed: counted again below
             t.shadow_hash = shadow_hash;
         }
+        checking.reset();
         t.checked_frame = frame_;
         t.checked_clut = ge.clut_generation();
         // A 512-tall texture drawn lower than before has another pack key; a text page drawn before a glyph sheet
         // arrived is drawn again with it.
         const bool rekey = packs_on && info.height == 512 && t.max_seen_v != t.keyed_max_v;
-        const bool hd_outdated = t.shown == kHdTextImage && hd_text_->outdated(info.address);
+        const bool hd_outdated = t.shown == kHdTextImage && hd_text_->outdated(info.address, frame_);
         if (t.view == VK_NULL_HANDLE || hash != t.hash || rekey || hd_outdated) {
             const gpu::LateFlips::Scope timed(gpu::LateFlips::kTextures);
             t.fire_known = false;
@@ -2384,7 +2403,7 @@ VkImageView VulkanBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
                 t.pending.clear();
             }
             // The game's own texture: until the pack's image is decoded, or for good.
-            if (!kept && !upload_game_texture(ge, info, t)) {
+            if (!kept && !upload_game_texture(ge, info, t, decoded)) {
                 textures_.erase(key);
                 return fallback_texture_.view;
             }
@@ -2416,7 +2435,9 @@ VkImageView VulkanBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
     tex_hd_text_ = t.shown == kHdTextImage || t.shown.starts_with(textures::kBuiltinImage);
     if (packs_on && info.height == 512) seen_v_ = &t.max_seen_v;
     if (t.holes < 0.0f && live_->shadow.load(std::memory_order_relaxed)) {
-        const shadow::TextureLook look = shadow_->look_at_texture(ge, info, t.max_seen_v, pixels_);
+        const gpu::LateFlips::Scope timed(gpu::LateFlips::kTextureLooks);
+        const shadow::TextureLook look = shadow_->look_at_texture(ge, info, t.max_seen_v, pixels_, decoded);
+        decoded = decoded || info.format != 0; // (a 5650 one is not decoded for it)
         t.holes = look.holes;
         t.zone = look.zone;
     }
@@ -2425,8 +2446,11 @@ VkImageView VulkanBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
             t.fire_known = true;
             t.fire = fire::Kind::None;
             if (fire::may_be_fire(info.format, info.width, info.height)) {
-                pixels_.resize(static_cast<std::size_t>(info.width) * info.height);
-                ge.decode_texture(pixels_.data());
+                const gpu::LateFlips::Scope timed(gpu::LateFlips::kTextureLooks);
+                if (!decoded) {
+                    pixels_.resize(static_cast<std::size_t>(info.width) * info.height);
+                    ge.decode_texture(pixels_.data());
+                }
                 t.fire = fire::kind_of(fire::picture_hash(pixels_));
             }
         }
@@ -2439,13 +2463,16 @@ VkImageView VulkanBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
 }
 
 // The game's own texture in a new image of the entry's (the draws recorded so far still read the old one), or, for a
-// page of text, its HD page. False when there is no memory for it.
-bool VulkanBackend::upload_game_texture(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, CachedTexture &t) {
-    // A text page and a dump need the texels here; any other texture is decoded straight into the upload.
-    const bool on_cpu = info.format == 4 || replacer_->dumping();
+// page of text, its HD page. False when there is no memory for it. `decoded`: whether it is in pixels_ (before, and after).
+bool VulkanBackend::upload_game_texture(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, CachedTexture &t, bool &decoded) {
+    // A text page, a dump and the shadows' look at a new texture (texture_for) need the texels here; any other texture is
+    // decoded straight into the upload.
+    const bool looked_at = t.holes < 0.0f && info.format != 0 && live_->shadow.load(std::memory_order_relaxed);
+    const bool on_cpu = info.format == 4 || replacer_->dumping() || looked_at;
     if (on_cpu) {
         pixels_.resize(static_cast<std::size_t>(info.width) * info.height);
         ge.decode_texture(pixels_.data());
+        decoded = true;
         if (replacer_->dumping()) replacer_->dump(ge, info, pixels_.data());
         if (const VkImageView hd = draw_hd_text(ge, info); hd != VK_NULL_HANDLE) {
             release_texture(t);
@@ -2481,6 +2508,7 @@ bool VulkanBackend::upload_game_texture(const gpu::Ge &ge, const gpu::Ge::Textur
 // ---------------------------------------------------------------- texture packs and HD text
 
 void VulkanBackend::look_up_pack(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, CachedTexture &t) {
+    const gpu::LateFlips::Scope timed(gpu::LateFlips::kPackLookups);
     textures::Replacement found;
     replacer_->look_up(ge, info, t.max_seen_v, pack_on_, found);
     t.pending = std::move(found.image);
@@ -2618,15 +2646,16 @@ void VulkanBackend::make_mips(VkCommandBuffer cmd, const Image &image, std::uint
 VkImageView VulkanBackend::draw_hd_text(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info) {
     const std::uint32_t address = info.address & 0x1FFFFFFFu;
     const auto known = hd_images_.find(address);
+    const gpu::LateFlips::Scope timed(gpu::LateFlips::kHdText);
     HdText::Update update;
     const std::filesystem::path *pack_folder = pack_on_ ? &replacer_->pack()->folder() : nullptr;
-    if (!hd_text_->draw(ge, info, pixels_, pack_folder, frame_, known == hd_images_.end(), update)) return VK_NULL_HANDLE;
+    if (!hd_text_->draw(ge, info, pixels_, pack_folder, frame_, known == hd_images_.end(), update, false)) return VK_NULL_HANDLE;
     Image &image = hd_images_[address];
     if (update.width <= 0 || update.height <= 0) return image.view; // the same page
     const HdText::Page &page = *update.page;
     const auto hw = static_cast<std::uint32_t>(page.width * font_glyphs::kScale), hh = static_cast<std::uint32_t>(page.height * font_glyphs::kScale);
-    const auto x = static_cast<std::uint32_t>(update.x), y = static_cast<std::uint32_t>(update.y);
-    const auto w = static_cast<std::uint32_t>(update.width), h = static_cast<std::uint32_t>(update.height);
+    const auto x = static_cast<std::uint32_t>(update.x), w = static_cast<std::uint32_t>(update.width);
+    const auto y = static_cast<std::uint32_t>(update.used_y), h = static_cast<std::uint32_t>(update.used_end - update.used_y);
     end_pass();
     VkCommandBuffer cmd = frames_[static_cast<std::size_t>(current_frame_)].main;
     if (image.image == VK_NULL_HANDLE || image.width != hw || image.height != hh) {
@@ -2640,18 +2669,27 @@ VkImageView VulkanBackend::draw_hd_text(const gpu::Ge &ge, const gpu::Ge::Textur
     } else {
         barrier(cmd); // the draws before it read the page before it changes
     }
-    const Slice upload = staging(VkDeviceSize(w) * h * 4u);
-    if (upload.data == nullptr) return image.view;
+    // A whole page is the background but for its used rows: only those are uploaded.
+    if (update.whole) {
+        VkClearColorValue background{};
+        for (std::uint32_t i = 0; i < 4; ++i) background.float32[i] = static_cast<float>(update.background >> (i * 8u) & 0xFFu) / 255.0f;
+        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        api_.vkCmdClearColorImage(cmd, image.image, VK_IMAGE_LAYOUT_GENERAL, &background, 1, &all);
+        barrier(cmd);
+    }
+    const Slice upload = h != 0 ? staging(VkDeviceSize(w) * h * 4u) : Slice{};
+    if (h != 0 && upload.data == nullptr) return image.view;
     for (std::uint32_t row = 0; row < h; ++row) {
-        std::memcpy(upload.data + std::size_t(row) * w * 4u, page.pixels.data() + std::size_t(y + row) * hw + x, std::size_t(w) * 4u);
+        std::memcpy(upload.data + std::size_t(row) * w * 4u, page.pixels.get() + std::size_t(y + row) * hw + x, std::size_t(w) * 4u);
     }
     VkBufferImageCopy copy{};
     copy.bufferOffset = upload.offset;
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.imageOffset = {static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), 0};
     copy.imageExtent = {w, h, 1};
-    api_.vkCmdCopyBufferToImage(cmd, upload.buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-    make_mips(cmd, image, x, y, w, h);
+    if (h != 0) api_.vkCmdCopyBufferToImage(cmd, upload.buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    if (update.whole) make_mips(cmd, image, 0, 0, hw, hh);
+    else make_mips(cmd, image, x, y, w, h);
     const VkImageView drawn = image.view;
     // Pages not drawn for a long while (another screen's) give their memory back.
     for (const std::uint32_t gone : hd_text_->trim(frame_, address)) {
@@ -3044,7 +3082,8 @@ bool VulkanBackend::make_color_pass() {
     return vk::check(api_.vkCreateRenderPass(dev_, &pass, nullptr, &shadow_color_pass_), "vkCreateRenderPass (colour)");
 }
 
-// What the flames are drawn with, made when the first one shows. False (told once): the game's own are drawn.
+// What the flames are drawn with, made with the renderer where they are on (init), else when the first one shows. False (told
+// once): the game's own are drawn.
 bool VulkanBackend::fire_setup() {
     if (fire_tried_) return fire_ready_;
     fire_tried_ = true;
@@ -3976,6 +4015,7 @@ void VulkanBackend::copy_shown_to_vram(Target *shown) {
 
 // Debugging: MHF_VK_BURST=<folder>: once <folder>/go exists, the next MHF_VK_BURST_COUNT (120) pictures as they are shown, at
 // a quarter of their size each way, kept in memory and written at the end as b_<n>_<moment, 100 the flip>_<microseconds>.ppm.
+// In split screen every view takes its own, all at once: _v<number of the renderer> at the end of their names.
 // Unlike MHF_VK_DUMP it does not hold the game up: what only happens at full speed shows, and the dump's own pauses do not.
 void VulkanBackend::burst(const Image &picture, std::uint32_t width, std::uint32_t height) {
     static const char *folder = std::getenv("MHF_VK_BURST");
@@ -4041,12 +4081,16 @@ void VulkanBackend::burst(const Image &picture, std::uint32_t width, std::uint32
     if (!burst_writer_.joinable()) {
         submit(true); // and wait: the last ones are in the buffer then
         burst_writing_ = true;
-        burst_writer_ = std::thread([this, w, h, each, taken = burst_taken_, from = burst_written_] {
+        static std::atomic<int> renderers{};
+        if (live_ != nullptr && live_->views.load(std::memory_order_relaxed) > 1 && burst_view_ == 0) burst_view_ = ++renderers;
+        burst_writer_ = std::thread([this, w, h, each, taken = burst_taken_, from = burst_written_, seen_by = burst_view_ == 0 ? std::string() : "_v" + std::to_string(burst_view_)] {
             std::vector<std::uint8_t> row(static_cast<std::size_t>(w) * 3u);
             for (std::size_t n = 0; n < taken.size(); ++n) {
                 char name[64];
                 std::snprintf(name, sizeof name, "/b_%04zu_%03d_%07.0f.ppm", from + n, taken[n].first, (taken[n].second - taken[0].second) * 1000.0);
-                std::FILE *out = std::fopen((std::string(folder) + name).c_str(), "wb");
+                std::string path = std::string(folder) + name;
+                path.insert(path.size() - 4u, seen_by);
+                std::FILE *out = std::fopen(path.c_str(), "wb");
                 if (out == nullptr) break;
                 std::fprintf(out, "P6\n%u %u\n255\n", w, h);
                 const std::uint8_t *p = burst_buffer_.mapped + each * n;
@@ -4672,16 +4716,19 @@ constexpr VkDescriptorType smaa_binding(std::uint32_t i) {
     return i == 1 || i == 6 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 }
 
-// SMAA's pipelines and look-up textures (once), and its images at `w` x `h`. False, and SMAA off for good (logged), when
-// something cannot be made.
-bool VulkanBackend::ensure_smaa(std::uint32_t w, std::uint32_t h) {
+// SMAA is off for good.
+bool VulkanBackend::smaa_fail(const char *what) {
+    std::fprintf(stderr, "[vulkan] SMAA: %s; SMAA off\n", what);
+    drop_smaa_targets();
+    smaa_failed_ = memory_short_ = true;
+    return false;
+}
+
+// SMAA's pipelines and look-up textures, once: with the renderer where SMAA is on (init), else with its first picture.
+// False, and SMAA off (logged), when something cannot be made.
+bool VulkanBackend::smaa_setup() {
     if (smaa_failed_) return false;
-    const auto fail = [&](const char *what) {
-        std::fprintf(stderr, "[vulkan] SMAA: %s; SMAA off\n", what);
-        drop_smaa_targets();
-        smaa_failed_ = memory_short_ = true;
-        return false;
-    };
+    const auto fail = [this](const char *what) { return smaa_fail(what); };
     VkCommandBuffer cmd = frames_[static_cast<std::size_t>(current_frame_)].main;
     if (!smaa_ready_) {
         if (!ensure_post()) return fail("no render pass");
@@ -4732,6 +4779,14 @@ bool VulkanBackend::ensure_smaa(std::uint32_t w, std::uint32_t h) {
         barrier(cmd);
         smaa_ready_ = true;
     }
+    return true;
+}
+
+// And its images at `w` x `h`.
+bool VulkanBackend::ensure_smaa(std::uint32_t w, std::uint32_t h) {
+    if (!smaa_setup()) return false;
+    const auto fail = [this](const char *what) { return smaa_fail(what); };
+    VkCommandBuffer cmd = frames_[static_cast<std::size_t>(current_frame_)].main;
     if (smaa_edges_.image != VK_NULL_HANDLE && smaa_edges_.width == w && smaa_edges_.height == h) return true;
     drop_smaa_targets();
     const VkImageUsageFlags stored = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
@@ -4838,6 +4893,7 @@ shadow::Batch VulkanBackend::shadow_batch(const Setup &setup) const {
 
 // The maps at the planner's size, or at the biggest below it there is memory for (four players have twelve of them).
 bool VulkanBackend::make_shadow_maps() {
+    const gpu::LateFlips::Scope timed(gpu::LateFlips::kShadowMaps);
     static const int none_from = std::getenv("MHF_SHADOW_NO_MEMORY") != nullptr ? std::atoi(std::getenv("MHF_SHADOW_NO_MEMORY")) : 1 << 30; // tests: none for this size and over
     for (;;) {
         const auto size = static_cast<std::uint32_t>(shadow_->map_size());
@@ -5004,7 +5060,10 @@ VkPipeline VulkanBackend::make_shadow_pipeline(VkShaderModule vs, VkShaderModule
 // gathers (make_pipeline's `mask`).
 VkPipeline VulkanBackend::mask_pipeline(const PipelineKey &key, bool lifted) {
     PipelineKey k{};
-    k.depth_test = key.depth_test;
+    // The in-between pictures take their flip's mask, where what moves stands elsewhere already: with what it hides left out, its
+    // outline at the flip stayed as a hole, a dark copy of a weapon or a stone in the dust beside it. So then all of an effect goes
+    // in: shadow_soft.frag leaves alone what lies nearer than the mask's nearest depth.
+    k.depth_test = interpolate_ ? 0 : key.depth_test;
     k.depth_compare = key.depth_compare;
     const std::uint32_t id = std::uint32_t{k.depth_test} | std::uint32_t{k.depth_compare} << 8u | (lifted ? 1u << 16u : 0u);
     if (const auto found = shadow_mask_pipelines_.find(id); found != shadow_mask_pipelines_.end()) return found->second;
@@ -5021,6 +5080,28 @@ VkPipeline VulkanBackend::mask_pipeline(const PipelineKey &key, bool lifted) {
 bool VulkanBackend::shadow_setup() {
     if (shadow_tried_) return shadow_ready_;
     shadow_tried_ = true;
+    const gpu::LateFlips::Scope timed(gpu::LateFlips::kShadowSetup);
+    if (!shadow_pipelines()) return false;
+    // The maps at the chosen quality (0 low 2048, 1 medium 4096, 2 high 8192); run_shadow makes them again on a change.
+    shadow_->set_quality(live_->shadow_quality.load(std::memory_order_relaxed));
+    const bool maps = make_shadow_maps();
+    const auto size = static_cast<std::uint32_t>(shadow_->map_size());
+    if (!maps || !make_shadow_map(shadow::kAtlasSize, shadow_small_)) {
+        std::fprintf(stderr, "[vulkan] projected shadows: no maps; shadows off\n");
+        return false;
+    }
+    shadow_ready_ = true;
+    std::fprintf(stderr, "[vulkan] projected shadows: maps %u, %s, mask %s\n", size,
+                 shadow_depth_format_ == VK_FORMAT_D32_SFLOAT ? "D32_SFLOAT" : "D16_UNORM",
+                 shadow_mask_format_ == VK_FORMAT_R32G32B32A32_SFLOAT ? "RGBA32F" : "RGBA16F");
+    return true;
+}
+
+// All but the maps, once: with the renderer where shadows are on (init), else when they first are.
+bool VulkanBackend::shadow_pipelines() {
+    if (shadow_made_) return shadow_made_ok_;
+    shadow_made_ = true;
+    if (started_) std::fprintf(stderr, "[vulkan] projected shadows: their pipelines are made during play (they were off at the start)\n");
     const auto fail = [&](const char *what) {
         std::fprintf(stderr, "[vulkan] projected shadows: %s; shadows off\n", what);
         return false;
@@ -5144,18 +5225,7 @@ bool VulkanBackend::shadow_setup() {
         std::fprintf(stderr, "[vulkan] ambient occlusion: strength %.2f, radius %.0f%s\n", ao_strength_, ao_radius_,
                      ao_pipeline_ != VK_NULL_HANDLE && ao_blur_pipeline_ != VK_NULL_HANDLE ? "" : " (no pipelines: off)");
     }
-    // The maps at the chosen quality (0 low 2048, 1 medium 4096, 2 high 8192); run_shadow makes them again on a change.
-    shadow_->set_quality(live_->shadow_quality.load(std::memory_order_relaxed));
-    const bool maps = make_shadow_maps();
-    const auto size = static_cast<std::uint32_t>(shadow_->map_size());
-    if (!maps || !make_shadow_map(shadow::kAtlasSize, shadow_small_)) {
-        return fail("no maps");
-    }
-    shadow_ready_ = true;
-    std::fprintf(stderr, "[vulkan] projected shadows: maps %u, %s, mask %s\n", size,
-                 shadow_depth_format_ == VK_FORMAT_D32_SFLOAT ? "D32_SFLOAT" : "D16_UNORM",
-                 shadow_mask_format_ == VK_FORMAT_R32G32B32A32_SFLOAT ? "RGBA32F" : "RGBA16F");
-    return true;
+    return shadow_made_ok_ = true;
 }
 
 // `u` into this frame's uniform buffer: the set to bind and its dynamic offset. False when the frame has no room left.
@@ -5496,12 +5566,15 @@ void VulkanBackend::draw_small_maps(const shadow::Pass &p, shadow::MapGeometry &
     gpu_step(kGpuSmallMaps);
 }
 
-// How many characters get a small map of their own: with three or four players the GPU has less time for each.
+// How many characters get a small map of their own: with three or four players the GPU has less time for each. The large one, a
+// monster's, stays: in the big map, which changes 30 times a second, a fast one has two shadows half as dark in the pictures
+// between, and one in the flip's: it flickered.
 // MHF_SHADOW_FIGURES=0: none; =ab: with and without in turns of three seconds, and with MHF_VK_GPU_STEPS what the GPU's steps
-// took in each ("[lab] variant 1": with, 0: without).
+// took in each ("[lab] variant 1": with, 0: without); =large: the same with the large one alone.
 void VulkanBackend::ask_for_figures() {
     const char *asked = std::getenv("MHF_SHADOW_FIGURES");
-    const bool off = asked != nullptr && std::strcmp(asked, "0") == 0, turns = asked != nullptr && std::strcmp(asked, "ab") == 0 && std::getenv("MHF_FIRE_TURNS") == nullptr;
+    const bool off = asked != nullptr && std::strcmp(asked, "0") == 0, large_turns = asked != nullptr && std::strcmp(asked, "large") == 0;
+    const bool turns = asked != nullptr && (std::strcmp(asked, "ab") == 0 || large_turns) && std::getenv("MHF_FIRE_TURNS") == nullptr;
     bool on = !off;
     if (turns) { // by the clock, so that all players' renderers change together: they share the GPU's time
         const int turn = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now().time_since_epoch()).count() / 3 % 2);
@@ -5512,7 +5585,7 @@ void VulkanBackend::ask_for_figures() {
         on = figures_shown_ == 1;
     }
     const bool many = live_->views.load(std::memory_order_relaxed) > 2;
-    shadow_->set_figure_fields(!on ? 0 : many ? 4 : shadow::kSmallFields, !on || many ? 0 : shadow::kLargeFields);
+    shadow_->set_figure_fields(!on && !large_turns ? 0 : many ? 4 : shadow::kSmallFields, on ? shadow::kLargeFields : 0);
 }
 
 // The shadows into a factor of the picture's size first (at a lower resolution at a big internal one), the surfaces turned
@@ -6589,7 +6662,7 @@ bool VulkanBackend::render_between(float t) {
                     }
                     // The player and the characters with a small map move between flips: it is drawn again with them where they are at this moment, from
                     // the same points of the flip before, by the same motion as the rest of the shadows.
-                    if (moved && flip_.shadow.player_half > 0.0f) {
+                    if (moved && (flip_.shadow.player_half > 0.0f || std::ranges::any_of(flip_.shadow.fields, [](const shadow::Pass::Field &f) { return f.half > 0.0f; }))) {
                         const interpolation::Matrix motion =
                             scene_moved ? scene_whole : interpolation::rigid_at(replay_.camera_motion, 1.0f);
                         shadow::MapGeometry between;

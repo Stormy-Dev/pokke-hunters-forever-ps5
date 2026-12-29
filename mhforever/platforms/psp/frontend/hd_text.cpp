@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <system_error>
 #include <utility>
@@ -29,11 +30,13 @@ std::shared_ptr<const std::vector<std::uint8_t>> decode_glyph_sheet(const std::f
 }
 constexpr std::size_t kGlyphSheetsKept = 3;    // decoded sheets kept at once (16 MB each at 8x)
 constexpr std::size_t kGlyphSheetsDecoding = 1; // and decoding at once
+constexpr int kStrip = 40;                      // texel rows of a page drawn again at once with a sheet that arrived
+constexpr int kOverhang = 2;                    // texels an HD glyph may reach out of its box
 } // namespace
 
-bool HdText::outdated(std::uint32_t address) const {
+bool HdText::outdated(std::uint32_t address, std::uint64_t frame) const {
     const auto page = pages_.find(address & 0x1FFFFFFFu);
-    return page != pages_.end() && page->second.sheets_generation != sheets_generation_;
+    return page != pages_.end() && page->second.sheets_generation != sheets_generation_ && page->second.refreshed_at != frame;
 }
 
 void HdText::poll(std::uint64_t frame) {
@@ -102,8 +105,13 @@ std::shared_ptr<const HdText::SheetGlyph> HdText::sheet_glyph(const font_glyphs:
     glyph->width = g.box_width * s;
     glyph->height = g.box_height * s;
     glyph->values.resize(static_cast<std::size_t>(glyph->width) * static_cast<std::size_t>(glyph->height));
+    const bool copied = n == s && sx0 >= 0 && sy0 >= 0 && sx0 + glyph->width <= sw && sy0 + glyph->height <= sw;
+    for (int y = 0; copied && y < glyph->height; ++y) {
+        std::copy_n(src + static_cast<std::size_t>(sy0 + y) * static_cast<std::size_t>(sw) + static_cast<std::size_t>(sx0), glyph->width,
+                    glyph->values.begin() + static_cast<std::ptrdiff_t>(y) * glyph->width);
+    }
     const float step = static_cast<float>(n) / static_cast<float>(s);
-    for (int y = 0; y < glyph->height; ++y) {
+    for (int y = 0; !copied && y < glyph->height; ++y) {
         for (int x = 0; x < glyph->width; ++x) {
             float v;
             if (n == s) {
@@ -131,7 +139,7 @@ std::shared_ptr<const HdText::SheetGlyph> HdText::sheet_glyph(const font_glyphs:
 // font at that size (the runtime drew it already). A glyph is still in the page when something other than the
 // background is in its box (the game clears a cell before it reuses it).
 bool HdText::draw(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, const std::vector<std::uint32_t> &pixels,
-                  const std::filesystem::path *pack_folder, std::uint64_t frame, bool redraw, Update &out) {
+                  const std::filesystem::path *pack_folder, std::uint64_t frame, bool redraw, Update &out, bool all_rows) {
     out = {};
     if (info.format != 4 || info.width == 0 || info.height == 0 || info.width > 512 || info.height > 512) return false;
     font_glyphs::Page page;
@@ -147,10 +155,23 @@ bool HdText::draw(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, const std
     hp.last_use = frame;
     out.page = &hp;
     // Where the game's page changed: all of it for a new page or another palette, else the box of the texels that
-    // differ (a letter or a line), one texel wider for the filter.
+    // differ (a letter or a line), a little wider for what a glyph may reach.
     int rx0 = 0, ry0 = 0, rx1 = w, ry1 = h;
-    const bool whole = redraw || hp.width != w || hp.height != h || hp.clut != clut || hp.source.size() != pixels.size() ||
-                       hp.sheets_generation != sheets_generation_;
+    const bool whole = redraw || hp.width != w || hp.height != h || hp.clut != clut || hp.source.size() != pixels.size();
+    // The rows with anything but the background, and those the glyphs there may reach (the game may have cleared a part of one).
+    int used0 = h, used1 = 0;
+    for (int y = 0; y < h; ++y) {
+        const std::uint32_t *row = pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        if (std::all_of(row, row + w, [&](std::uint32_t c) { return c == background; })) continue;
+        used0 = std::min(used0, y);
+        used1 = y + 1;
+    }
+    if (used1 == 0) used0 = 0;
+    for (const int from = used0, end = used1; const font_glyphs::Glyph &g : page.glyphs) {
+        if (g.y >= end || g.y + g.height <= from) continue;
+        used0 = std::min(used0, std::max(0, g.y - kOverhang));
+        used1 = std::max(used1, std::min(h, g.y + g.height + kOverhang));
+    }
     if (!whole) {
         rx0 = w;
         ry0 = h;
@@ -167,33 +188,71 @@ bool HdText::draw(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, const std
                 ry1 = y + 1;
             }
         }
-        if (rx1 <= rx0) return true; // the same page
-        rx0 = std::max(0, rx0 - 1);
-        ry0 = std::max(0, ry0 - 1);
-        rx1 = std::min(w, rx1 + 1);
-        ry1 = std::min(h, ry1 + 1);
+        if (rx1 <= rx0) {
+            if (hp.sheets_generation == sheets_generation_) return true; // the same page
+            if (hp.refreshed_at == frame) return true;
+            // A glyph sheet arrived: the next strip with it, cut where no glyph is, so that none is half of each.
+            if (hp.refreshing != sheets_generation_) {
+                hp.refreshing = sheets_generation_;
+                hp.refresh_from = 0;
+            }
+            rx0 = 0;
+            rx1 = w;
+            ry0 = std::max(hp.refresh_from, used0);
+            ry1 = std::min(used1, ry0 + kStrip);
+            const auto cuts = [&](int y) {
+                return std::any_of(page.glyphs.begin(), page.glyphs.end(), [y](const font_glyphs::Glyph &g) { return g.y < y && y < g.y + g.height; });
+            };
+            if (ry1 < used1) {
+                int cut = ry1;
+                while (cut > ry0 && cuts(cut)) --cut;
+                if (cut > ry0) ry1 = cut;
+            }
+            hp.refresh_from = ry1;
+            if (ry1 >= used1) hp.sheets_generation = sheets_generation_;
+            if (ry1 <= ry0) return true; // nothing on it any more
+        } else {
+            rx0 = std::max(0, rx0 - kOverhang);
+            ry0 = std::max(0, ry0 - kOverhang);
+            rx1 = std::min(w, rx1 + kOverhang);
+            ry1 = std::min(h, ry1 + kOverhang);
+        }
     }
     if (whole) {
+        const std::size_t size = static_cast<std::size_t>(hw) * static_cast<std::size_t>(hh);
+        if (hp.pixels == nullptr || hp.width != w || hp.height != h) hp.pixels = std::make_unique_for_overwrite<std::uint32_t[]>(size);
         hp.width = w;
         hp.height = h;
         hp.clut = clut;
         hp.sheets_generation = sheets_generation_;
-        hp.pixels.assign(static_cast<std::size_t>(hw) * static_cast<std::size_t>(hh), background);
+        if (all_rows) {
+            std::fill_n(hp.pixels.get(), used0 * s * hw, background);
+            std::fill(hp.pixels.get() + used1 * s * hw, hp.pixels.get() + size, background);
+        }
+        ry0 = used0;
+        ry1 = used1;
     }
     hp.source = pixels;
+    hp.refreshed_at = frame;
     // The region in the HD page, drawn again: the game's texels scaled up, then every glyph still there over them.
     const int hx0 = rx0 * s, hy0 = ry0 * s, hx1 = rx1 * s, hy1 = ry1 * s, rw = hx1 - hx0, rh = hy1 - hy0;
-    cover_.assign(static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh), 0);
-    for (int y = hy0; y < hy1; ++y) {
-        const std::uint32_t *row = pixels.data() + static_cast<std::size_t>(y / s) * static_cast<std::size_t>(w);
-        std::uint32_t *line = hp.pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(hw);
-        for (int x = hx0; x < hx1; ++x) line[x] = row[x / s];
+    for (int y = ry0; y < ry1; ++y) {
+        const std::uint32_t *row = pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        std::uint32_t *first = hp.pixels.get() + static_cast<std::size_t>(y * s) * static_cast<std::size_t>(hw) + static_cast<std::size_t>(hx0);
+        for (int x = rx0; x < rx1; ++x) std::fill_n(first + (x - rx0) * s, s, row[x]);
+        for (int i = 1; i < s; ++i) std::copy_n(first, rw, first + static_cast<std::ptrdiff_t>(i) * hw);
     }
+    // How much the glyphs cover, all zero between the calls: only the glyphs' own boxes are looked at, most of a page is empty.
+    if (cover_.size() < static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh)) cover_.resize(static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh));
+    struct Box {
+        int x0, y0, x1, y1;
+    };
+    std::vector<Box> boxes;
     std::vector<const font_glyphs::Glyph *> kept;
     for (const font_glyphs::Glyph &g : page.glyphs) {
         const int x0 = std::max({0, g.x, g.clip_x0}), y0 = std::max({0, g.y, g.clip_y0});
         const int x1 = std::min({w, g.x + g.width, g.clip_x1}), y1 = std::min({h, g.y + g.height, g.clip_y1});
-        if (x1 <= rx0 || x0 >= rx1 || y1 <= ry0 || y0 >= ry1) continue; // not in the region
+        if (x1 + kOverhang <= rx0 || x0 - kOverhang >= rx1 || y1 + kOverhang <= ry0 || y0 - kOverhang >= ry1) continue; // does not reach the region
         bool there = false;
         for (int y = y0; y < y1 && !there; ++y) {
             for (int x = x0; x < x1; ++x) {
@@ -207,60 +266,63 @@ bool HdText::draw(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, const std
         kept.push_back(&g);
         // Its box goes back to the background (inside the region) before it is drawn again.
         const int bx0 = std::max(x0, rx0) * s, bx1 = std::min(x1, rx1) * s;
+        if (bx0 >= bx1) continue;
         for (int y = std::max(y0, ry0) * s; y < std::min(y1, ry1) * s; ++y) {
-            std::fill_n(hp.pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(hw) + static_cast<std::size_t>(bx0),
+            std::fill_n(hp.pixels.get() + static_cast<std::size_t>(y) * static_cast<std::size_t>(hw) + static_cast<std::size_t>(bx0),
                         static_cast<std::size_t>(bx1 - bx0), background);
         }
     }
     for (const font_glyphs::Glyph *g : kept) {
         const int cx0 = std::max(std::max(0, g->clip_x0) * s, hx0), cy0 = std::max(std::max(0, g->clip_y0) * s, hy0);
         const int cx1 = std::min(std::min(w, g->clip_x1) * s, hx1), cy1 = std::min(std::min(h, g->clip_y1) * s, hy1);
-        const auto put = [&](int x, int y, std::uint8_t v) {
-            if (v == 0 || x < cx0 || y < cy0 || x >= cx1 || y >= cy1) return;
-            std::uint8_t &c = cover_[static_cast<std::size_t>(y - hy0) * static_cast<std::size_t>(rw) + static_cast<std::size_t>(x - hx0)];
-            c = std::max(c, v);
+        const auto put = [&](int left, int top, int width, int height, const std::vector<std::uint8_t> &values) {
+            const Box box{std::max(left, cx0), std::max(top, cy0), std::min(left + width, cx1), std::min(top + height, cy1)};
+            if (box.x0 >= box.x1 || box.y0 >= box.y1) return;
+            for (int y = box.y0; y < box.y1; ++y) {
+                const std::uint8_t *from = values.data() + static_cast<std::size_t>(y - top) * static_cast<std::size_t>(width) + static_cast<std::size_t>(box.x0 - left);
+                std::uint8_t *to = cover_.data() + static_cast<std::size_t>(y - hy0) * static_cast<std::size_t>(rw) + static_cast<std::size_t>(box.x0 - hx0);
+                for (int x = 0; x < box.x1 - box.x0; ++x) to[x] = std::max(to[x], from[x]);
+            }
+            boxes.push_back(box);
         };
         if (const auto glyph = sheet_glyph(*g, pack_folder, frame)) {
             // The artist's glyph, cut to its box, placed by the pen.
             const int dx0 = static_cast<int>(std::lround(static_cast<double>(g->pen_x64) * s / 64.0)) + g->box_x * s;
             const int dy0 = static_cast<int>(std::lround(static_cast<double>(g->pen_y64) * s / 64.0)) + g->box_y * s;
-            for (int y = std::max(0, cy0 - dy0); y < std::min(glyph->height, cy1 - dy0); ++y) {
-                for (int x = std::max(0, cx0 - dx0); x < std::min(glyph->width, cx1 - dx0); ++x) {
-                    put(dx0 + x, dy0 + y, glyph->values[static_cast<std::size_t>(y) * static_cast<std::size_t>(glyph->width) + static_cast<std::size_t>(x)]);
-                }
-            }
+            put(dx0, dy0, glyph->width, glyph->height, glyph->values);
         } else if (g->hd) {
-            for (int y = std::max(0, cy0 - g->hd_y); y < std::min(g->hd->height, cy1 - g->hd_y); ++y) {
-                for (int x = std::max(0, cx0 - g->hd_x); x < std::min(g->hd->width, cx1 - g->hd_x); ++x) {
-                    put(g->hd_x + x, g->hd_y + y, g->hd->values[static_cast<std::size_t>(y) * static_cast<std::size_t>(g->hd->width) + static_cast<std::size_t>(x)]);
-                }
-            }
+            put(g->hd_x, g->hd_y, g->hd->width, g->hd->height, g->hd->values);
         }
     }
     // Coverage to colour through the palette, as the game's 16 levels are, in between them too.
-    for (int y = 0; y < rh; ++y) {
-        const std::uint8_t *cov = cover_.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(rw);
-        std::uint32_t *line = hp.pixels.data() + static_cast<std::size_t>(y + hy0) * static_cast<std::size_t>(hw) + static_cast<std::size_t>(hx0);
-        for (int x = 0; x < rw; ++x) {
-            const std::uint8_t c = cov[x];
-            if (c == 0) continue;
-            const float f = static_cast<float>(c) * 15.0f / 255.0f;
-            const int i0 = std::min(14, static_cast<int>(f));
-            const float tf = f - static_cast<float>(i0);
-            std::uint32_t colour = 0;
-            for (int shift = 0; shift < 32; shift += 8) {
-                const float a = static_cast<float>((clut[static_cast<std::size_t>(i0)] >> shift) & 0xFFu);
-                const float b = static_cast<float>((clut[static_cast<std::size_t>(i0) + 1u] >> shift) & 0xFFu);
-                colour |= static_cast<std::uint32_t>(std::lround(a + (b - a) * tf)) << shift;
+    std::array<std::uint32_t, 256> colours{};
+    for (std::uint32_t c = 1; c < 256u && !boxes.empty(); ++c) {
+        const float f = static_cast<float>(c) * 15.0f / 255.0f;
+        const int i0 = std::min(14, static_cast<int>(f));
+        const float tf = f - static_cast<float>(i0);
+        for (int shift = 0; shift < 32; shift += 8) {
+            const float a = static_cast<float>((clut[static_cast<std::size_t>(i0)] >> shift) & 0xFFu);
+            const float b = static_cast<float>((clut[static_cast<std::size_t>(i0) + 1u] >> shift) & 0xFFu);
+            colours[c] |= static_cast<std::uint32_t>(std::lround(a + (b - a) * tf)) << shift;
+        }
+    }
+    for (const Box &box : boxes) {
+        for (int y = box.y0; y < box.y1; ++y) {
+            std::uint8_t *cov = cover_.data() + static_cast<std::size_t>(y - hy0) * static_cast<std::size_t>(rw) + static_cast<std::size_t>(box.x0 - hx0);
+            std::uint32_t *line = hp.pixels.get() + static_cast<std::size_t>(y) * static_cast<std::size_t>(hw) + static_cast<std::size_t>(box.x0);
+            for (int x = 0; x < box.x1 - box.x0; ++x) {
+                if (cov[x] != 0) line[x] = colours[std::exchange(cov[x], std::uint8_t{0})]; // another glyph's box may share it
             }
-            line[x] = colour;
         }
     }
     out.whole = whole;
-    out.x = hx0;
-    out.y = hy0;
-    out.width = rw;
-    out.height = rh;
+    out.x = whole ? 0 : hx0;
+    out.y = whole ? 0 : hy0;
+    out.width = whole ? hw : rw;
+    out.height = whole ? hh : rh;
+    out.used_y = hy0;
+    out.used_end = hy1;
+    out.background = background;
     return true;
 }
 

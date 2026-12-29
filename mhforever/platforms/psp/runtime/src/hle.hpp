@@ -148,6 +148,8 @@ std::span<const HleFunction> media_functions();    // sceAudio
 // blocks of `block` frames, `frames` stereo frames queued on it as the game's output calls queue them, and what it holds.
 void audio_test_reserve(Runtime &rt, int channel, std::uint32_t block);
 void audio_test_queue(Runtime &rt, int channel, const std::int16_t *stereo, std::size_t frames);
+// An output call of `thread` at the time `now`: when it returns, or 0 for at once.
+[[nodiscard]] std::uint64_t audio_test_output(Runtime &rt, int channel, std::uint32_t block, std::uint64_t now, std::uint32_t thread, bool silent);
 [[nodiscard]] std::size_t audio_test_queued(Runtime &rt, int channel);
 std::span<const HleFunction> mpeg_functions();     // sceMpeg (movies)
 std::span<const HleFunction> sas_functions();      // sceSasCore (voice mixer)

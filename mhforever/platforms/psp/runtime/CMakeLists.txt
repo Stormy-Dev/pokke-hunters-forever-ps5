@@ -9,6 +9,7 @@ add_library(mhf_psp_runtime STATIC
     src/dns_lookup.cpp
     src/code_mods.cpp
     src/data_install.cpp
+    src/host_sha1.cpp
     src/fiber.cpp
     src/frame_dump.cpp
     src/hle_display.cpp

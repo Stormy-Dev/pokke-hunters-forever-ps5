@@ -23,4 +23,8 @@ Licenses: PS5_Mesa MIT (parts under others, see its `docs/license.rst`); PS5_Vul
 From RUFFLE5 also come the app's C library, `sce_module/libc.prx` (its builder, inputs and checksum: `ps5-rust-title/native-app/`), and
 the first version of `ps5/shell/` and `ps5/tools/build-title.sh`, by way of OpenMCM2-PS5 (https://github.com/Stormy-Dev/openmcm2-ps5).
 
-The tiles (`ps5/*/sce_sys/icon0.png`) are this project's own drawing; on the console the game's tile is made from the player's disc.
+The game's icon on the home screen (`ps5/game/sce_sys/icon0.png`) was made for this project with an AI image generator; the other tiles are this project's own drawing.
+The player can have the game's original icon there instead: the app makes it on the console from pictures of the player's own texture pack
+(`ps5/game/tile_icon.hpp`). Neither the pack nor anything made from it is in a package or in this repository.
+`ps5/game/tile/tile_helper.c` goes the way of PS5_ArtSwap (https://github.com/griches/PS5_ArtSwap, GPL-3.0-or-later) without code of it; the BC7 encoder in
+`ps5/tools/make-background.c` (a tool for a home screen background, no package has one now) is theirs.

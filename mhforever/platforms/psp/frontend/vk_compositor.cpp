@@ -1,9 +1,13 @@
 #include "vk_compositor.hpp"
 
+#include "mhf/psp/late_flips.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 
 namespace mhf::psp::vk {
 
@@ -112,6 +116,10 @@ void Compositor::take_scene() {
     }
     const bool on = running_.load();
     listen(scene_, false);
+    if (scene_.views != next->views) {
+        tell_pictures(std::chrono::steady_clock::now());
+        counts_.clear();
+    }
     scene_ = std::move(*next);
     listen(scene_, on);
     {
@@ -141,8 +149,83 @@ bool Compositor::wait_scene(std::chrono::milliseconds timeout) {
     return scene_taken_.wait_for(lock, timeout, [this] { return taken_ >= asked_; });
 }
 
+namespace {
+
+constexpr std::array kOrders{PictureOrder::Newest, PictureOrder::AtTheirTime, PictureOrder::InTurn};
+constexpr std::array<const char *, kOrders.size()> kOrderNames{"newest", "time", "turn"};
+
+} // namespace
+
+PictureOrder Compositor::order_now(std::chrono::steady_clock::time_point now) const {
+    static const std::string asked = [] {
+        const char *v = std::getenv("MHF_PICTURE_ORDER");
+        return std::string(v != nullptr ? v : "");
+    }();
+    if (display_period_hook == nullptr) return PictureOrder::Newest; // composed as they come
+    if (asked == "compare") {
+        const auto turn = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count() / 10;
+        return kOrders[static_cast<std::size_t>(turn) % kOrders.size()];
+    }
+    for (std::size_t i = 0; i < kOrders.size(); ++i) {
+        if (asked == kOrderNames[i]) return kOrders[i];
+    }
+    // One picture waits for its turn at most: 8 ms at 120 a second. At 60 it would be 17, more than a steady picture is worth.
+    return std::chrono::nanoseconds(display_period_hook()) < std::chrono::milliseconds(10) ? PictureOrder::InTurn : PictureOrder::AtTheirTime;
+}
+
+void Compositor::step(Step s) {
+    const auto now = std::chrono::steady_clock::now();
+    steps_us_[static_cast<std::size_t>(s)] += std::chrono::duration<double, std::micro>(now - step_from_).count();
+    step_from_ = now;
+}
+
+void Compositor::count_anew(std::chrono::steady_clock::time_point now) {
+    for (PictureCount &c : counts_) c.restart();
+    told_ = now;
+    composed_ = 0;
+    told_us_ = told_longest_us_ = 0.0;
+    longest_steps_us_ = {};
+}
+
+void Compositor::tell_pictures(std::chrono::steady_clock::time_point now) {
+    const double seconds = std::chrono::duration<double>(now - told_).count();
+    if (told_ == std::chrono::steady_clock::time_point{} || composed_ == 0 || seconds < 1.0 || display_period_hook == nullptr) {
+        count_anew(now);
+        return;
+    }
+    char part[256];
+    std::snprintf(part, sizeof part, "[pictures] %s, %.1f s: %.1f composed a second",
+                  kOrderNames[static_cast<std::size_t>(order_)], seconds, composed_ / seconds);
+    std::string line = part;
+    for (std::size_t k = 0; k < counts_.size(); ++k) {
+        const PictureCount &c = counts_[k];
+        std::snprintf(part, sizeof part, "; view %zu: %.1f different a second, %u again, %u never shown, waited %.1f ms (longest %.1f)", k + 1u,
+                      c.different() / seconds, c.again, c.left_out, c.different() != 0 ? c.waited_ms / c.different() : 0.0, c.longest_ms);
+        line += part;
+        if (c.turning != 0) {
+            std::snprintf(part, sizeof part, ", turning %u: %u again, %u never shown", c.turning, c.turning_again, c.turning_left_out);
+            line += part;
+        }
+    }
+    static constexpr std::array<const char *, kSteps> names{"gpu", "image", "record", "queue lock", "submit", "present"};
+    std::snprintf(part, sizeof part, "; compose %.2f ms, longest %.1f (", told_us_ / 1000.0 / composed_, told_longest_us_ / 1000.0);
+    line += part;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        std::snprintf(part, sizeof part, "%s%s %.1f", i != 0 ? ", " : "", names[i], longest_steps_us_[i] / 1000.0);
+        line += part;
+    }
+    std::fprintf(stderr, "%s)\n", line.c_str());
+    count_anew(now);
+}
+
 bool Compositor::compose() {
     const auto start = std::chrono::steady_clock::now();
+    step_from_ = start;
+    steps_us_ = {};
+    if (const PictureOrder order = order_now(start); order != order_) {
+        tell_pictures(start);
+        order_ = order;
+    }
     struct Timed {
         Compositor &c;
         std::chrono::steady_clock::time_point start;
@@ -150,13 +233,22 @@ bool Compositor::compose() {
             const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
             c.compose_us_.store(c.compose_us_.load(std::memory_order_relaxed) + us, std::memory_order_relaxed);
             if (us > c.longest_us_.load(std::memory_order_relaxed)) c.longest_us_.store(us, std::memory_order_relaxed);
+            ++c.composed_;
+            c.told_us_ += us;
+            if (us > c.told_longest_us_) {
+                c.told_longest_us_ = us;
+                c.longest_steps_us_ = c.steps_us_;
+            }
         }
     } timed{*this, start};
     finish_last();
+    step(kGpu);
     take_scene();
+    counts_.resize(scene_.views.size());
     api_.vkResetDescriptorPool(dev_, descriptor_pool_, 0);
     std::uint32_t index = 0;
     if (!target_.acquire(acquired_, index)) return false;
+    step(kImage);
     const VkExtent2D extent = target_.extent();
     const int width = static_cast<int>(extent.width), height = static_cast<int>(extent.height);
     const int n = static_cast<int>(scene_.views.size());
@@ -182,8 +274,12 @@ bool Compositor::compose() {
     std::array<PictureLayer, 12> layers{};
     std::size_t count = 0;
     // A picture in `rect` (a border around it when there are several), letterboxed to fill what is inside it.
-    const auto place = [&](ViewTarget *view, const ViewRect &rect, bool bordered) {
-        const ViewTarget::Picture picture = view->latch();
+    const auto place = [&](ViewTarget *view, const ViewRect &rect, bool bordered, PictureCount *shown, std::size_t player) {
+        const ViewTarget::Picture picture = view->latch(order_, std::chrono::steady_clock::now());
+        if (shown != nullptr) {
+            shown->take(picture.serial, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - picture.published).count(),
+                        gpu::LateFlips::turning(player));
+        }
         if (picture.slot >= 0) held_.push_back({view, picture.slot});
         ViewRect inner = rect;
         if (bordered && options_.border > 0) {
@@ -200,8 +296,8 @@ bool Compositor::compose() {
         layer.area = {{inner.x, inner.y}, {static_cast<std::uint32_t>(inner.width), static_cast<std::uint32_t>(inner.height)}};
         layer.aspect = static_cast<float>(inner.width) / static_cast<float>(inner.height); // fills it: the view letterboxed
     };
-    for (int k = 0; k < n; ++k) place(scene_.views[static_cast<std::size_t>(k)], rects[static_cast<std::size_t>(k)], n > 1);
-    if (n == 3 && scene_.panel != nullptr) place(scene_.panel, split_status_panel(3, width, height), true);
+    for (std::size_t k = 0; k < scene_.views.size() && k < rects.size(); ++k) place(scene_.views[k], rects[k], n > 1, &counts_[k], k);
+    if (n == 3 && scene_.panel != nullptr) place(scene_.panel, split_status_panel(3, width, height), true, nullptr, 0);
     if (scene_.hint != nullptr) {
         const ViewTarget::Picture picture = scene_.hint->latch();
         if (picture.slot >= 0) {
@@ -234,7 +330,14 @@ bool Compositor::compose() {
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd_;
     api_.vkResetFences(dev_, 1, &fence_);
-    if (!check(c_.submit(submit, fence_), "vkQueueSubmit (compositor)")) {
+    step(kRecord);
+    std::chrono::steady_clock::duration locked{};
+    const VkResult submitted = c_.submit(submit, fence_, &locked);
+    step(kSubmit);
+    const double locked_us = std::chrono::duration<double, std::micro>(locked).count();
+    steps_us_[kLock] += locked_us;
+    steps_us_[kSubmit] -= locked_us;
+    if (!check(submitted, "vkQueueSubmit (compositor)")) {
         finish_last(); // nothing was submitted that reads them
         return false;
     }
@@ -245,7 +348,9 @@ bool Compositor::compose() {
         const auto late = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - meant_).count();
         present_late_hook(static_cast<std::uint64_t>(std::max<std::int64_t>(late, 0)));
     }
-    return target_.present(index);
+    const bool shown = target_.present(index);
+    step(kPresent);
+    return shown;
 }
 
 void Compositor::start() {
@@ -279,6 +384,16 @@ void Compositor::run() {
             news_ = false;
         }
         compose();
+        if (display_period_hook == nullptr) continue;
+        // A picture whose moment is still to come shows without another one being published after it.
+        bool waits = false;
+        for (std::size_t k = 0; k < counts_.size(); ++k) waits = waits || scene_.views[k]->serial() > counts_[k].serial;
+        if (waits) {
+            std::lock_guard lock(mutex_);
+            news_ = true;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - told_ >= std::chrono::seconds(10)) tell_pictures(now);
     }
 }
 

@@ -1,9 +1,9 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// What darkens the picture, at the factor's size: the factor with its small blur, lifted under see-through
-// effects, times what the ambient occlusion leaves (r;
-// s.ints.w: the picture's pixels per pixel of it; 0: none), with the distance from the eye (g, b), by which shadow_apply.frag
-// brings it up to full size. Worked out there, for four times the pixels, it took most of that pass.
+// What darkens the picture, at the factor's size: the factor with its small blur, times what the ambient occlusion leaves
+// (s.ints.w: the picture's pixels per pixel of it; 0: none), both lifted under see-through effects (r), with the distance from the
+// eye (g, b), by which shadow_apply.frag brings it up to full size. Worked out there, for four times the pixels, it took most of
+// that pass.
 #include "shadow.glsl"
 #include "ao.glsl"
 layout(set = 2, binding = 0) uniform sampler2D u_factor;
@@ -49,12 +49,13 @@ void main() {
     }
     sum /= all;
     float shade = mix(own.r, sum.x, clamp(sum.y * 4.0, 0.0, 1.0));
+    // Before the effects' mask: the occlusion is the ground's as the shadow is, and hung as a dark streak in the dust before it.
+    if (s.ints.w != 0) shade *= open_to_the_sky(ip * s.ints.x, here);
     vec4 m = s.ints.z != 0 && shade < 1.0 ? texelFetch(u_mask, ip * s.ints.x, 0) : vec4(0.0);
     if (m.r + m.g > 0.0) {
         float behind = here - abs(eye_z(m.a)), covered = m.r * clamp((behind - 20.0) / 30.0, 0.0, 1.0);
         if (behind > -2.0) covered = 1.0 - (1.0 - covered) * (1.0 - m.g);
         shade = mix(shade, 1.0, covered);
     }
-    float open = s.ints.w != 0 ? open_to_the_sky(ip * s.ints.x, here) : 1.0;
-    o_color = vec4(shade * open, own.gb, 1.0);
+    o_color = vec4(shade, own.gb, 1.0);
 }

@@ -153,9 +153,9 @@ public:
 
     // ---- textures and draw state (as the renderer prepares a draw)
     // Which textures really have holes, and which zone of which map a texture is (by the game's own texture: no pack is
-    // needed). `pixels` is room for decoding it.
+    // needed). `pixels` is room for decoding it; `decoded`: it is in there already.
     TextureLook look_at_texture(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, std::uint16_t max_seen_v,
-                                std::vector<std::uint32_t> &pixels);
+                                std::vector<std::uint32_t> &pixels, bool decoded = false);
     // A batch's texture, by its hash: a haze the shadows are worked out before, and on one of the lists.
     void tags(std::uint64_t tex_hash, bool textured, bool &haze, bool &listed) const;
     // The opaque 3D drawn into a screen-sized target is the scene: its projection, viewport and fog are noted. When 2D
@@ -408,7 +408,7 @@ private:
     std::uint64_t fog_frame_{~0ull}; // the picture it was taken in
     std::vector<std::uint32_t> sources_; // for each captured vertex, its point (shared points, for smooth normals)
     std::vector<float> normals_, facing_; // eye x, y, z and how much sun the surface faces
-    std::unordered_map<std::uint64_t, std::uint32_t> points_;
+    FlatMap<std::uint32_t> points_; // by place: its number, from 1
     std::vector<std::int8_t> draw_sides_; // by draw: 1 or -1, the side its corners' order makes the outside; 0: none
     std::unordered_map<std::uint64_t, std::int8_t> piece_sides_; // an upright piece's, kept by its known key for the zone
     int piece_sides_zone_ = -2;
@@ -417,7 +417,8 @@ private:
     int zone_order_ = 0;
     bool zone_order_final_ = false;   // told: not asked again while the zone lasts
     bool zone_flat_by_piece_ = false; // with an order: flat pieces are judged one by one all the same
-    std::unordered_map<std::uint64_t, std::int8_t> edges_; // room for telling it
+    FlatMap<std::int8_t> edges_;            // room for telling it
+    std::vector<std::uint8_t> solid_;       // by draw: takes the side shade
     std::uint64_t piece_sides_since_ = 0; // the flip the zone came at: nothing is kept for a moment after it
     bool sides_built_settling_ = false;    // the side shade in use was worked out within that moment
     static constexpr std::uint64_t kSidesSettle = 20; // flips, two thirds of a second
@@ -471,6 +472,10 @@ private:
     std::vector<std::uint32_t> player_groups_;
     int small_fields_{-1}, large_fields_{}; // -1: the renderer has no atlas
     FigureFields figure_fields_;
+    HunterFinder hunter_finder_;
+    ShadowChanges shadow_changes_;
+    std::vector<HunterFinder::Object> skinned_; // the picture's skinned objects, and which they are
+    std::vector<const Group *> skinned_groups_;
     std::vector<Figure> figures_;
     std::vector<std::int32_t> figure_of_; // by group: the figure it belongs to, or -1
     struct FigureBox {

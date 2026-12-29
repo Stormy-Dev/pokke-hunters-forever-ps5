@@ -55,6 +55,53 @@ struct Figure {
     float soft{};         // 0 as sharp as the field is, 1 as soft as the big map
 };
 
+// Which skinned object of a picture is the player's hunter: the most detailed of the people in it (monsters are bigger; villagers,
+// even close to the camera, have about half its triangles). With a long weapon swung the hunter is bigger than a person: known by
+// its triangles then, or the monster next to it was taken for it, and a piece of that one's shadow came and went.
+class HunterFinder {
+public:
+    static constexpr float kPerson = 300.0f, kArmed = 600.0f; // as big as people are, and as the hunter gets
+    struct Object {
+        std::uint32_t triangles{};
+        float size{};
+    };
+    // Which of them it is; -1: none.
+    int find(std::span<const Object> objects) {
+        int found = -1;
+        for (std::size_t i = 0; i < objects.size(); ++i) {
+            const Object &o = objects[i];
+            if (o.size > kPerson && (o.size > kArmed || o.triangles != triangles_)) continue;
+            if (o.triangles != 0 && (found < 0 || o.triangles > objects[static_cast<std::size_t>(found)].triangles)) found = static_cast<int>(i);
+        }
+        if (found >= 0) triangles_ = objects[static_cast<std::size_t>(found)].triangles;
+        return found;
+    }
+
+private:
+    std::uint32_t triangles_{}; // the last one's
+};
+
+// Tests: how often the map that holds the biggest character's shadow changes, flip by flip. Each change can cost it its shadow for a
+// picture or two; several within half a second are a flicker one sees.
+class ShadowChanges {
+public:
+    enum Where : int { kNone, kHunters, kField, kBig }; // not in the picture; which map has it
+    static constexpr std::uint64_t kSoon = 15;          // flips: half a second
+    // One flip: where the shadow of the figure looked at is. True: it changed, `soon` how many changes there were within kSoon.
+    bool flip(std::uint64_t flip, Where now, int &soon) {
+        if (std::exchange(where_, now) == now) return false;
+        std::erase_if(changes_, [&](std::uint64_t at) { return flip - at > kSoon; });
+        changes_.push_back(flip);
+        soon = static_cast<int>(changes_.size());
+        return true;
+    }
+    [[nodiscard]] Where where() const { return where_; }
+
+private:
+    Where where_ = kNone;
+    std::vector<std::uint64_t> changes_;
+};
+
 class FigureFields {
 public:
     static constexpr float kKeeps = 1.3f;        // one with a field counts as so much bigger

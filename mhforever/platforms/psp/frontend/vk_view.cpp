@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace mhf::psp::vk {
 
@@ -124,7 +125,7 @@ void ViewTarget::record(VkCommandBuffer cmd, std::uint32_t index, const Layer *l
 }
 
 bool ViewTarget::present(std::uint32_t index) {
-    slots_.publish(static_cast<int>(index));
+    slots_.publish(static_cast<int>(index), PictureSlots::Clock::now(), std::exchange(meant_, {}));
     std::lock_guard lock(listener_mutex_);
     if (listener_) listener_();
     return true;
@@ -135,12 +136,12 @@ void ViewTarget::set_listener(std::function<void()> listener) {
     listener_ = std::move(listener);
 }
 
-ViewTarget::Picture ViewTarget::latch() {
-    const PictureSlots::Latched l = slots_.latch();
+ViewTarget::Picture ViewTarget::picture(const PictureSlots::Latched &l) const {
     Picture p;
     if (l.slot < 0) return p;
     p.slot = l.slot;
     p.serial = l.serial;
+    p.published = l.published;
     p.image = images_[static_cast<std::size_t>(l.slot)].image;
     p.view = images_[static_cast<std::size_t>(l.slot)].view;
     return p;
@@ -382,6 +383,11 @@ void ViewSwitch::record(VkCommandBuffer cmd, std::uint32_t index, const Layer *l
         view = drawing_;
     }
     if (view != nullptr) view->record(cmd, index, layers, count);
+}
+
+void ViewSwitch::meant(std::chrono::steady_clock::time_point when) {
+    std::lock_guard lock(mutex_);
+    if (drawing_ != nullptr) drawing_->meant(when);
 }
 
 bool ViewSwitch::present(std::uint32_t index) {
