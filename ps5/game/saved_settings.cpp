@@ -120,7 +120,8 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
     number("option.damageSpread", "--damage-spread", "");
     if (on("option.monsterHealth")) args.push_back("--monster-health");
     if (on("option.monsterHealthNumbers")) args.push_back("--monster-health-numbers"); // shown only with the health on
-    if (on("option.analogCamera")) args.push_back("--analog-camera");
+    // The right stick turns the camera freely, on unless turned off: the game's own camera only jumps in steps.
+    if (on_by_default("option.analogCamera")) args.push_back("--analog-camera");
     // The speeds even with the camera off: the menu can turn it on while playing.
     number("option.analogCameraTurnSpeed", "--analog-camera-turn-speed", "100");
     number("option.analogCameraTiltSpeed", "--analog-camera-tilt-speed", "100");

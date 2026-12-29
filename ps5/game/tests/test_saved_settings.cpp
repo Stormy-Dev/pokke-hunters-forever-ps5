@@ -17,10 +17,10 @@ int failures = 0;
         }                                                                                                             \
     } while (0)
 
-// `file` with the mipmaps, the finer fires, the smooth music changes and the console's picture (widescreen, SMAA, shadows, draw distance) turned off where it does not say: their default (on) is checked on its own.
+// `file` with the mipmaps, the finer fires, the smooth music changes and the console's picture (widescreen, SMAA, shadows, draw distance) and the analog camera turned off where it does not say: their default (on) is checked on its own.
 std::string joined(const std::string &file) {
     std::istringstream in("option.packMipmaps=false\noption.fire=original\noption.smoothMusicChanges=false\n"
-                          "option.widescreen=false\noption.smaa=false\noption.projectedShadows=false\noption.shadowQuality=0\noption.villageDrawDistance=100\n" + file);
+                          "option.widescreen=false\noption.smaa=false\noption.projectedShadows=false\noption.shadowQuality=0\noption.villageDrawDistance=100\noption.analogCamera=false\n" + file);
     std::string out;
     for (const std::string &a : mhf::ps5::saved_settings_args(in)) (out += a) += ' ';
     return out;
@@ -31,7 +31,7 @@ int main() {
     EXPECT(joined("").empty());
     std::istringstream nothing("");
     EXPECT((mhf::ps5::saved_settings_args(nothing) == std::vector<std::string>{"--widescreen", "--smaa", "--pack-mipmaps", "--projected-shadows", "--fire", "enhanced",
-                                                                                 "--shadow-quality", "2", "--village-draw-distance", "400", "--smooth-music-changes"})); // on unless turned off
+                                                                                 "--shadow-quality", "2", "--village-draw-distance", "400", "--smooth-music-changes", "--analog-camera"})); // on unless turned off
     // What session.cpp save_controls writes (the keyboard left out on the console).
     const std::string file = "keymap=south=KeyK,east=KeyL\r\n"
                              "padmap=south=east,east=south\n"
