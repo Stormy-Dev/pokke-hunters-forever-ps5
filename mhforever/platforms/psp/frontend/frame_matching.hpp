@@ -199,7 +199,7 @@ private:
     // then the older and the newer instance's place, so ties keep drawing order.
     std::vector<std::uint64_t> candidates_;
     std::vector<std::array<float, 3>> instance_from_, instance_to_;
-    std::vector<std::int32_t> instance_older_, instance_newer_, instance_partner_;
+    std::vector<std::int32_t> instance_older_, instance_newer_, instance_partner_, instance_place_;
     std::vector<std::uint8_t> instance_taken_;
     // The camera vote's lists (match), kept from frame to frame for their memory: the objects (pairs of eye matrices)
     // and those already seen by hash, the motions voted for and the objects voting.

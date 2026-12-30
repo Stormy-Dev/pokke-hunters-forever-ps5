@@ -21,7 +21,7 @@ else()
     set(MHF_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../mhforever")
 endif()
 
-add_library(mhf_ps5_setup STATIC setup_text.cpp setup_model.cpp setup_art.cpp setup_scene.cpp setup_draw.cpp setup_screen.cpp setup_flow.cpp start_guard.cpp setup_demo.cpp)
+add_library(mhf_ps5_setup STATIC setup_languages.cpp setup_text.cpp setup_model.cpp setup_art.cpp setup_scene.cpp setup_draw.cpp setup_screen.cpp setup_flow.cpp start_guard.cpp setup_demo.cpp)
 target_include_directories(mhf_ps5_setup PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../host)
 target_compile_options(mhf_ps5_setup PRIVATE -Wall -Wextra -Werror=switch) # an error code without a text does not build
 target_link_libraries(mhf_ps5_setup PUBLIC mhf_core mhf_psp_setup PRIVATE mhf_overlay mhf_psp_tools)

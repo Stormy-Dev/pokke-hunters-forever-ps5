@@ -237,6 +237,7 @@ int SetupModel::option_count() const {
     switch (question_.kind) {
     case SetupQuestion::Kind::disc: return static_cast<int>(question_.names.size());
     case SetupQuestion::Kind::usb_copy:
+    case SetupQuestion::Kind::make:
     case SetupQuestion::Kind::icon:
     case SetupQuestion::Kind::anew: return 2;
     case SetupQuestion::Kind::textures: return static_cast<int>(question_.names.size()) + (question_.sharp ? 2 : 1);
@@ -263,7 +264,7 @@ void SetupModel::press(SetupButton button) {
         if (button == SetupButton::up) stop_selected_ = (stop_selected_ + count - 1) % count;
         else if (button == SetupButton::down) stop_selected_ = (stop_selected_ + 1) % count;
         else if (button == SetupButton::confirm && stop_selected_ == count - 1) close();
-        else if (button == SetupButton::confirm && stop_selected_ == 1) sharpening_stopped_ = true, asks_stop_ = false;
+        else if (button == SetupButton::confirm && count == 3 && stop_selected_ == 0) sharpening_stopped_ = true, asks_stop_ = false;
         else asks_stop_ = false;
         return;
     }
@@ -344,13 +345,21 @@ void SetupModel::show_question(SetupView &v) const {
         v.options = {{say(icon_use), say(icon_use_detail), ticked_ ? SetupView::Option::Box::ticked : SetupView::Option::Box::empty}, {say(icon_go_on), ""}};
         v.note = say(choose_disc_later);
         break;
+    case SetupQuestion::Kind::make:
+        v.icon = Icon::textures;
+        v.title = say(question_.sharp ? make_when : make_too);
+        v.lines = {{Style::body, say(make_body)}};
+        if (question_.sharp) v.options = {{say(make_now), setup_text(make_now_detail, language_, std::to_string(question_.minutes))}};
+        else v.options = {{say(make_no), say(make_no_detail)}};
+        v.options.push_back({say(make_behind), say(question_.sharp ? make_behind_detail : make_too_detail)});
+        break;
     case SetupQuestion::Kind::textures:
         v.icon = Icon::textures;
         if (question_.sharp) {
             v.title = say(textures_look);
             v.lines = {{Style::body, say(textures_look_body)}};
-            v.options.push_back({say(textures_sharp), setup_text(textures_sharp_detail, language_, std::to_string(question_.minutes), setup_size(question_.bytes, language_))});
             for (const std::string &name : question_.names) v.options.push_back({name, say(textures_pack_detail)});
+            v.options.push_back({say(textures_sharp), setup_text(textures_sharp_detail, language_, std::to_string(question_.minutes), setup_size(question_.bytes, language_))});
             v.options.push_back({say(textures_original), say(textures_none_detail)});
             if (question_.names.empty()) v.lines.push_back({Style::dim, setup_text(textures_own, language_, question_.folder)});
             v.note = say(choose_disc_later);
@@ -382,7 +391,7 @@ SetupView SetupModel::view() const {
         if (sharpening()) {
             v.title = say(stop_sharpen);
             v.lines = {{Style::body, say(stop_sharpen_body)}};
-            v.options.insert(v.options.begin() + 1, {say(stop_play), say(stop_play_detail)});
+            v.options = {{say(stop_play), say(stop_play_detail)}, {say(stop_wait), say(stop_wait_detail)}, {say(stop_close), say(stop_close_detail)}};
         }
         v.selected = stop_selected_;
         v.keys = {{kUpDown, say(key_choose)}, {kCross, say(key_select)}, {kCircle, say(key_back)}};
@@ -433,7 +442,7 @@ SetupView SetupModel::view() const {
         }
         v.bar = true;
         v.fraction = static_cast<float>(shown_);
-        v.keys = {{kCircle, say(key_cancel)}};
+        v.keys = {{kCircle, say(sharpening() ? key_play : key_cancel)}};
         break;
     case State::copying:
         v.title = say(SetupText::copying);

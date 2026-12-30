@@ -393,6 +393,18 @@ int main() {
             }
             replay.place_at(1.0f);
             if (replay.placed(0).size() == 27) MHF_CHECK(near(replay.placed(0)[24].x, 240.0f + 9.0f / 100.0f * 240.0f, 0.05f));
+            // What fades does so evenly: a piece that stands still and goes from 200 to 100 is at 150 halfway, and at each other moment
+            // its own (it is not kept as a still chunk).
+            {
+                std::vector<RawTriangle> bright = first, dim = second;
+                for (int i = 0; i < 3; ++i) bright[0].v[i].color[3] = 200, dim[0].v[i].color[3] = 100;
+                const std::vector<Batch> then = {{{false}, true, bright}}, shown = {{{false}, true, dim}};
+                replay.prepare(views_of(shown), views_of(then));
+                for (const float moment : {0.25f, 0.5f, 1.0f}) {
+                    replay.place_at(moment);
+                    MHF_CHECK(replay.placed(0).size() == 27 && replay.placed(0)[0].color[3] == static_cast<int>(200.5f - 100.0f * moment));
+                }
+            }
             // A wall beside the camera with one corner low and close to the eye (the one of test_ge_vertices.cpp): left out
             // whole in the PSP's space, kept in a wide picture's, and clipped as ever once the corner is behind the near plane.
             for (const float close : {2.0f, 0.5f}) {

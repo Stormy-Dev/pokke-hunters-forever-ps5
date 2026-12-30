@@ -24,7 +24,7 @@ import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE.parent / "vk_shaders.inc"
-SHADERS = ["draw.vert", "draw.frag", "present.vert", "present.frag", "smaa_edge.comp",
+SHADERS = ["draw.vert", "draw.frag", "draw_soft.frag", "present.vert", "present.frag", "smaa_edge.comp",
            "smaa_weight.comp", "smaa_blend.frag", "blur.vert", "blur.frag", "sides.frag",
            "shadow_map.vert", "shadow_map.frag", "shadow_quad.vert", "shadow_factor.frag", "shadow_soft.frag", "shadow_apply.frag",
            "shadow_facing.vert", "shadow_facing.frag", "ao_depth.frag", "ao.frag", "ao_blur.frag",

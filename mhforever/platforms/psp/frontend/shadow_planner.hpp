@@ -240,6 +240,18 @@ public:
     // to draw (the flip's pieces are gone).
     bool player_between(const Pass &flip, const interpolation::Matrix &motion, float t, MapGeometry &out);
 
+    // Particles face the camera: most of their triangles at one depth (0..65535). The ground's paint, or a solid piece, lies
+    // in the scene, its depth changing across it.
+    template <class V> static bool facing_camera(std::span<const V> vertices) {
+        std::size_t facing = 0, triangles = 0;
+        for (std::size_t i = 0; i + 3u <= vertices.size(); i += 3u, ++triangles) {
+            const float lo = std::min({vertices[i].z, vertices[i + 1].z, vertices[i + 2].z});
+            const float hi = std::max({vertices[i].z, vertices[i + 1].z, vertices[i + 2].z});
+            if (hi - lo < 2.0f) ++facing;
+        }
+        return triangles != 0 && facing * 10u >= triangles * 7u;
+    }
+
 private:
     // The draws of one picture that share their matrices: one object.
     struct Group {
@@ -328,17 +340,6 @@ private:
     // they veil them as they veil the rest of the picture.
     static bool weather_sheet(const Batch &b) {
         return b.layer != gpu::DrawInfo::kNoLayer && b.layer >= 8u && !b.through && !b.depth_write && b.blended;
-    }
-    // Particles face the camera: most of their triangles at one depth (0..65535). The ground's paint, or a solid piece, lies
-    // in the scene, its depth changing across it.
-    template <class V> static bool facing_camera(std::span<const V> vertices) {
-        std::size_t facing = 0, triangles = 0;
-        for (std::size_t i = 0; i + 3u <= vertices.size(); i += 3u, ++triangles) {
-            const float lo = std::min({vertices[i].z, vertices[i + 1].z, vertices[i + 2].z});
-            const float hi = std::max({vertices[i].z, vertices[i + 1].z, vertices[i + 2].z});
-            if (hi - lo < 2.0f) ++facing;
-        }
-        return triangles != 0 && facing * 10u >= triangles * 7u;
     }
     template <class V> bool mask_wanted(const Batch &b, std::span<const V> vertices, bool effect);
     [[nodiscard]] const std::string &zone_name() const;

@@ -51,6 +51,8 @@ std::vector<SetupPage> setup_pages() {
          }},
         {"textures-sharp", [](SetupModel &m, const Pass &) { m.ask({Question::textures, {}, 420'000'000, 0, true, 10, "/data/mhforever/textures"}); }},
         {"textures-sharp-and-pack", [](SetupModel &m, const Pass &) { m.ask({Question::textures, {"MHFU HD Project"}, 420'000'000, 1, true, 10, "/data/mhforever/textures"}); }},
+        {"textures-make-when", [](SetupModel &m, const Pass &) { m.ask({Question::make, {}, 0, 0, true, 10}); }},
+        {"textures-make-too", [](SetupModel &m, const Pass &) { m.ask({Question::make, {}, 0, 0, false, 10}); }},
         {"sharpening", [](SetupModel &m, const Pass &pass) { sharpen_until(m, pass, 34); }, true},
         {"stop-sharpening", [](SetupModel &m, const Pass &pass) { sharpen_until(m, pass, 34), m.press(SetupButton::cancel); }, true},
         {"icon", [](SetupModel &m, const Pass &) { m.ask({Question::icon, {}, 0, 0}); }},

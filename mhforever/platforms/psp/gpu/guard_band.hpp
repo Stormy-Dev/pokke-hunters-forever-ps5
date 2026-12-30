@@ -29,14 +29,16 @@ struct GuardBand {
 // A wide picture is drawn from nearer the eye (mhfu's wide_place.hpp), and the nearer a corner, the further out it lands:
 // a wall beside the camera lost a whole triangle for a picture or two, and one saw through it (2026-12-27). The nearer
 // plane alone needs 1.5 times at 32:9; sixteen keeps long pieces close to the camera whole too (a palm's trunk): on the
-// PS5 it left out 80 to 95 % fewer triangles that belong in the picture than four times did, at the same frame rate. MHF_GUARD_BAND=<times>: another size for wide pictures, 1 the PSP's as before.
-[[nodiscard]] inline GuardBand guard_band_for(float stretch) {
+// PS5 it left out 80 to 95 % fewer triangles that belong in the picture than four times did, at the same frame rate. MHF_GUARD_BAND=<times>: another size, 1 the PSP's as before.
+// `any_shape`: in the PSP's shape too. A monster's landing throws up clouds of sixteen sheets each, bigger than the screen; with the camera
+// among them their corners left the PSP's space one after the other, and the dust flickered (Freedom Unite's Teostra, 2026-12-30).
+[[nodiscard]] inline GuardBand guard_band_for(float stretch, bool any_shape = false) {
     static const float times = [] {
         const char *v = std::getenv("MHF_GUARD_BAND");
         const float asked = v != nullptr ? static_cast<float>(std::atof(v)) : 16.0f;
         return asked >= 1.0f ? std::min(asked, 16.0f) : 16.0f;
     }();
-    return stretch > 1.01f ? wider_band(times) : GuardBand{}; // 16:9 is the PSP's shape but for a pixel or two (near_for)
+    return any_shape || stretch > 1.01f ? wider_band(times) : GuardBand{}; // 16:9 is the PSP's shape but for a pixel or two (near_for)
 }
 
 // How much of the picture a triangle would cover, in PSP pixels, cut cleanly at the near plane and at the picture's edges:

@@ -8,8 +8,14 @@ layout(local_size_x = 8, local_size_y = 4) in;
 layout(constant_id = 0) const uint kStep = 0;   // the numbers below
 layout(constant_id = 1) const uint kInputs = 16; // slices read
 layout(constant_id = 2) const int kReach = 1;    // texels on each side: 0, 1 or 8
-const uint kConvolve = 0, kRows = 1, kTotals = 2, kNormalize = 3, kEnlarge = 4;
+layout(constant_id = 3) const uint kEdge = 1;
+layout(constant_id = 4) const uint kPack = 1;    // slices that lie together, texel by texel: 1 or 4
+layout(constant_id = 6) const bool kTogether = true; // all slices of a few texels before the next texels: what they read is still in the cache
+layout(constant_id = 7) const uint kOuts = 1;    // slices a convolution makes at once: what it reads is read once for them
+layout(constant_id = 8) const uint kSegment = 16; // texels of a row to a sum
+const uint kConvolve = 0, kRows = 1, kTotals = 2, kNormalize = 3, kEnlarge = 4, kLines = 6, kFours = 10;
 layout(set = 0, binding = 0, std430) buffer Features { f16vec4 f[]; };
+layout(set = 0, binding = 0, std430) writeonly buffer Bytes { uint bytes[]; }; // the result
 layout(set = 0, binding = 1, std430) readonly buffer Weights { uvec4 w[]; }; // halves: two each for a 4x4 block
 layout(set = 0, binding = 2, std430) buffer Sums { vec2 sums[]; };           // of a group's values and of their squares, by row; then the totals
 layout(push_constant) uniform Push {
@@ -23,9 +29,14 @@ layout(push_constant) uniform Push {
 
 // Every picture has an empty edge of one texel round it: the network's zero padding, however far a filter reaches.
 uint place(uint start, uint slice, uvec2 size, uint picture, ivec2 at) {
-    const uint row = size.x + 2, plane = row * (size.y + 2);
-    return start + (slice * p.pictures + picture) * plane + uint(at.y + 1) * row + uint(at.x + 1);
+    const uint row = size.x + 2 * kEdge, plane = row * (size.y + 2 * kEdge);
+    return start + ((slice / kPack * p.pictures + picture) * plane + uint(at.y + int(kEdge)) * row + uint(at.x + int(kEdge))) * kPack + slice % kPack;
 }
+uint alone(uint start, uint picture, uvec2 size, ivec2 at) { // the input and the result: one slice
+    const uint row = size.x + 2 * kEdge, plane = row * (size.y + 2 * kEdge);
+    return start + picture * plane + uint(at.y + int(kEdge)) * row + uint(at.x + int(kEdge));
+}
+uint further(uint i, uint step) { return i / kPack * step * kPack + i % kPack; }
 
 f16vec4 four(uint start, uint slice) { // of the biases and such: two slices to a uvec4
     const uvec4 both = w[start + slice / 2];
@@ -38,36 +49,89 @@ f16vec4 weigh(uint weight, f16vec4 v) {
            f16vec4(unpackFloat2x16(b.x), unpackFloat2x16(b.y)) * v.z + f16vec4(unpackFloat2x16(b.z), unpackFloat2x16(b.w)) * v.w;
 }
 
-void convolve(uint picture, ivec2 at) {
-    const uint slice = gl_WorkGroupID.z; // the same for the whole group: the weights are read once for all of it
-    const uint step = p.pictures * (p.size.x + 2) * (p.size.y + 2);
-    const int side = 2 * kReach + 1;
-    f16vec4 sum = four(p.bias_at, slice);
-    uint weight = p.weights_at + slice * kInputs * uint(side * side) * 2u;
-    if (kReach <= 1) {
-        uint from[9];
-        for (int t = 0; t < side * side; ++t) from[t] = place(p.in_at, 0, p.size, picture, at + ivec2(t % side, t / side) - kReach);
-        for (uint i = 0; i < kInputs; ++i) {
-            [[unroll]] for (int t = 0; t < side * side; ++t, weight += 2u) sum += weigh(weight, f[from[t] + i * step]);
-        }
-    } else {
-        for (int y = -kReach; y <= kReach; ++y) {
-            const uint row = place(p.in_at, 0, p.size, picture, ivec2(0, clamp(at.y + y, -1, int(p.size.y))));
-            for (int x = -kReach; x <= kReach; ++x) {
-                const uint from = row + clamp(at.x + x, -1, int(p.size.x));
-                [[unroll]] for (uint i = 0; i < kInputs; ++i, weight += 2u) sum += weigh(weight, f[from + i * step]);
-            }
-        }
-    }
+uint slice_of() { return kTogether ? gl_WorkGroupID.x : gl_WorkGroupID.z; } // the same for the whole group: the weights are read once for all of it
+
+void finish(uint slice, uint picture, ivec2 at, f16vec4 sum) {
     if (p.after == 1u) {
         const vec4 e = exp(min(vec4(sum), 20.0)), q = e * (e + 2.0);
         sum *= f16vec4(q / (q + 2.0));
     } else if (p.after == 2u) {
         sum = f16vec4(vec4(f[place(p.also_at, slice, p.size, picture, at)]) / (1.0 + exp(-vec4(sum))));
     } else if (p.after == 3u) {
-        sum += f16vec4(f[place(p.also_at, 0, p.size, picture, at)][slice / 4]);
+        sum += f16vec4(f[alone(p.also_at, picture, p.size, at)][slice / 4]);
     }
     f[place(p.out_at, slice, p.size, picture, at)] = sum;
+}
+
+void convolve(uint picture, ivec2 at) {
+    const uint first = slice_of() * kOuts;
+    const uint step = p.pictures * (p.size.x + 2 * kEdge) * (p.size.y + 2 * kEdge);
+    const int side = 2 * kReach + 1;
+    const uint apart = kInputs * uint(side * side) * 2u; // the weights of one output slice
+    f16vec4 sums_of[kOuts];
+    [[unroll]] for (uint o = 0; o < kOuts; ++o) sums_of[o] = four(p.bias_at, first + o);
+    uint weight = p.weights_at + first * apart;
+    if (kReach <= 1) {
+        uint from[9];
+        for (int t = 0; t < side * side; ++t) from[t] = kInputs == 1 ? alone(p.in_at, picture, p.size, at + ivec2(t % side, t / side) - kReach) : place(p.in_at, 0, p.size, picture, at + ivec2(t % side, t / side) - kReach);
+        for (uint i = 0; i < kInputs; ++i) {
+            [[unroll]] for (int t = 0; t < side * side; ++t, weight += 2u) {
+                const f16vec4 v = f[from[t] + further(i, step)];
+                [[unroll]] for (uint o = 0; o < kOuts; ++o) sums_of[o] += weigh(weight + o * apart, v);
+            }
+        }
+    } else {
+        for (int y = -kReach; y <= kReach; ++y) {
+            const ivec2 left = ivec2(0, clamp(at.y + y, -1, int(p.size.y)));
+            const uint row = place(p.in_at, 0, p.size, picture, left);
+            for (int x = -kReach; x <= kReach; ++x) {
+                const uint from = row + clamp(at.x + x, -1, int(p.size.x));
+                [[unroll]] for (uint i = 0; i < kInputs; ++i, weight += 2u) {
+                    const f16vec4 v = f[from + i * step];
+                    [[unroll]] for (uint o = 0; o < kOuts; ++o) sums_of[o] += weigh(weight + o * apart, v);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint o = 0; o < kOuts; ++o) finish(first + o, picture, at, sums_of[o]);
+}
+
+// A filter of 3x3 texels for 2x2 of them at once (Winograd's F(2x2, 3x3)): 16 multiplications where there were 36. The weights are made for it.
+void fours(uint picture, ivec2 at) {
+    const uint first = slice_of() * kOuts, step = p.pictures * (p.size.x + 2 * kEdge) * (p.size.y + 2 * kEdge), apart = kInputs * 32;
+    f16vec4 m[kOuts * 16];
+    [[unroll]] for (uint i = 0; i < kOuts * 16; ++i) m[i] = f16vec4(0);
+    uint from[16];
+    [[unroll]] for (int t = 0; t < 16; ++t) from[t] = place(p.in_at, 0, p.size, picture, min(at + ivec2(t % 4, t / 4) - 1, ivec2(p.size))); // no further than the empty edge
+    uint weight = p.weights_at + first * apart;
+    for (uint i = 0; i < kInputs; ++i, weight += 32) {
+        f16vec4 d[16];
+        [[unroll]] for (uint t = 0; t < 16; ++t) d[t] = f[from[t] + further(i, step)];
+        [[unroll]] for (uint y = 0; y < 4; ++y) {
+            const f16vec4 a = d[y * 4], b = d[y * 4 + 1], c = d[y * 4 + 2], e = d[y * 4 + 3];
+            d[y * 4] = a - c, d[y * 4 + 1] = b + c, d[y * 4 + 2] = c - b, d[y * 4 + 3] = e - b;
+        }
+        [[unroll]] for (uint x = 0; x < 4; ++x) {
+            const f16vec4 a = d[x], b = d[x + 4], c = d[x + 8], e = d[x + 12];
+            d[x] = a - c, d[x + 4] = b + c, d[x + 8] = c - b, d[x + 12] = e - b;
+        }
+        [[unroll]] for (uint o = 0; o < kOuts; ++o) {
+            [[unroll]] for (uint t = 0; t < 16; ++t) m[o * 16 + t] += weigh(weight + o * apart + t * 2, d[t]);
+        }
+    }
+    [[unroll]] for (uint o = 0; o < kOuts; ++o) {
+        f16vec4 h[8];
+        [[unroll]] for (uint x = 0; x < 4; ++x) {
+            const f16vec4 a = m[o * 16 + x], b = m[o * 16 + x + 4], c = m[o * 16 + x + 8], e = m[o * 16 + x + 12];
+            h[x] = a + b + c, h[x + 4] = b - c + e;
+        }
+        const f16vec4 bias = four(p.bias_at, first + o);
+        [[unroll]] for (uint y = 0; y < 2; ++y) {
+            if (at.y + int(y) >= int(p.size.y)) continue;
+            finish(first + o, picture, at + ivec2(0, y), h[y * 4] + h[y * 4 + 1] + h[y * 4 + 2] + bias);
+            if (at.x + 1 < int(p.size.x)) finish(first + o, picture, at + ivec2(1, y), h[y * 4 + 1] - h[y * 4 + 2] + h[y * 4 + 3] + bias);
+        }
+    }
 }
 
 // The output's texel lies between texels of the input, for each of four groups of channels elsewhere: where, the network says (`also`).
@@ -88,40 +152,58 @@ void enlarge(uint picture, ivec2 at) {
             sum += weigh(p.weights_at + i * 2, mix(above, below, t.y));
         }
     }
-    f[place(p.out_at, 0, p.size, picture, at)] = sum;
+    bytes[p.out_at * 2 + (picture * p.size.y + at.y) * p.size.x + at.x] = packUnorm4x8(vec4(sum));
 }
 
 void main() {
-    if (kStep == kRows) {
-        const uint row = gl_GlobalInvocationID.x, group = gl_GlobalInvocationID.y;
-        if (row >= p.size.y * p.pictures) return;
+    if (kStep == kRows) { // a sum for each segment of a row, so that there is work for the whole processor
+        const uint segment = gl_GlobalInvocationID.x, group = gl_GlobalInvocationID.y % 4, row = gl_GlobalInvocationID.y / 4;
+        const uint segments = (p.size.x + kSegment - 1) / kSegment;
+        if (segment >= segments || row >= p.size.y * p.pictures) return;
+        const uint from = place(p.in_at, group * 4, p.size, row / p.size.y, ivec2(segment * kSegment, row % p.size.y));
+        const uint step = p.pictures * (p.size.x + 2 * kEdge) * (p.size.y + 2 * kEdge), end = min(kSegment, p.size.x - segment * kSegment);
         vec2 sum = vec2(0);
-        for (uint i = group * 4; i < group * 4 + 4; ++i) {
-            const uint from = place(p.in_at, i, p.size, row / p.size.y, ivec2(0, row % p.size.y));
-            for (uint x = 0; x < p.size.x; ++x) {
-                const vec4 v = vec4(f[from + x]);
+        for (uint x = 0; x < end; ++x) {
+            [[unroll]] for (uint i = 0; i < 4; ++i) {
+                const vec4 v = vec4(f[from + x * kPack + further(i, step)]);
                 sum += vec2(dot(v, vec4(1)), dot(v, v));
             }
         }
-        sums[row * 4 + group] = sum;
+        sums[(row * segments + segment) * 4 + group] = sum;
+        return;
+    }
+    if (kStep == kLines) { // a row's segments together: after all of them
+        const uint row = gl_GlobalInvocationID.x, group = gl_GlobalInvocationID.y, segments = (p.size.x + kSegment - 1) / kSegment, rows = p.size.y * p.pictures;
+        if (row >= rows) return;
+        vec2 sum = vec2(0);
+        for (uint n = 0; n < segments; ++n) sum += sums[(row * segments + n) * 4 + group];
+        sums[(rows * segments + row) * 4 + group] = sum;
         return;
     }
     if (kStep == kTotals) { // the mean, and one by the deviation
         const uint picture = gl_GlobalInvocationID.x, group = gl_GlobalInvocationID.y;
         if (picture >= p.pictures) return;
+        const uint segments = (p.size.x + kSegment - 1) / kSegment, start = p.size.y * p.pictures * segments + picture * p.size.y;
         vec2 sum = vec2(0);
-        for (uint y = 0; y < p.size.y; ++y) sum += sums[(picture * p.size.y + y) * 4 + group];
+        for (uint y = 0; y < p.size.y; ++y) sum += sums[(start + y) * 4 + group];
         sum /= float(p.size.x * p.size.y * 16);
         sums[p.totals_at + picture * 4 + group] = vec2(sum.x, inversesqrt(max(sum.y - sum.x * sum.x, 0.0) + 1e-5));
         return;
     }
-    const uint picture = gl_GlobalInvocationID.y / p.size.y;
-    const ivec2 at = ivec2(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y % p.size.y);
+    const uvec2 here = (kTogether ? gl_WorkGroupID.yz : gl_WorkGroupID.xy) * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
+    if (kStep == kFours) {
+        const uint high = (p.size.y + 1) / 2;
+        const ivec2 at = ivec2(here.x, here.y % high) * 2;
+        if (at.x < int(p.size.x) && here.y / high < p.pictures) fours(here.y / high, at);
+        return;
+    }
+    const uint picture = here.y / p.size.y;
+    const ivec2 at = ivec2(here.x, here.y % p.size.y);
     if (at.x >= int(p.size.x) || picture >= p.pictures) return;
     if (kStep == kConvolve) convolve(picture, at);
     else if (kStep == kEnlarge) enlarge(picture, at);
     else {
-        const uint slice = gl_WorkGroupID.z, to = place(p.out_at, slice, p.size, picture, at);
+        const uint slice = slice_of(), to = place(p.out_at, slice, p.size, picture, at);
         const vec2 total = sums[p.totals_at + picture * 4 + slice / 4];
         const vec4 v = (vec4(f[place(p.in_at, slice, p.size, picture, at)]) - total.x) * total.y;
         f[to] += f16vec4(v * vec4(four(p.weights_at, slice)) + vec4(four(p.bias_at, slice)));

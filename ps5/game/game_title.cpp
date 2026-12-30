@@ -15,6 +15,7 @@
 #include "setup_demo.hpp"
 #include "setup_flow.hpp"
 #include "setup_screen.hpp"
+#include "behind.hpp"
 #include "sharp_textures.hpp"
 #include "start_guard.hpp"
 #include "tile_icon.hpp"
@@ -93,10 +94,16 @@ static bool with_setup_screen(const std::string &app, const std::filesystem::pat
     watch.folder = data / "setup-shots";
     if (const char *every = std::getenv("MHF_SETUP_SHOTS"); every != nullptr) watch.every = std::max(std::atoi(every), 0);
     mhf::ps5::SetupPad pad = mhf::ps5::ps5_setup_pad();
-    if (const char *alone = std::getenv("MHF_SETUP_ALONE"); alone != nullptr && alone[0] == '1') { // a run with nobody there: Cross every 3 seconds
-        pad = [pad, since = std::chrono::steady_clock::now(), presses = 0ll]() mutable {
+    if (const char *alone = std::getenv("MHF_SETUP_ALONE"); alone != nullptr && alone[0] != 0 && alone[0] != '0') { // a run with nobody there: a button
+        // every 3 seconds. 1: always Cross. Or one letter each: x Cross, o Circle, u up, d down, anything else nothing
+        pad = [pad, script = std::string(alone), since = std::chrono::steady_clock::now(), presses = 0ll]() mutable {
+            using namespace mhf::ps5::pad_bits;
             const long long due = (std::chrono::steady_clock::now() - since) / std::chrono::seconds(3);
-            return due > presses ? (presses = due, mhf::ps5::pad_bits::kCross) : pad() & ~mhf::ps5::pad_bits::kCross;
+            if (due <= presses) return pad() & ~kCross;
+            presses = due;
+            const std::size_t at = static_cast<std::size_t>(due - 1);
+            const char button = script == "1" ? 'x' : at < script.size() ? script[at] : '.';
+            return button == 'x' ? kCross : button == 'o' ? kCircle : button == 'u' ? kUp : button == 'd' ? kDown : pad() & ~kCross;
         };
     }
     const bool finished = mhf::ps5::run_setup_screen(model, art, *display, pad, app + "/fonts", [](const std::string &text) { ps5_notify(text.c_str()); }, &watch);
@@ -325,7 +332,7 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
                                      "--graphics-presets"};
     // What the player chose in the game's menu last time (the launcher's job on a PC), and where the menu saves it.
     const auto settings = data / "game_controls.txt";
-    if (ready.textures_asked && !ready.textures.empty()) { // what was chosen before the game counts, also over "Off" in the menu
+    if (ready.textures_asked) { // what was chosen before the game counts, also over the menu
         std::ifstream saved(settings, std::ios::binary);
         if (saved) {
             const std::string kept = mhf::ps5::without_texture_choice(saved);
@@ -350,13 +357,16 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
     }
     // The texture pack (PPSSPP's layout, textures.ini at its top) is read where the player put it; the menu's "Texture pack"
     // switch turns it off and on while playing.
-    // With both kinds there the menu chooses between them; it starts with the one it was left at.
+    // The menu always has the sharpened ones, made or not (SharpBehind), and the player's own when there are any; it starts with what it was left at.
+    constexpr const char *kSharpName = "AI sharpened", *kPackName = "Texture pack";
     if (!ready.sharp.empty()) {
-        constexpr const char *kSharpName = "AI sharpened", *kPackName = "Texture pack";
         std::ifstream saved(settings);
         const std::string used = mhf::ps5::saved_texture_pack(saved);
-        args.insert(args.end(), {"--texture-pack", ready.sharp.string(), "--other-texture-pack", ready.pack.string(), "--texture-pack-names", kSharpName, kPackName});
-        if (used == kPackName || (used != kSharpName && ready.textures == ready.pack)) args.push_back("--use-other-texture-pack");
+        const bool own = !ready.pack.empty() && (!ready.sharp_made || used == kPackName || (used != kSharpName && ready.textures == ready.pack));
+        args.insert(args.end(), {"--texture-pack", ready.sharp.string(), "--texture-pack-names", kSharpName, kPackName});
+        if (!ready.pack.empty()) args.insert(args.end(), {"--other-texture-pack", ready.pack.string()});
+        if (own) args.push_back("--use-other-texture-pack");
+        if ((used.empty() && ready.textures.empty()) || (!own && !ready.sharp_made)) args.push_back("--texture-pack-off"); // the original textures
     } else if (!ready.textures.empty()) {
         args.insert(args.end(), {"--texture-pack", ready.textures.string()});
     }
@@ -397,9 +407,22 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
             mhf::ps5::start_is_good(folder);
         }).detach();
     }
+    std::unique_ptr<mhf::ps5::SharpBehind> behind;
+    if (sharp != nullptr) { // the game's menu offers to make them while it plays, or at the next start
+        const auto wish = [&](mhf::ps5::SharpWish w) {
+            if (!mhf::ps5::remember_sharp_wish(data, disc, ready.pack, w)) tlog("info setup.txt could not be written");
+        };
+        behind = std::make_unique<mhf::ps5::SharpBehind>(*sharp, ready, wish, options.log);
+        mhf::psp::textures::making() = &behind->making();
+        if (ready.sharp_behind) behind->start(20);
+    }
     ps5_crash_set_step("game");
     const int code = mhf_game_main(static_cast<int>(args.size()), argv.data());
     if (code == 0 && game_code->can_be_made_again()) mhf::ps5::start_is_good(ready.folder);
+    if (behind) { // not while the console takes the app down
+        mhf::psp::textures::making() = nullptr;
+        behind.reset();
+    }
     tlog("==== game ended: %d", code);
     mhf::ps5::title_log_flush();
     return code;

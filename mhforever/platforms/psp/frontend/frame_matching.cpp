@@ -586,6 +586,47 @@ void Matcher::pair_nearest_instances(
             std::sort(candidates_.begin() + head, rest);
             take(candidates_.begin() + head, rest);
         }
+        // Nearest first goes wrong for things that follow one another: a cloud of dust stands next to where the one ahead of it just was,
+        // takes that one's place, and the one ahead is left with the way back to the last: a landing monster's dust jumped back at every
+        // flip (Freedom Unite's Teostra, 2026-12-30). So two pairs change partners when all of them together then move clearly less, a
+        // change of size counting as a way too. What stands still keeps its partner.
+        if (instance_older_.size() <= 64u && instance_newer_.size() <= 64u) {
+            instance_place_.assign(instance_older_.size(), -1);
+            for (std::size_t a = 0; a < partner.size(); ++a) {
+                for (std::size_t b = 0; b < instance_newer_.size() && partner[a] >= 0; ++b)
+                    if (instance_newer_[b] == partner[a]) instance_place_[a] = static_cast<std::int32_t>(b);
+            }
+            const auto way = [&](std::size_t a, std::int32_t b) {
+                if (b < 0) return 0.0f;
+                const DrawSummary &from = older[static_cast<std::size_t>(instance_older_[a])];
+                const DrawSummary &to = newer[static_cast<std::size_t>(instance_newer_[static_cast<std::size_t>(b)])];
+                const bool both = from.world_points != 0u && to.world_points != 0u;
+                const std::array<float, 3> &p = instance_from_[2u * a + (both ? 1u : 0u)];
+                const std::array<float, 3> &q = instance_to_[2u * static_cast<std::size_t>(b) + (both ? 1u : 0u)];
+                float sum = 0.0f;
+                for (std::size_t k = 0; k < 3u; ++k) {
+                    const float grown = both ? (to.world_high[k] - to.world_low[k]) - (from.world_high[k] - from.world_low[k]) : 0.0f;
+                    sum += (q[k] - p[k]) * (q[k] - p[k]) + grown * grown;
+                }
+                return std::sqrt(sum);
+            };
+            bool changed = true;
+            for (int round = 0; round < 8 && changed; ++round) {
+                changed = false;
+                for (std::size_t a = 0; a < instance_place_.size(); ++a) {
+                    for (std::size_t other = a + 1u; other < instance_place_.size(); ++other) {
+                        std::int32_t &one = instance_place_[a], &two = instance_place_[other];
+                        if (one < 0 || two < 0) continue;
+                        const float now_a = way(a, one), now_other = way(other, two);
+                        if (now_a <= 1.0f || now_other <= 1.0f || way(a, two) + way(other, one) >= 0.9f * (now_a + now_other)) continue;
+                        std::swap(one, two);
+                        changed = true;
+                    }
+                }
+            }
+            for (std::size_t a = 0; a < partner.size(); ++a)
+                if (instance_place_[a] >= 0) partner[a] = instance_newer_[static_cast<std::size_t>(instance_place_[a])];
+        }
         for (std::size_t a = 0; a < instance_older_.size(); ++a) {
             std::int32_t &was = out.newer_of[static_cast<std::size_t>(instance_older_[a])];
             if (was == partner[a]) continue;

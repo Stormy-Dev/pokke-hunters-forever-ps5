@@ -4,6 +4,7 @@
 #include "disc_textures.hpp"
 #include "texture_images.hpp"
 
+#include <map>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -12,12 +13,14 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -64,6 +67,7 @@ public:
                 Entry e{std::string(get(head, 26, 2), '\0'), get(head, 14, 4), get(head, 18, 4), end_};
                 const std::uint64_t next = end_ + 30 + e.name.size() + e.size;
                 if (next > size || std::fread(e.name.data(), 1, e.name.size(), old) != e.name.size()) break;
+                if (e.name == "textures.ini") break; // a whole pack of before: the list is written anew
                 if (next + 30 > size) { // the last whole one: is it?
                     std::vector<std::uint8_t> bytes(e.size);
                     if (std::fread(bytes.data(), 1, bytes.size(), old) != bytes.size() || crc32(0, bytes) != e.crc) break;
@@ -156,12 +160,18 @@ private:
 
 // A texture on its way: what the network is given, and what came back so far.
 struct Picture {
-    std::uint32_t width{}, height{};
+    std::uint32_t width{}, height{}, field_width{}, field_height{};
+    bool repeats{};                                  // in the world its sides go on at the other end; a picture of the menus ends there
     std::string name;
     bool see_through{};
     std::vector<std::uint8_t> rgb, alpha;            // three bytes a texel; the alpha as a grey picture
     std::vector<std::uint8_t> large, large_alpha;    // four times as wide and high
     std::uint32_t left{};                            // pieces
+    // Which texel of a side stands at `at` - `back`, also before its start and behind its end.
+    [[nodiscard]] std::uint32_t along(std::uint32_t at, std::uint32_t back, std::uint32_t side) const {
+        if (repeats) return (at + side * back - back) % side; // back: less than side * back
+        return at < back ? 0 : std::min(at - back, side - 1);
+    }
     [[nodiscard]] std::size_t texels() const { return std::size_t{width} * height; }
 };
 
@@ -200,6 +210,9 @@ std::shared_ptr<Picture> picture_of(const DiscTexture &texture) {
     auto p = std::make_shared<Picture>();
     p->width = texture.width;
     p->height = texture.height;
+    p->field_width = texture.field_width;
+    p->field_height = texture.field_height;
+    p->repeats = !texture.alone;
     p->name = texture.names[0] + ".jpg";
     const std::vector<std::uint32_t> pixels = texture.pixels();
     const std::uint32_t first = pixels[0] >> 24;
@@ -210,6 +223,38 @@ std::shared_ptr<Picture> picture_of(const DiscTexture &texture) {
     }
     if (p->see_through) spread_colours(*p, pixels);
     return p;
+}
+
+// The menus' symbols stand side by side in one picture and the game cuts them out to the texel: what grows over a straight side shows as a line at the next
+// one. So a texel that is clear or solid stays so, unless it is the corner of a step: there the network rounds.
+std::uint32_t kept_alpha(const Picture &p, std::uint32_t x, std::uint32_t y, std::uint32_t made) {
+    const auto alpha = [&](std::uint32_t u, std::uint32_t v) { return p.alpha[std::size_t{v} * p.width + u]; };
+    const std::uint8_t own = alpha(x, y);
+    const bool clear = own <= 8, solid = own >= 247;
+    if (p.repeats || (!clear && !solid)) return made;
+    const auto other = [&](std::uint32_t u, std::uint32_t v) { return u < p.width && v < p.height && (clear ? alpha(u, v) > 8 : alpha(u, v) < 247); };
+    const bool corner = (other(x - 1, y) || other(x + 1, y)) && (other(x, y - 1) || other(x, y + 1)); // (x - 1 of 0 is beyond the width)
+    return corner ? made : own;
+}
+
+// Symbols that touch have the same trouble with their colours: across a straight side between two very different ones nothing runs over. Says which of a
+// texel's sides are such: 1 left, 2 right, 4 above, 8 below.
+std::uint8_t hard_sides(const Picture &p, std::uint32_t x, std::uint32_t y) {
+    if (p.repeats || !p.see_through || x == 0 || y == 0 || x + 1 >= p.width || y + 1 >= p.height) return 0;
+    const auto apart = [&](std::uint32_t ax, std::uint32_t ay, std::uint32_t bx, std::uint32_t by) {
+        int most = 0;
+        for (std::size_t c = 0; c < 3; ++c) most = std::max(most, std::abs(int{p.rgb[(std::size_t{ay} * p.width + ax) * 3 + c]} - int{p.rgb[(std::size_t{by} * p.width + bx) * 3 + c]}));
+        return most;
+    };
+    std::uint8_t sides = 0;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        const std::uint32_t across = i < 2 ? 0 : 1, along = 1 - across; // the way along the side
+        const std::uint32_t nx = i == 0 ? x - 1 : i == 1 ? x + 1 : x, ny = i == 2 ? y - 1 : i == 3 ? y + 1 : y;
+        if (apart(x, y, nx, ny) < 96) continue;
+        if (apart(x, y, x - across, y - along) <= 24 && apart(x, y, x + across, y + along) <= 24 && apart(nx, ny, nx - across, ny - along) <= 24 && apart(nx, ny, nx + across, ny + along) <= 24)
+            sides = static_cast<std::uint8_t>(sides | 1u << i);
+    }
+    return sides;
 }
 
 // Seen from afar (a Gaussian of 3 texels) the picture gets the original's colours back: the network's are a little redder. As a JPEG with its alpha: the
@@ -236,14 +281,14 @@ std::vector<std::uint8_t> finished(const Picture &p) {
         for (float &v : g) v /= all;
         return g;
     }();
-    const auto blur = [&](const std::vector<float> &from, std::vector<float> &to, bool down) { // the texture repeats
+    const auto blur = [&](const std::vector<float> &from, std::vector<float> &to, bool down) {
         const std::uint32_t side = down ? h : w;
         std::fill(to.begin(), to.end(), 0.0f);
         for (std::uint32_t y = 0; y < h; ++y) {
             for (std::uint32_t x = 0; x < w; ++x) {
                 float *sum = &to[(std::size_t{y} * w + x) * 3];
                 for (std::uint32_t i = 0; i < weights.size(); ++i) {
-                    const std::uint32_t there = ((down ? y : x) + i + side * static_cast<std::uint32_t>(kFar) - static_cast<std::uint32_t>(kFar)) % side;
+                    const std::uint32_t there = p.along((down ? y : x) + i, kFar, side);
                     const float *v = &from[(down ? std::size_t{there} * w + x : std::size_t{y} * w + there) * 3];
                     for (int c = 0; c < 3; ++c) sum[c] += weights[i] * v[c];
                 }
@@ -252,26 +297,40 @@ std::vector<std::uint8_t> finished(const Picture &p) {
     };
     blur(lost, half, false);
     blur(half, lost, true);
-    std::vector<std::uint32_t> out(p.texels() * 16);
+    const std::uint32_t across = 4 * p.field_width, down = 4 * p.field_height;
+    std::vector<std::uint32_t> out(std::size_t{across} * down);
+    std::vector<std::uint8_t> hard(p.texels());
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < w; ++x) hard[std::size_t{y} * w + x] = hard_sides(p, x, y);
+    }
     for (std::uint32_t y = 0; y < 4 * h; ++y) {
         const float fy = (static_cast<float>(y) + 0.5f) / 4.0f - 0.5f + static_cast<float>(h);
-        const std::uint32_t y0 = static_cast<std::uint32_t>(fy), row0 = y0 % h * w, row1 = (y0 + 1) % h * w;
+        const std::uint32_t y0 = static_cast<std::uint32_t>(fy), row0 = p.along(y0, h, h) * w, row1 = p.along(y0 + 1, h, h) * w;
         const float ty = fy - static_cast<float>(y0);
         for (std::uint32_t x = 0; x < wide; ++x) {
             const float fx = (static_cast<float>(x) + 0.5f) / 4.0f - 0.5f + static_cast<float>(w);
-            const std::uint32_t x0 = static_cast<std::uint32_t>(fx), column0 = x0 % w, column1 = (x0 + 1) % w;
+            const std::uint32_t x0 = static_cast<std::uint32_t>(fx), column0 = p.along(x0, w, w), column1 = p.along(x0 + 1, w, w);
             const float tx = fx - static_cast<float>(x0);
             const std::size_t at = std::size_t{y} * wide + x;
-            std::uint32_t colour = static_cast<std::uint32_t>(p.see_through ? p.large_alpha[at * 3 + 1] : p.alpha[0]) << 24;
+            std::uint32_t colour = (p.see_through ? kept_alpha(p, x / 4, y / 4, p.large_alpha[at * 3 + 1]) : std::uint32_t{p.alpha[0]}) << 24;
+            const std::size_t texel = std::size_t{y / 4} * w + x / 4;
+            const std::uint32_t near_side = (x % 4 < 2 ? 1u : 2u) | (y % 4 < 2 ? 4u : 8u);
+            if ((hard[texel] & near_side) != 0) {
+                for (std::uint32_t c = 0; c < 3; ++c) colour |= std::uint32_t{p.rgb[texel * 3 + c]} << (8 * c);
+                out[std::size_t{y} * across + x] = colour;
+                continue;
+            }
             for (std::uint32_t c = 0; c < 3; ++c) {
                 const float above = lost[(row0 + column0) * 3 + c] * (1 - tx) + lost[(row0 + column1) * 3 + c] * tx;
                 const float below = lost[(row1 + column0) * 3 + c] * (1 - tx) + lost[(row1 + column1) * 3 + c] * tx;
                 colour |= static_cast<std::uint32_t>(std::clamp(static_cast<float>(p.large[at * 3 + c]) + above * (1 - ty) + below * ty + 0.5f, 0.0f, 255.0f)) << (8 * c);
             }
-            out[at] = colour;
+            out[std::size_t{y} * across + x] = colour;
         }
+        std::fill_n(&out[std::size_t{y} * across + wide], across - wide, out[std::size_t{y} * across + wide - 1]); // the last ones go on: nothing else shines in at the side
     }
-    return psp::textures::encode_jpeg(wide, 4 * h, out.data());
+    for (std::uint32_t y = 4 * h; y < down; ++y) std::copy_n(&out[(std::size_t{4} * h - 1) * across], across, &out[std::size_t{y} * across]);
+    return psp::textures::encode_jpeg(across, down, out.data());
 }
 
 // A piece of a picture for the network.
@@ -385,7 +444,9 @@ SetupError make_sharp_pack(const SharpPackJob &job, const Control &control) {
         return control.stopped() ? stopped_error() : SetupError{SetupErrorCode::disc_unreadable, {}, {}};
     std::erase_if(textures, [](const DiscTexture &t) { return !worth_sharpening(t); });
     // Pieces of one size go through the network together.
-    std::stable_sort(textures.begin(), textures.end(), [](const DiscTexture &a, const DiscTexture &b) { return std::pair(a.width, a.height) < std::pair(b.width, b.height); });
+    std::stable_sort(textures.begin(), textures.end(), [](const DiscTexture &a, const DiscTexture &b) {
+        return std::tuple(!a.alone, a.width, a.height) < std::tuple(!b.alone, b.width, b.height); // the menus first: they are seen first
+    });
     if (job.limit != 0 && textures.size() > job.limit) textures.resize(job.limit);
 
     const fs::path part = fs::path(job.file) += ".part";
@@ -407,6 +468,8 @@ SetupError make_sharp_pack(const SharpPackJob &job, const Control &control) {
     std::vector<Piece> waiting;
     std::vector<std::uint8_t> in, out;
     unsigned sent = 0;
+    const auto begun = std::chrono::steady_clock::now();
+    std::map<std::array<std::uint32_t, 3>, unsigned> runs; // for tests: how many of width, height and pictures the network was given
     std::chrono::steady_clock::duration cut{}; // spent on getting pictures ready for the network
     Finisher finisher(zip, job.threads);
     const auto send = [&]() -> SetupError { // all of one size
@@ -416,13 +479,14 @@ SetupError make_sharp_pack(const SharpPackJob &job, const Control &control) {
         for (const Piece &piece : waiting) {
             const Picture &p = *piece.of;
             for (std::uint32_t y = 0; y < h; ++y) {
-                const std::size_t row = std::size_t{(piece.y + y + p.height - kEdge) % p.height} * p.width;
+                const std::size_t row = std::size_t{p.along(piece.y + y, kEdge, p.height)} * p.width;
                 for (std::uint32_t x = 0; x < w; ++x) {
-                    const std::size_t from = row + (piece.x + x + p.width - kEdge) % p.width;
+                    const std::size_t from = row + p.along(piece.x + x, kEdge, p.width);
                     for (std::size_t c = 0; c < 3; ++c) in.push_back(piece.alpha ? p.alpha[from] : p.rgb[from * 3 + c]);
                 }
             }
         }
+        if (std::getenv("MHF_SHARP_STEPS") != nullptr) ++runs[{w, h, static_cast<std::uint32_t>(waiting.size())}];
         if (!job.upscale(in, w, h, static_cast<std::uint32_t>(waiting.size()), out)) return {SetupErrorCode::textures_failed, {}, {}};
         for (std::size_t n = 0; n < waiting.size(); ++n) {
             const Piece &piece = waiting[n];
@@ -453,7 +517,7 @@ SetupError make_sharp_pack(const SharpPackJob &job, const Control &control) {
         for (const bool alpha : {false, true}) {
             if (alpha && !picture->see_through) continue;
             for (std::uint32_t y = 0; y < picture->height; y += kTile) {
-                for (std::uint32_t x = 0; x < picture->width; x += kTile) pieces.push_back({picture, alpha, x, y, std::min(kTile, picture->width), std::min(kTile, picture->height)});
+                for (std::uint32_t x = 0; x < picture->width; x += kTile) pieces.push_back({picture, alpha, x, y, std::min(kTile, picture->width - x), std::min(kTile, picture->height - y)});
             }
         }
         picture->left = static_cast<std::uint32_t>(pieces.size());
@@ -475,7 +539,9 @@ SetupError make_sharp_pack(const SharpPackJob &job, const Control &control) {
     if (!zip.add("textures.ini", std::span(reinterpret_cast<const std::uint8_t *>(ini.data()), ini.size())) || !zip.finish()) return not_saved(errno);
     fs::rename(part, job.file, ec);
     if (ec) return not_saved(ec.value());
-    say("done, " + std::to_string(fs::file_size(job.file, ec) >> 20) + " MB");
+    say("done, " + std::to_string(fs::file_size(job.file, ec) >> 20) + " MB, " +
+        std::to_string(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - begun).count()) + " s");
+    for (const auto &[size, count] : runs) say("run " + std::to_string(size[0]) + " " + std::to_string(size[1]) + " " + std::to_string(size[2]) + " " + std::to_string(count));
     return {};
 }
 

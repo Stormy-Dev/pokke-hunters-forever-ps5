@@ -1601,6 +1601,7 @@ GLuint GlBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
     tex_filter_ = 0;
     tex_hd_text_ = false;
     seen_v_ = nullptr;
+    replacer_->open_when_made();
     // The player chose the other pack, as below.
     if (replacer_->use_other(live_->other_texture_pack.load(std::memory_order_relaxed)) && pack_on_) {
         drop_textures();

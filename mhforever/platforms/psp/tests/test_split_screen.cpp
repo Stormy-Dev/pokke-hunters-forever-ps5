@@ -110,6 +110,23 @@ void pictures_counted() {
     MHF_CHECK(c.turning == 2 && c.turning_again == 1 && c.turning_left_out == 2);
     c.restart();
     MHF_CHECK(c.serial == 8 && c.turning == 0 && c.turning_again == 0 && c.turning_left_out == 0);
+
+    // Late is a picture whose forerunner stayed longer than usual, not each one of a game at half the display's rate.
+    mhf::psp::PictureCount half;
+    std::uint64_t at = 0;
+    int late = 0;
+    const auto show = [&](int times) { ++at; for (int i = 0; i < times; ++i) late += half.take(at, 1.0) ? 1 : 0; };
+    for (int i = 0; i < 20; ++i) show(2);
+    MHF_CHECK(late == 0);
+    show(3);
+    show(2);
+    MHF_CHECK(late == 1);
+    for (int i = 0; i < 20; ++i) show(1);
+    MHF_CHECK(late == 1);
+    show(2);
+    half.restart(); // a new line in the log in between
+    show(1);
+    MHF_CHECK(late == 2);
 }
 
 // A renderer at four pictures a flip and a compositor at the display's rate, in made-up time. How long after its moment each

@@ -12,7 +12,9 @@
 #include "ge.hpp"
 #include "mhf/psp/font_glyphs.hpp"
 #include "texture_images.hpp"
+#include "texture_making.hpp"
 #include "texture_pack.hpp"
+#include "texture_replacer.hpp"
 #if defined(MHF_TEST_OPENGL)
 #include "gl_backend.hpp"
 
@@ -318,6 +320,19 @@ int exercise(const MakeBackend &make_backend, const fs::path &scratch) {
     live.other_texture_pack = false;
     live.texture_pack = true;
     MHF_CHECK(until([&] { return scene.vram(132, 132) == kGreen; }));
+    // A first pack that is made while the game runs: the second is drawn until then.
+    {
+        textures::Making making;
+        making.state = textures::Making::State::running;
+        textures::making() = &making;
+        textures::Replacer replacer(textures::utf8(scratch / "pack"), live.texture_pack_game, {}, {});
+        replacer.open_when_made();
+        MHF_CHECK(replacer.pack() == nullptr && replacer.loader() != nullptr);
+        making.state = textures::Making::State::done;
+        replacer.open_when_made();
+        MHF_CHECK(replacer.pack() != nullptr && replacer.pack()->size() > 0);
+        textures::making() = nullptr;
+    }
     // With mip levels made here: the same colour at its size and a quarter of it.
     live.texture_pack_mipmaps = true;
     MHF_CHECK(until([&] { return scene.vram(132, 132) == kGreen && scene.vram(204, 104) == kGreen; }));

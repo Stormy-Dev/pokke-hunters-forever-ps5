@@ -1,6 +1,7 @@
 #include "vk_compositor.hpp"
 
 #include "mhf/psp/late_flips.hpp"
+#include "texture_making.hpp"
 
 #include <algorithm>
 #include <array>
@@ -277,8 +278,9 @@ bool Compositor::compose() {
     const auto place = [&](ViewTarget *view, const ViewRect &rect, bool bordered, PictureCount *shown, std::size_t player) {
         const ViewTarget::Picture picture = view->latch(order_, std::chrono::steady_clock::now());
         if (shown != nullptr) {
-            shown->take(picture.serial, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - picture.published).count(),
+            const bool late = shown->take(picture.serial, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - picture.published).count(),
                         gpu::LateFlips::turning(player));
+            if (textures::Making *making = textures::making(); late && making != nullptr) ++making->pictures_late;
         }
         if (picture.slot >= 0) held_.push_back({view, picture.slot});
         ViewRect inner = rect;

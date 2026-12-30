@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "setup_text.hpp"
+#include "setup_languages.hpp"
 
 #include <iterator>
 
@@ -37,7 +38,7 @@ constexpr Both kTexts[] = {
     {translate, "Translating the game for your PS5", "Das Spiel wird für deine PS5 übersetzt"},
     {write, "Saving", "Wird gespeichert"},
     {sharpen, "Sharpening the textures", "Texturen werden geschärft"},
-    {sharpen_note, "Only needed once. Want to play right now? Press Circle.", "Nur einmal nötig. Lieber gleich spielen? Drücke Kreis."},
+    {sharpen_note, "Only needed once. Want to play already? Press Circle.", "Nur einmal nötig. Lieber schon spielen? Drücke Kreis."},
     {once, "Only needed once. After this, the game starts right away.", "Nur einmal nötig. Danach startet das Spiel sofort."},
     {update, "Setting up the update", "Das Update wird eingerichtet"},
     {update_note, "Needed once after this update. Your saves stay as they are.", "Einmal nötig nach diesem Update. Deine Spielstände bleiben, wie sie sind."},
@@ -75,6 +76,16 @@ constexpr Both kTexts[] = {
     {textures_pack_detail, "Your texture pack", "Dein Texturpaket"},
     {textures_own, "Your own texture pack goes in {0}", "Eigenes Texturpaket: nach {0}"},
     {textures_original, "Original textures", "Originaltexturen"},
+    {make_when, "When should they be made?", "Wann sollen sie entstehen?"},
+    {make_too, "Make the AI textures as well?", "KI-Texturen zusätzlich machen?"},
+    {make_body, "Only needed once. If you stop, it goes on from there later.", "Nur einmal nötig. Unterbrichst du, geht es später dort weiter."},
+    {make_behind, "While I play", "Während ich spiele"},
+    {make_behind_detail, "Play right away. They turn on by themselves when they are done", "Sofort spielen. Sie schalten sich ein, sobald sie fertig sind"},
+    {make_too_detail, "Then you can switch to them in the game's menu", "Danach kannst du im Spielmenü zu ihnen wechseln"},
+    {make_now, "Now", "Jetzt"},
+    {make_now_detail, "Takes about {0} minutes, then the game starts", "Dauert etwa {0} Minuten, danach startet das Spiel"},
+    {make_no, "No", "Nein"},
+    {make_no_detail, "The game's menu has it at any time", "Im Spielmenü geht es jederzeit"},
     {icon_title, "Icon on the home screen", "Icon auf dem Startbildschirm"},
     {icon_body, "This app has an icon of its own.", "Diese App hat ein eigenes Icon."},
     {icon_use, "Use the original game icon", "Original-Icon des Spiels verwenden"},
@@ -95,10 +106,15 @@ constexpr Both kTexts[] = {
     {stop_copy_body, "The game on the USB drive stays as it is. You can copy it another time.", "Das Spiel auf dem USB-Laufwerk bleibt, wie es ist. Du kannst es ein andermal kopieren."},
     {stop_no, "Keep going", "Weitermachen"},
     {stop_yes, "Stop and close", "Abbrechen und schließen"},
-    {stop_sharpen, "Stop sharpening?", "Schärfen unterbrechen?"},
-    {stop_sharpen_body, "What is done is kept. The rest is made at the next start.", "Was fertig ist, bleibt. Der Rest entsteht beim nächsten Start."},
-    {stop_play, "Play now", "Jetzt spielen"},
-    {stop_play_detail, "With the original textures until the rest is done", "Mit den Originaltexturen, bis der Rest fertig ist"},
+    {stop_sharpen, "Play now?", "Schon spielen?"},
+    {stop_sharpen_body, "What is done is kept. The rest can go on while you play.", "Was fertig ist, bleibt. Der Rest kann beim Spielen weiterlaufen."},
+    {stop_play, "Play, and go on in the background", "Spielen und im Hintergrund weitermachen"},
+    {stop_play_detail, "A little slower. They turn on by themselves when they are done", "Etwas langsamer. Sie schalten sich ein, sobald sie fertig sind"},
+    {stop_wait, "Keep waiting here", "Hier weiter warten"},
+    {stop_wait_detail, "The fastest way", "So geht es am schnellsten"},
+    {stop_close, "Close the app", "App schließen"},
+    {stop_close_detail, "It goes on from here at the next start", "Beim nächsten Start geht es hier weiter"},
+    {key_play, "Play", "Spielen"},
     {key_choose, "Choose", "Auswählen"},
     {key_select, "OK", "OK"},
     {key_cancel, "Cancel", "Abbrechen"},
@@ -117,9 +133,25 @@ static_assert(in_order());
 
 } // namespace
 
-SetupLanguage setup_language(int console_language) { return console_language == 4 ? SetupLanguage::german : SetupLanguage::english; }
+SetupLanguage setup_language(int console_language) {
+    switch (console_language) { // SCE_SYSTEM_PARAM_LANG_*
+    case 2:
+    case 22: return SetupLanguage::french; // France, Canada
+    case 3:
+    case 20: return SetupLanguage::spanish; // Spain, Latin America
+    case 4: return SetupLanguage::german;
+    case 5: return SetupLanguage::italian;
+    case 6: return SetupLanguage::dutch;
+    case 7:
+    case 17: return SetupLanguage::portuguese; // Portugal, Brazil
+    case 8: return SetupLanguage::russian;
+    case 16: return SetupLanguage::polish;
+    default: return SetupLanguage::english;
+    }
+}
 
 std::string_view setup_text(SetupText id, SetupLanguage language) {
+    if (language > SetupLanguage::german) return setup_text_elsewhere(id, language);
     const Both &both = kTexts[static_cast<std::size_t>(id)];
     return language == SetupLanguage::german ? both.german : both.english;
 }
@@ -136,6 +168,7 @@ std::string setup_text(SetupText id, SetupLanguage language, std::string_view fi
 }
 
 SetupErrorText setup_error_text(SetupErrorCode code, SetupLanguage language) {
+    if (language > SetupLanguage::german) return setup_error_text_elsewhere(code, language);
     const auto say = [language](SetupErrorText english, SetupErrorText german) { return language == SetupLanguage::german ? german : english; };
     switch (code) { // no default: the compiler names a code that has no text
     case SetupErrorCode::none:
@@ -206,7 +239,7 @@ std::string setup_size(std::uint64_t bytes, SetupLanguage language) {
     const std::uint64_t megabytes = bytes / kMega + (bytes % kMega != 0 ? 1 : 0);
     if (megabytes < 1000) return std::to_string(megabytes) + " MB";
     const std::uint64_t tenths = (megabytes + 99) / 100;
-    return std::to_string(tenths / 10) + (language == SetupLanguage::german ? "," : ".") + std::to_string(tenths % 10) + " GB";
+    return std::to_string(tenths / 10) + (language != SetupLanguage::english ? "," : ".") + std::to_string(tenths % 10) + " GB";
 }
 
 } // namespace mhf::ps5

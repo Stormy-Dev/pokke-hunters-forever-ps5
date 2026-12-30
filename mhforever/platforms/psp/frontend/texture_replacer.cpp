@@ -1,5 +1,7 @@
 #include "texture_replacer.hpp"
 
+#include "texture_making.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +13,21 @@ namespace mhf::psp::textures {
 
 namespace {
 constexpr std::uint32_t kTexSize0 = 0xB8, kClutFormat = 0xC5; // GE registers
+
+std::unique_ptr<Pack> open_pack(const std::string &where, const std::string &game_id) {
+    if (where.empty()) return nullptr;
+    std::string error;
+    const std::filesystem::path chosen = from_utf8(where);
+    const std::filesystem::path located = Pack::locate(chosen, game_id);
+    auto pack = Pack::open(located.empty() ? chosen : located, game_id, error);
+    if (!pack) {
+        std::fprintf(stderr, "[textures] no texture pack: %s\n", error.c_str());
+    } else {
+        std::fprintf(stderr, "[textures] texture pack: %zu textures from %s\n", pack->size(), utf8(pack->ini()).c_str());
+        for (const std::string &w : pack->warnings()) std::fprintf(stderr, "[textures] %s\n", w.c_str());
+    }
+    return pack;
+}
 } // namespace
 
 TextureFacts texture_facts(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, std::uint16_t max_seen_v) {
@@ -44,22 +61,9 @@ Replacer::Replacer(const std::string &pack_folder, const std::string &game_id, c
         std::error_code ec;
         std::filesystem::create_directories(dump_folder_, ec);
     }
-    const auto open = [&game_id](const std::string &where) -> std::unique_ptr<Pack> {
-        if (where.empty()) return nullptr;
-        std::string error;
-        const std::filesystem::path chosen = from_utf8(where);
-        const std::filesystem::path located = Pack::locate(chosen, game_id);
-        auto pack = Pack::open(located.empty() ? chosen : located, game_id, error);
-        if (!pack) {
-            std::fprintf(stderr, "[textures] no texture pack: %s\n", error.c_str());
-        } else {
-            std::fprintf(stderr, "[textures] texture pack: %zu textures from %s\n", pack->size(), utf8(pack->ini()).c_str());
-            for (const std::string &w : pack->warnings()) std::fprintf(stderr, "[textures] %s\n", w.c_str());
-        }
-        return pack;
-    };
-    pack_ = open(folder);
-    other_ = open(other_folder);
+    if (const Making *m = making(); m != nullptr && m->state != Making::State::done) made_later_ = folder, game_id_ = game_id;
+    else pack_ = open_pack(folder, game_id);
+    other_ = open_pack(other_folder, game_id);
     if (!builtin_folder.empty()) {
         std::error_code ec;
         const std::filesystem::path builtin = from_utf8(builtin_folder);
@@ -67,7 +71,7 @@ Replacer::Replacer(const std::string &pack_folder, const std::string &game_id, c
         if (std::filesystem::exists(builtin / "textures.ini", ec)) builtin_ = Pack::open(builtin, {}, error);
         if (builtin_) std::fprintf(stderr, "[textures] built-in textures: %zu from %s\n", builtin_->size(), utf8(builtin).c_str());
     }
-    if (pack_ || other_ || builtin_) {
+    if (pack_ || other_ || builtin_ || !made_later_.empty()) {
         const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
         loader_ = std::make_unique<Loader>(std::clamp(cores / 3u, 1u, 3u), std::min(std::size_t(512) << 20, budget_ / 2u));
     }
@@ -83,6 +87,12 @@ Replacer::Replacer(const std::string &pack_folder, const std::string &game_id, c
         }
         dump_keys_ = Pack::keys_only();
     }
+}
+
+void Replacer::open_when_made() {
+    if (made_later_.empty() || making()->state.load(std::memory_order_acquire) != Making::State::done) return;
+    pack_ = open_pack(made_later_, game_id_);
+    made_later_.clear();
 }
 
 void Replacer::look_up(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, std::uint16_t max_seen_v, bool pack_on, Replacement &out) {

@@ -3,6 +3,7 @@
 // and closes with its input. Two sessions side by side each keep to their own SessionIO, as split screen runs them.
 #include "kernel.hpp"
 #include "session.hpp"
+#include "texture_making.hpp"
 
 #include "check.hpp"
 
@@ -324,6 +325,14 @@ void check_graphics_presets() {
     MHF_CHECK(session.live.shadow && session.live.shadow_whole_map && session.live.ambient_occlusion && session.live.texture_pack && distance == 400);
     MHF_CHECK(saved("option.scale=8") && saved("option.fps=120") && saved("option.texturePack=true") && saved("option.projectedShadows=true"));
 
+    const auto sizes = [&] { return session.menu.view().page()->rows[1].options.size(); };
+    MHF_CHECK(sizes() == 10); // the other players have left: the whole window is this player's again
+    session.live.views = 2;
+    pick(rt, io, session, 1, 1); // less, for this split screen only
+    MHF_CHECK(sizes() == 4 && session.render_scale == 2 && session.chosen_scale == 8 && saved("option.scale=8"));
+    pick(rt, io, session, 1, 3);
+    session.live.views = 1;
+
     // What is off or not there does not count; what shows does.
     const auto again = [&] { // the menu closed and opened: made again from the settings
         press(rt, io, &host::GamepadState::guide);
@@ -358,6 +367,43 @@ void check_graphics_presets() {
     pick(rt, io, session, packs, 1);
     MHF_CHECK(session.live.texture_pack && !session.live.other_texture_pack && saved("option.texturePackUsed=AI sharpened"));
     session.live.other_texture_pack_folder.clear();
+
+    // The first has still to be made: chosen, the menu asks when; the choice stays as it was until they are there.
+    psp::textures::Making making;
+    int started = 0, later = 0;
+    making.start = [&] { ++started, making.state = psp::textures::Making::State::running; };
+    making.at_next_start = [&] { ++later, making.state = psp::textures::Making::State::next_start; };
+    making.stop = [&] { making.state = psp::textures::Making::State::not_made; };
+    psp::textures::making() = &making;
+    session.live.texture_pack = false;
+    const auto to_packs = [&] {
+        again();
+        for (int i = 0; i < 8 && !on_packs(); ++i) press(rt, io, &host::GamepadState::right_shoulder);
+        MHF_CHECK(on_packs());
+    };
+    to_packs();
+    MHF_CHECK(row().options.size() == 2 && row().options[1] == "AI sharpened (not made yet)");
+    const auto asked = [&] { const auto &v = session.menu.view(); return v.tabs.size() == 1 && v.items().size() == 3 && v.items().front().label == "Now, while you play"; };
+    pick(rt, io, session, 0, 1);
+    MHF_CHECK(session.menu_asking_textures && asked() && !session.live.texture_pack && started == 0);
+    press(rt, io, &host::GamepadState::east); // back: nothing happened
+    MHF_CHECK(!session.menu_asking_textures && session.menu_open && !asked() && started == 0 && later == 0);
+    to_packs();
+    pick(rt, io, session, 0, 1);
+    MHF_CHECK(asked());
+    press(rt, io, &host::GamepadState::south); // the first: now
+    MHF_CHECK(started == 1 && later == 0 && !session.live.texture_pack);
+    making.percent = 37;
+    making.minutes_left = 19;
+    poll_a_while(rt);
+    MHF_CHECK(on_packs() && std::ranges::any_of(session.menu.view().page()->rows, [](const auto &r) {
+        constexpr const char *kHowFar = "AI sharpened: 37 % made, about 19 minutes left";
+        return r.label == kHowFar || r.detail == kHowFar;
+    })); // where it was asked
+    making.state = psp::textures::Making::State::done;
+    for (int i = 0; i < 4; ++i) press(rt, io, &host::GamepadState::right_shoulder);
+    MHF_CHECK(session.live.texture_pack && !session.live.other_texture_pack && saved("option.texturePack=true") && saved("option.texturePackUsed=AI sharpened"));
+    psp::textures::making() = nullptr;
     session.live.texture_pack_folder.clear(); // no pack chosen
     MHF_CHECK(again() == "Modern");
     std::error_code ec;

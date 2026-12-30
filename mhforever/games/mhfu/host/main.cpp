@@ -46,6 +46,7 @@
 #include "quest_return.hpp"
 #include "wiki_extract.hpp"
 #include "texture_images.hpp"
+#include "texture_making.hpp"
 #include "texture_pack.hpp"
 #include "mhf/psp/abi.hpp"
 #include "mhf/psp/achievements.hpp"
@@ -4220,7 +4221,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
         }
         if (!setup.texture_pack.empty()) {
             frontend.set_texture_pack(setup.texture_pack, disc_product_code(options.disc_image), setup.pack_mipmaps, setup.anisotropy);
-            if (!setup.other_texture_pack.empty())
+            if (!setup.other_texture_pack.empty() || mhf::psp::textures::making() != nullptr) // the menu names them
                 frontend.set_other_texture_pack(setup.other_texture_pack, setup.texture_pack_names[0], setup.texture_pack_names[1], setup.other_texture_pack_used);
         }
         frontend.set_texture_pack_on(setup.texture_pack_on);

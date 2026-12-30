@@ -42,17 +42,19 @@ std::size_t read_container(std::span<const std::uint8_t> bytes, std::uint32_t fi
         const std::uint32_t size = word(bytes, at), format = word(bytes, at + 24), width = word(bytes, at + 28) & 0xFFFFu, height = word(bytes, at + 28) >> 16;
         if (size < 48 || size > bytes.size() - at) return i == 0 ? 0 : at;
         const std::size_t texels = std::size_t{width} * height * (format == 4 ? 1 : 2) / 2, palette = at + 32 + texels;
-        const bool usual = (format == 4 || format == 5) && std::has_single_bit(width) && std::has_single_bit(height) && width >= (format == 4 ? 32u : 16u) && height >= 8 && width <= 512 &&
-                           height <= 512 && 32 + texels + 16 <= size;
+        // Whole screens and maps are not powers of two: the game has them in the next larger texture.
+        const bool sides = whole ? width % (format == 4 ? 32u : 16u) == 0 && height % 8 == 0 : std::has_single_bit(width) && std::has_single_bit(height);
+        const bool usual = (format == 4 || format == 5) && sides && width >= (format == 4 ? 32u : 16u) && height >= 8 && width <= 512 && height <= 512 && 32 + texels + 16 <= size;
         const std::uint32_t colours = format == 4 ? 16 : 256, kind = usual ? word(bytes, palette + 8) : 9;
         const std::uint32_t colour_bytes = colours * (kind == 3 ? 4 : 2);
         if (usual && kind <= 3 && word(bytes, palette + 12) == colours && 48 + texels + colour_bytes <= size) {
             const std::uint8_t *data = &bytes[at + 32], *clut = &bytes[palette + 16];
+            const std::uint32_t field_width = std::bit_ceil(width), field_height = std::bit_ceil(height);
             psp::textures::TextureFacts facts;
             facts.width = facts.buffer_width = width;
             facts.height = height;
             facts.format = format;
-            facts.dimension = static_cast<std::uint16_t>(std::countr_zero(width) | std::countr_zero(height) << 8);
+            facts.dimension = static_cast<std::uint16_t>(std::countr_zero(field_width) | std::countr_zero(field_height) << 8);
             facts.clut_format_word = 0xC500FF00u | kind; // the game's own mask, for sixteen colours too
             facts.clut = clut;
             // The game always loads a kilobyte for 256 colours: of 16-bit ones that is twice what there is, and what follows in the file belongs to the key.
@@ -61,11 +63,20 @@ std::size_t read_container(std::span<const std::uint8_t> bytes, std::uint32_t fi
             psp::textures::Key key;
             std::uint32_t covered_width = 0, covered_height = 0;
             if (keys.key_of(facts, [&](std::uint32_t, std::uint32_t wanted) { return wanted <= texels ? data : nullptr; }, key, covered_width, covered_height)) {
-                DiscTexture texture{width, height, format == 5, {data, data + texels}, {}, {psp::textures::format_key(key)}, file, whole};
+                DiscTexture texture{width, height, field_width, field_height, format == 5, {data, data + texels}, {}, {psp::textures::format_key(key)}, file, whole};
                 for (std::uint32_t c = 0; c < colours; ++c) {
                     std::uint32_t value = 0;
                     std::memcpy(&value, clut + std::size_t{c} * colour_bytes / colours, colour_bytes / colours);
                     texture.palette.push_back(kind == 3 ? value : wide_colour(value, kind));
+                }
+                if (field_width != width || field_height != height) {
+                    // The game's key takes in what follows the picture: known from the file as far as that goes, and for 512 rows only down to the last one drawn.
+                    facts.width = field_width;
+                    facts.height = field_height;
+                    facts.max_seen_v = static_cast<std::uint16_t>(height);
+                    const std::size_t rest = bytes.size() - (at + 32);
+                    if (keys.key_of(facts, [&](std::uint32_t, std::uint32_t wanted) { return wanted <= rest ? data : nullptr; }, key, covered_width, covered_height))
+                        texture.names.push_back(psp::textures::format_key(key));
                 }
                 // The same picture under another name is one texture with two.
                 std::string same = texture.names[0].substr(16) + std::to_string(width) + 'x' + std::to_string(height);
@@ -73,8 +84,11 @@ std::size_t read_container(std::span<const std::uint8_t> bytes, std::uint32_t fi
                 if (const auto [it, first] = known.emplace(std::move(same), out.size()); first) {
                     texture.follows = facts.clut_last_bytes != colour_bytes || (format == 5 && kind != 3);
                     out.push_back(std::move(texture));
-                } else if (auto &names = out[it->second].names; std::find(names.begin(), names.end(), texture.names[0]) == names.end()) {
-                    names.push_back(std::move(texture.names[0]));
+                } else {
+                    out[it->second].alone |= whole;
+                    for (std::string &name : texture.names) {
+                        if (auto &names = out[it->second].names; std::find(names.begin(), names.end(), name) == names.end()) names.push_back(std::move(name));
+                    }
                 }
             }
         }
@@ -85,7 +99,7 @@ std::size_t read_container(std::span<const std::uint8_t> bytes, std::uint32_t fi
 
 } // namespace
 
-bool worth_sharpening(const DiscTexture &t) { return !t.alone && t.width >= 32 && t.height >= 32; }
+bool worth_sharpening(const DiscTexture &t) { return t.width >= 32 && t.height >= 32; }
 
 std::vector<std::uint32_t> DiscTexture::pixels() const {
     std::vector<std::uint32_t> out(std::size_t{width} * height);
@@ -129,6 +143,17 @@ bool read_disc_textures(const std::filesystem::path &image, const std::filesyste
         for (const DiscTexture &t : out) ++pictures[t.names[0].substr(16)];
         for (DiscTexture &t : out) {
             if (const std::string data = t.names[0].substr(16); t.follows && pictures[data] == 1) t.names.push_back(std::string(16, '0') + data);
+        }
+        // A picture smaller than its texture goes by its palette alone, where no other picture has that: what lies behind it may be anything.
+        std::unordered_map<std::string, std::vector<std::size_t>> palettes;
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            for (const std::string &name : out[i].names) {
+                auto &those = palettes[name.substr(0, 16)];
+                if (those.empty() || those.back() != i) those.push_back(i);
+            }
+        }
+        for (const auto &[palette, those] : palettes) {
+            if (DiscTexture &t = out[those[0]]; those.size() == 1 && palette != std::string(16, '0') && (t.width != t.field_width || t.height != t.field_height)) t.names.push_back(palette + "00000000");
         }
         return !out.empty();
     } catch (const std::exception &) {

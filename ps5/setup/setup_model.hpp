@@ -25,7 +25,8 @@ struct SetupQuestion {
     enum class Kind : std::uint8_t {
         disc,     // `names`: disc numbers ("ULUS10391"); the answer is the place in it
         usb_copy, // the game is played only from the console: `bytes` it needs there; 0 copy, 1 not now
-        textures, // `names`: the packs; the answer is the place in it, names.size() for none. With `sharp` that one comes first of all
+        textures, // `names`: the packs; the answer is the place in it, names.size() for none; with `sharp` that is the sharpened one, and none comes after it
+        make,     // the sharpened ones are not made yet. 0 `sharp` (they were chosen): now, else not at all; 1 while the game plays
         icon,     // a box to tick, `selected` 1: it is ticked already. The answer: 1 the game's own icon, 0 this app's
         anew      // the game did not start properly, twice: 0 set it up again, 1 start it all the same
     } kind{};

@@ -25,7 +25,9 @@ static int failures = 0;
 
 namespace {
 
-constexpr SetupLanguage kLanguages[] = {SetupLanguage::english, SetupLanguage::german};
+constexpr SetupLanguage kLanguages[] = {SetupLanguage::english, SetupLanguage::german,     SetupLanguage::french, SetupLanguage::spanish, SetupLanguage::italian,
+                                        SetupLanguage::portuguese, SetupLanguage::dutch, SetupLanguage::polish, SetupLanguage::russian};
+static_assert(std::size(kLanguages) == static_cast<std::size_t>(SetupLanguage::count));
 
 template <class Ready> void wait_for(Ready ready) {
     for (int i = 0; i < 10000 && !ready(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -34,15 +36,20 @@ template <class Ready> void wait_for(Ready ready) {
 
 void texts() {
     CHECK(setup_language(4) == SetupLanguage::german && setup_language(1) == SetupLanguage::english && setup_language(-1) == SetupLanguage::english);
+    CHECK(setup_language(2) == SetupLanguage::french && setup_language(17) == SetupLanguage::portuguese && setup_language(8) == SetupLanguage::russian && setup_language(0) == SetupLanguage::english);
     for (int i = 0; i < static_cast<int>(SetupText::count); ++i) {
         for (const SetupLanguage language : kLanguages) CHECK(!setup_text(static_cast<SetupText>(i), language).empty());
-        const auto english = setup_text(static_cast<SetupText>(i), SetupLanguage::english), german = setup_text(static_cast<SetupText>(i), SetupLanguage::german);
-        for (const char *hole : {"{0}", "{1}"}) CHECK((english.find(hole) == std::string_view::npos) == (german.find(hole) == std::string_view::npos));
+        const auto english = setup_text(static_cast<SetupText>(i), SetupLanguage::english);
+        for (const SetupLanguage language : kLanguages) {
+            const auto other = setup_text(static_cast<SetupText>(i), language);
+            for (const char *hole : {"{0}", "{1}"}) CHECK((english.find(hole) == std::string_view::npos) == (other.find(hole) == std::string_view::npos));
+        }
     }
     std::set<std::string_view> seen;
     for (const SetupErrorCode code : mhf::psp::setup::kSetupErrorCodes) {
         const auto english = setup_error_text(code, SetupLanguage::english), german = setup_error_text(code, SetupLanguage::german);
         const bool shown = code != SetupErrorCode::stopped;
+        for (const SetupLanguage language : kLanguages) CHECK(setup_error_text(code, language).what.empty() != shown && setup_error_text(code, language).todo.empty() != shown);
         if (shown == english.what.empty() || shown == english.todo.empty() || shown == german.what.empty() || shown == german.todo.empty()) {
             std::printf("no text for %s\n", mhf::psp::setup::name_of(code));
             ++failures;

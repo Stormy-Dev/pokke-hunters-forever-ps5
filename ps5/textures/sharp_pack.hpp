@@ -28,7 +28,7 @@ struct SharpPackJob {
 };
 
 // How much room the finished pack takes (measured: 405 MB, the same textures on the US and the EU disc).
-constexpr std::uint64_t kSharpPackBytes = 420'000'000;
+constexpr std::uint64_t kSharpPackBytes = 450'000'000;
 
 // Step sharpen. Stopped or broken off, the next call goes on where this one ended (`file` + ".part").
 [[nodiscard]] psp::setup::SetupError make_sharp_pack(const SharpPackJob &job, const psp::setup::Control &control);

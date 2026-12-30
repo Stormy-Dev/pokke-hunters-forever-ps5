@@ -36,8 +36,11 @@ int main(int argc, char **argv) {
     for (int i = 4; i < argc; ++i) {
         int seen = 0, found = 0;
         for (const auto &f : std::filesystem::directory_iterator(argv[i])) {
-            if (const std::string name = f.path().stem().string(); name.size() == 24) ++seen, found += names.contains("00000000" + name.substr(8)) || names.contains(std::string(16, '0') + name.substr(16)) ? 1 : 0;
+            if (const std::string name = f.path().stem().string(); name.size() == 24) ++seen, found += names.contains("00000000" + name.substr(8)) || names.contains(std::string(16, '0') + name.substr(16)) || names.contains("00000000" + name.substr(8, 8) + "00000000") ? 1 : 0;
         }
         std::printf("%s: %d of %d\n", argv[i], found, seen);
+        for (const auto &t : all) {
+            if (t.alone) for (const auto &name : t.names) std::printf("alone %u %ux%u %s\n", t.file, t.width, t.height, name.c_str());
+        }
     }
 }

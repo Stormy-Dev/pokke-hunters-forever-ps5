@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -132,6 +133,9 @@ std::uint16_t shader_state(const DrawConstants &k, int level) {
     if (k.tex[0] != 0) state |= 32u | (k.tex[2] != 0 ? 64u : 0u) | (k.tex[3] != 0 ? 128u : 0u) | (static_cast<std::uint32_t>(k.tex[1]) & 7u) << 8u;
     return static_cast<std::uint16_t>(state | (static_cast<std::uint32_t>(k.misc[3]) & 7u) << 11u);
 }
+
+// In a pipeline's shader state: draw_soft.frag (VulkanBackend::soften).
+constexpr std::uint16_t kSoftShader = 1u << 14u;
 
 // Matches the uniform block of vk_shaders/shadow.glsl (std140: vec4s and an ivec4).
 struct ShadowUniforms {
@@ -533,12 +537,18 @@ public:
         }
     }
 
-    [[nodiscard]] gpu::GuardBand guard_band() const override { return gpu::guard_band_for(hud_.stretch()); }
+    [[nodiscard]] gpu::GuardBand guard_band() const override { return gpu::guard_band_for(hud_.stretch(), true); }
 
     void draw_started(const gpu::DrawInfo &draw) override {
         if (!draw.same_state) ++draw_serial_; // the GE's state can only have changed since the last draw
         if (draw.layer != draw_layer_) draw_batch(); // a batch holds draws of one layer (HudLayout places 2D by it)
         draw_layer_ = draw.layer;
+        if (!draw.same_state && !draw.through) {
+            const auto &q = draw.projection;
+            const auto &vp = draw.viewport;
+            draw_depth_ = {};
+            if (q[11] != 0.0f && q[15] == 0.0f) draw_depth_ = {vp[2] * q[14], vp[2] * q[10] / q[11] + vp[5], std::fabs(vp[1] * q[5])};
+        }
         if (fire_level_ != fire::kOriginal && !draw.same_state && !draw.through) { // nor two fires
             const std::array<float, 3> eye = eye_of(draw);
             if (setup_.fire.kind != fire::Kind::None && eye != draw_eye_) draw_batch();
@@ -613,7 +623,7 @@ public:
                 continue;
             }
             prepare(ge);
-            if (batch_.empty()) batch_layer_ = draw_layer_;
+            if (batch_.empty()) batch_layer_ = draw_layer_, batch_depth_ = draw_depth_;
             const std::size_t at = batch_.size();
             batch_.resize(at + 3u);
             for (std::size_t j = 0; j < 3; ++j) batch_[at + j] = screen(vertices[i[j]], points[i[j]], flat ? last : points[i[j]]);
@@ -766,6 +776,10 @@ private:
         fire::Kind fire{}; // what of a fire it shows (once fire_known)
         bool fire_known{};
     };
+    // How the depth tells the distance from the eye: scale / (depth - far); and how many PSP pixels one unit is at distance 1.
+    struct DepthLine {
+        float scale{}, far_end{}, pixels{};
+    };
     struct Setup {
         Target *target{};
         std::uint32_t target_address{}; // VRAM offset of the target (a recorded batch outlives the pointer)
@@ -800,6 +814,8 @@ private:
         std::uint32_t layer{gpu::DrawInfo::kNoLayer};
         std::uint32_t largest_draw{};
         bool moving{true}, haze{}, listed{};
+        DepthLine depth_line{};
+        bool soft{}; // drawn by draw_soft.frag (soften)
         fire::Shown fire{}; // the fire it is part of (fire.hpp)
     };
     // Frame interpolation: one batch of primitives as it was drawn, kept to draw it again between two flips.
@@ -830,7 +846,10 @@ private:
     void barrier(VkCommandBuffer cmd);
     void initialize_layout(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect);
     void end_pass();
-    void begin_pass(Target &target);
+    void begin_pass(Target &target, bool soft = false);
+    float particle_size(const Setup &setup, std::span<const GpuVertex> vertices) const;
+    bool soften(Setup &setup, std::span<const GpuVertex> vertices);
+    float lens_fade(const Setup &setup, std::span<const GpuVertex> vertices) const;
 
     Target &target_for(std::uint32_t address, std::uint32_t stride, std::uint32_t format, std::uint32_t needed_height);
     bool allocate_target(Target &rt, std::uint32_t height);
@@ -998,7 +1017,8 @@ private:
     VkRenderPass target_pass_{};
     VkDescriptorSetLayout set_layout_{};
     VkPipelineLayout draw_layout_{};
-    VkShaderModule draw_vs_{}, draw_fs_{};
+    VkPipelineLayout draw_soft_layout_{}; // the same, with the depth as a second set
+    VkShaderModule draw_vs_{}, draw_fs_{}, draw_soft_fs_{};
     std::unordered_map<std::uint64_t, VkPipeline> pipelines_;
     std::array<VkSampler, 8> samplers_{}; // linear 1, clamp s 2, clamp t 4
     std::unordered_map<std::uint32_t, VkSampler> mip_samplers_; // with mip levels (kSamplerMips), made when first used
@@ -1118,6 +1138,7 @@ private:
     HudLayout hud_; // HUD size and widescreen: where the game's 2D goes, as the OpenGL renderer places it
     std::uint32_t draw_layer_{gpu::DrawInfo::kNoLayer}, batch_layer_{gpu::DrawInfo::kNoLayer}; // of the draw under way, of the batch
     Setup placed_;                  // the batch being drawn, placed (HUD size, widescreen)
+    Setup soft_setup_;              // the batch being drawn, softened where it meets the scene (soften)
     Setup effect_setup_;            // the batch being drawn, an effect drawn without writing the depth (projected shadows)
     std::vector<GpuVertex> widened_; // a weather overlay's vertices, widened to be drawn
     float picture_aspect_ = HudLayout::kPspAspect; // the shape the picture of this flip is shown at (widescreen)
@@ -1382,6 +1403,10 @@ private:
     fire::Kind tex_fire_{fire::Kind::None};
     std::array<float, 3> draw_eye_{};
     fire::View draw_view_{};
+    DepthLine draw_depth_{}, batch_depth_{}; // of the draw, and of the batch being gathered
+    // Particles softened where they meet the scene (soften); MHF_SOFT_PARTICLES=0 leaves them as the game has them.
+    bool soft_particles_ = std::getenv("MHF_SOFT_PARTICLES") == nullptr || std::atoi(std::getenv("MHF_SOFT_PARTICLES")) != 0;
+    bool open_soft_{}; // the open pass is the one into the colour alone
     fire::Fires fires_;
     // The flames drawn anew: gathered while the 3D is drawn, drawn where the 2D over it begins, all in one pass.
     struct Flame {
@@ -1756,11 +1781,12 @@ VulkanBackend::~VulkanBackend() {
         if (s != VK_NULL_HANDLE) api_.vkDestroySampler(dev_, s, nullptr);
     }
     for (auto &[bits, s] : mip_samplers_) api_.vkDestroySampler(dev_, s, nullptr);
-    for (VkShaderModule m : {draw_vs_, draw_fs_}) {
+    for (VkShaderModule m : {draw_vs_, draw_fs_, draw_soft_fs_}) {
         if (m != VK_NULL_HANDLE) api_.vkDestroyShaderModule(dev_, m, nullptr);
     }
     c_->save_pipeline_cache(true);
     if (draw_layout_ != VK_NULL_HANDLE) api_.vkDestroyPipelineLayout(dev_, draw_layout_, nullptr);
+    if (draw_soft_layout_ != VK_NULL_HANDLE) api_.vkDestroyPipelineLayout(dev_, draw_soft_layout_, nullptr);
     if (set_layout_ != VK_NULL_HANDLE) api_.vkDestroyDescriptorSetLayout(dev_, set_layout_, nullptr);
     if (target_pass_ != VK_NULL_HANDLE) api_.vkDestroyRenderPass(dev_, target_pass_, nullptr);
     if (timestamps_ != VK_NULL_HANDLE) api_.vkDestroyQueryPool(dev_, timestamps_, nullptr);
@@ -1775,7 +1801,8 @@ bool VulkanBackend::create_pipelines() {
         return vk::check(api_.vkCreateShaderModule(dev_, &info, nullptr, &out), "vkCreateShaderModule");
     };
     if (!module(vk::kDrawVertSpirv, sizeof vk::kDrawVertSpirv, draw_vs_) ||
-        !module(vk::kDrawFragSpirv, sizeof vk::kDrawFragSpirv, draw_fs_)) {
+        !module(vk::kDrawFragSpirv, sizeof vk::kDrawFragSpirv, draw_fs_) ||
+        !module(vk::kDrawSoftFragSpirv, sizeof vk::kDrawSoftFragSpirv, draw_soft_fs_)) {
         return false;
     }
     VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -1783,16 +1810,17 @@ bool VulkanBackend::create_pipelines() {
     set.bindingCount = 1;
     set.pBindings = &binding;
     if (!vk::check(api_.vkCreateDescriptorSetLayout(dev_, &set, nullptr, &set_layout_), "vkCreateDescriptorSetLayout")) return false;
-    const auto layout = [&](std::uint32_t push_size, VkPipelineLayout &out) {
+    const VkDescriptorSetLayout two_sets[2] = {set_layout_, set_layout_};
+    const auto layout = [&](std::uint32_t push_size, std::uint32_t sets, VkPipelineLayout &out) {
         VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_size};
         auto info = vk::make<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
-        info.setLayoutCount = 1;
-        info.pSetLayouts = &set_layout_;
+        info.setLayoutCount = sets;
+        info.pSetLayouts = two_sets;
         info.pushConstantRangeCount = 1;
         info.pPushConstantRanges = &range;
         return vk::check(api_.vkCreatePipelineLayout(dev_, &info, nullptr, &out), "vkCreatePipelineLayout");
     };
-    if (!layout(sizeof(DrawConstants), draw_layout_)) return false;
+    if (!layout(sizeof(DrawConstants), 1, draw_layout_) || !layout(sizeof(DrawConstants), 2, draw_soft_layout_)) return false;
 
     // Render targets stay in the GENERAL layout, so that drawing, sampling and copies need only barriers between them.
     VkAttachmentDescription attachments[2]{};
@@ -1825,7 +1853,9 @@ VkPipeline VulkanBackend::make_pipeline(const PipelineKey &key, int mask) {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, draw_vs_, "main", nullptr};
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, draw_fs_, "main", nullptr};
-    const std::int32_t state = mask != 0 ? 0 : key.shader;
+    const bool soft = mask == 0 && (key.shader & kSoftShader) != 0;
+    if (soft) stages[1].module = draw_soft_fs_;
+    const std::int32_t state = mask != 0 ? 0 : key.shader & ~kSoftShader;
     const VkSpecializationMapEntry state_entry{0, 0, sizeof state};
     const VkSpecializationInfo made_for{1, &state_entry, sizeof state, &state};
     stages[1].pSpecializationInfo = &made_for;
@@ -1859,7 +1889,7 @@ VkPipeline VulkanBackend::make_pipeline(const PipelineKey &key, int mask) {
     static constexpr VkCompareOp compares[8] = {VK_COMPARE_OP_NEVER, VK_COMPARE_OP_ALWAYS, VK_COMPARE_OP_EQUAL,
                                                 VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_LESS, VK_COMPARE_OP_LESS_OR_EQUAL,
                                                 VK_COMPARE_OP_GREATER, VK_COMPARE_OP_GREATER_OR_EQUAL};
-    depth.depthTestEnable = key.depth_test;
+    depth.depthTestEnable = soft ? VK_FALSE : VkBool32{key.depth_test}; // the shader reads the depth itself
     depth.depthWriteEnable = key.depth_write;
     depth.depthCompareOp = compares[key.depth_compare & 7u];
     static constexpr VkBlendOp ops[6] = {VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT, VK_BLEND_OP_REVERSE_SUBTRACT,
@@ -1904,8 +1934,8 @@ VkPipeline VulkanBackend::make_pipeline(const PipelineKey &key, int mask) {
     info.pDepthStencilState = &depth;
     info.pColorBlendState = &blending;
     info.pDynamicState = &dynamic;
-    info.layout = draw_layout_;
-    info.renderPass = mask != 0 ? shadow_mask_pass_ : target_pass_;
+    info.layout = soft ? draw_soft_layout_ : draw_layout_;
+    info.renderPass = mask != 0 ? shadow_mask_pass_ : soft ? shadow_color_pass_ : target_pass_;
     VkPipeline p{};
     const gpu::LateFlips::Scope timed(gpu::LateFlips::kPipelines);
     if (!vk::check(api_.vkCreateGraphicsPipelines(dev_, c_->pipeline_cache, 1, &info, nullptr, &p), "vkCreateGraphicsPipelines")) {
@@ -2128,15 +2158,66 @@ void VulkanBackend::end_pass() {
     bound_.valid = false;
 }
 
-void VulkanBackend::begin_pass(Target &target) {
-    if (open_target_ == &target) return;
+void VulkanBackend::begin_pass(Target &target, bool soft) {
+    if (open_target_ == &target && open_soft_ == soft) return;
     end_pass();
     auto info = vk::make<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-    info.renderPass = target_pass_;
-    info.framebuffer = target.framebuffer;
+    info.renderPass = soft ? shadow_color_pass_ : target_pass_;
+    info.framebuffer = soft ? target.color_only : target.framebuffer;
     info.renderArea = {{0, 0}, {target.color.width, target.color.height}};
     api_.vkCmdBeginRenderPass(frames_[static_cast<std::size_t>(current_frame_)].main, &info, VK_SUBPASS_CONTENTS_INLINE);
     open_target_ = &target;
+    open_soft_ = soft;
+}
+
+// Dust, smoke and spray are flat sheets facing the camera: how big such a batch's are, in units of the world. 0: it is something else.
+float VulkanBackend::particle_size(const Setup &setup, std::span<const GpuVertex> vertices) const {
+    const PipelineKey &k = setup.pipeline;
+    if (!soft_particles_ || setup.through || setup.clear || setup.skinned || !setup.textured || setup.widen != 1.0f ||
+        setup.fire.kind != fire::Kind::None || setup.depth_line.pixels <= 0.0f) return 0.0f;
+    if (k.blend == 0 || k.op != 0 || k.src != VK_BLEND_FACTOR_SRC_ALPHA || k.depth_test == 0 || k.depth_compare < 4u) return 0.0f;
+    if (!shadow::Planner::facing_camera(vertices)) return 0.0f;
+    float size = 0.0f;
+    std::size_t triangles = 0;
+    for (std::size_t i = 0; i + 3u <= vertices.size(); i += 3u, ++triangles) {
+        const GpuVertex &a = vertices[i], &b = vertices[i + 1u], &c = vertices[i + 2u];
+        const float wide = std::max({a.x, b.x, c.x}) - std::min({a.x, b.x, c.x}), high = std::max({a.y, b.y, c.y}) - std::min({a.y, b.y, c.y});
+        size += std::max(wide, high) / std::max(a.inv_w, 1e-6f);
+    }
+    return size / (static_cast<float>(triangles) * setup.depth_line.pixels);
+}
+
+// The ground cuts such a sheet off in a straight line. A batch that writes no depth is drawn by draw_soft.frag instead, which fades it out
+// before it gets there: over a little more than a particle's size, as the eye looks along the ground, but never over more than 20 units
+// of the world: a big cloud of smoke close to a monster would be all but gone, and only the fire in it left. False: as it is.
+bool VulkanBackend::soften(Setup &setup, std::span<const GpuVertex> vertices) {
+    setup.soft = false;
+    if (!depth_sampled_ || setup.depth_line.scale == 0.0f || setup.target == nullptr || setup.pipeline.depth_write != 0) return false;
+    const float size = particle_size(setup, vertices);
+    if (!(size > 0.0f) || !make_color_pass() || color_framebuffer(*setup.target) == VK_NULL_HANDLE) return false;
+    setup.constants.env[3] = setup.depth_line.scale;
+    setup.constants.fog_color[3] = setup.depth_line.far_end;
+    setup.constants.alpha[3] = std::bit_cast<std::int32_t>(1.0f / std::min(1.25f * size, 20.0f));
+    return setup.soft = true;
+}
+
+// The game cuts away what comes closer to the eye than some 30 units: with the camera inside a cloud, sheets as big as the screen were
+// there in one picture and gone in the next. They fade out before it: over half their size, at most 80 units. The length of that fade; 0: none. A haze that the game hangs in front of the camera stays.
+constexpr float kLens = 30.0f;
+float VulkanBackend::lens_fade(const Setup &setup, std::span<const GpuVertex> vertices) const {
+    const auto close = [](const GpuVertex &v) { return v.inv_w * 300.0f > 1.0f; }; // between two flips it may come closer than at them
+    if (setup.pipeline.blend == 0 || setup.through || std::ranges::none_of(vertices, close)) return 0.0f;
+    const float size = particle_size(setup, vertices);
+    if (!(size > 0.0f) || (shadow_ != nullptr && shadow_->is_haze(shadow_batch(setup), vertices))) return 0.0f;
+    return std::min(0.5f * size, 80.0f);
+}
+
+// `from`'s vertices are in the upload `to` already, which is not read back (it may be slow memory): their alpha again, faded.
+static void fade_at_lens(std::span<const GpuVertex> from, GpuVertex *to, float over) {
+    for (std::size_t i = 0; i < from.size(); ++i) {
+        const float t = std::clamp((1.0f / std::max(from[i].inv_w, 1e-6f) - kLens) / over, 0.0f, 1.0f);
+        if (t < 1.0f) to[i].color[3] = static_cast<std::uint8_t>(std::lround(static_cast<float>(from[i].color[3]) * t * t * (3.0f - 2.0f * t)));
+    }
 }
 
 // ---------------------------------------------------------------- render targets
@@ -2300,6 +2381,7 @@ VkImageView VulkanBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
     tex_zone_ = -1;
     tex_fire_ = fire::Kind::None;
     seen_v_ = nullptr;
+    replacer_->open_when_made();
     // The player chose the other pack, as below.
     if (replacer_->use_other(live_->other_texture_pack.load(std::memory_order_relaxed)) && pack_on_) {
         drop_textures();
@@ -3035,7 +3117,7 @@ void VulkanBackend::push(const gpu::Vertex &v, const gpu::Vertex *color_from) {
     g.color[0] = to_byte(c.r); g.color[1] = to_byte(c.g); g.color[2] = to_byte(c.b); g.color[3] = to_byte(c.a);
     g.spec[0] = to_byte(c.sr); g.spec[1] = to_byte(c.sg); g.spec[2] = to_byte(c.sb); g.spec[3] = 0;
     g.fog = v.fog;
-    if (batch_.empty()) batch_layer_ = draw_layer_;
+    if (batch_.empty()) batch_layer_ = draw_layer_, batch_depth_ = draw_depth_;
     batch_.push_back(g);
 }
 
@@ -3326,6 +3408,7 @@ void VulkanBackend::draw_batch() {
         return;
     }
     setup_.layer = batch_layer_;
+    setup_.depth_line = batch_depth_;
     setup_.moving = shadow_->moving(batch_layer_, setup_.tex_hash, setup_.through, frame_);
     const Setup *setup = &setup_; // the batch's state: setup_, or placed_ when it was placed
     // The sharpness gauge's blade: where the game put it, before it is placed.
@@ -3398,6 +3481,8 @@ void VulkanBackend::draw_batch() {
         effect_setup_.pipeline.depth_write = 0;
         drawn_with = &effect_setup_;
     }
+    soft_setup_ = *drawn_with;
+    const Setup *shown_with = soften(soft_setup_, vertices) ? &soft_setup_ : drawn_with;
     const VkDeviceSize bytes = vertices.size() * sizeof(GpuVertex);
     const Slice slice = allocate(bytes, sizeof(GpuVertex));
     if (gather_flame(*setup, 1.0f, vertices)) {
@@ -3406,8 +3491,9 @@ void VulkanBackend::draw_batch() {
         draw_candles(*setup, *setup_.target, 1.0f, vertices);
     } else if (slice.data != nullptr) {
         std::memcpy(slice.data, data, bytes);
+        if (const float over = lens_fade(*setup, vertices); over > 0.0f) fade_at_lens(vertices, reinterpret_cast<GpuVertex *>(slice.data), over);
         lead_fire(setup->fire, 1.0f, reinterpret_cast<GpuVertex *>(slice.data), vertices.size());
-        draw_vertices(*drawn_with, *setup_.target, slice, static_cast<std::uint32_t>(vertices.size()));
+        draw_vertices(*shown_with, *setup_.target, slice, static_cast<std::uint32_t>(vertices.size()));
         if (const shadow::MaskUse use = shadows ? shadow_->after(shadow_batch, shadow_vertices, haze, effect, frame_) : shadow::MaskUse{};
             use.wanted) {
             shadow_mask_effect(*drawn_with, *setup_.target, slice, static_cast<std::uint32_t>(vertices.size()), use);
@@ -3578,13 +3664,17 @@ const VulkanBackend::Setup &VulkanBackend::place_batch() {
 void VulkanBackend::draw_vertices(const Setup &setup, Target &rt, const Slice &vertices, std::uint32_t count) {
     PipelineKey key = setup.pipeline;
     key.shader = shader_state(setup.constants, draw_level_);
+    if (setup.soft) key.shader |= kSoftShader;
+    const VkPipelineLayout layout = setup.soft ? draw_soft_layout_ : draw_layout_;
     if (gpu_steps_.on) (key.shader & 1u ? drawn_keeping_ : drawn_discarding_) += count / 3u;
     const VkPipeline pipeline = pipeline_for(key);
     const VkSampler sampler = sampler_for(setup.sampler);
     const bool same_texture = bound_.valid && bound_.view == setup.texture && bound_.sampler == sampler;
     const VkDescriptorSet set = same_texture ? bound_.set : descriptor_for(setup.texture, sampler);
     if (vertices.data == nullptr || pipeline == VK_NULL_HANDLE || set == VK_NULL_HANDLE) return;
-    begin_pass(rt);
+    const VkDescriptorSet depth = setup.soft ? descriptor_for(rt.depth.view, samplers_[2 | 4]) : VkDescriptorSet{};
+    if (setup.soft && depth == VK_NULL_HANDLE) return;
+    begin_pass(rt, setup.soft);
     VkCommandBuffer cmd = frames_[static_cast<std::size_t>(current_frame_)].main;
     Bound &b = bound_;
     const bool all = !b.valid;
@@ -3595,6 +3685,7 @@ void VulkanBackend::draw_vertices(const Setup &setup, Target &rt, const Slice &v
     if (all) { // the target's size: the same for the whole pass
         const VkViewport viewport{0.0f, 0.0f, static_cast<float>(rt.color.width), static_cast<float>(rt.color.height), 0.0f, 1.0f};
         api_.vkCmdSetViewport(cmd, 0, 1, &viewport);
+        if (setup.soft) api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &depth, 0, nullptr);
     }
     VkRect2D scissor = setup.scissor;
     scissor.extent.width = std::min<std::uint32_t>(scissor.extent.width, rt.color.width - std::min<std::uint32_t>(rt.color.width, scissor.offset.x));
@@ -3608,12 +3699,12 @@ void VulkanBackend::draw_vertices(const Setup &setup, Target &rt, const Slice &v
         std::memcpy(b.blend_constant, setup.blend_constant, sizeof b.blend_constant);
     }
     if (all || std::memcmp(&b.constants, &setup.constants, sizeof(DrawConstants)) != 0) {
-        api_.vkCmdPushConstants(cmd, draw_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+        api_.vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                 sizeof(DrawConstants), &setup.constants);
         b.constants = setup.constants;
     }
     if (all || b.set != set) {
-        api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_layout_, 0, 1, &set, 0, nullptr);
+        api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
         b.set = set;
         b.view = setup.texture;
         b.sampler = sampler;
@@ -6621,13 +6712,17 @@ bool VulkanBackend::render_between(float t) {
         auto *out = reinterpret_cast<GpuVertex *>(slice.data);
         for (std::size_t i = 0; i < now.size(); ++i) {
             GpuVertex *to = out + ranges_[i].first;
+            float over = lens_fade(now[i].setup, now[i].vertices);
             if (!made_again(now[i])) {
                 if (ranges_[i].count != 0) std::memcpy(to, staging_.data() + ranges_[i].staged, ranges_[i].count * sizeof(GpuVertex));
+                if (over > 0.0f) fade_at_lens(std::span<const GpuVertex>(staging_.data() + ranges_[i].staged, ranges_[i].count), to, over);
                 continue;
             }
             for (std::size_t k = replay_.first_chunk[i]; k < replay_.chunks.size() && replay_.chunks[k].batch == i; ++k) {
                 const std::span<const GpuVertex> placed = replay_.placed(k);
                 if (!placed.empty()) std::memcpy(to, placed.data(), placed.size_bytes());
+                if (now[i].vertices.empty()) over = lens_fade(now[i].setup, placed); // the flip cut all of it away
+                if (over > 0.0f) fade_at_lens(placed, to, over);
                 to += placed.size();
             }
         }
@@ -6744,9 +6839,12 @@ bool VulkanBackend::render_between(float t) {
                 checked = 2u;
                 if (shadows_on && shadow_->effect(shadow_batch(now[i].setup), vertices)) checked |= 1u;
             }
-            if ((checked & 1u) != 0u && now[i].setup.pipeline.depth_write != 0) {
+            const bool blended = now[i].setup.pipeline.blend != 0;
+            if (blended || ((checked & 1u) != 0u && now[i].setup.pipeline.depth_write != 0)) {
                 effect_setup_ = now[i].setup;
-                effect_setup_.pipeline.depth_write = 0;
+                if ((checked & 1u) != 0u) effect_setup_.pipeline.depth_write = 0;
+                effect_setup_.target = &scratch_;
+                soften(effect_setup_, vertices);
                 draw_vertices(effect_setup_, scratch_, part, static_cast<std::uint32_t>(ranges_[i].count));
             } else {
                 draw_vertices(now[i].setup, scratch_, part, static_cast<std::uint32_t>(ranges_[i].count));

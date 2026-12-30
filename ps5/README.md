@@ -48,10 +48,11 @@ too little memory: `JOBS=2 toolchain/make-app.sh`.
    - a USB drive: the app finds the image there and offers to copy it to the console.
 
    A texture pack (optional) goes in the same places, as a folder or a ZIP file: the app finds it and asks whether to use it.
-   Without one the app offers to sharpen the disc's own textures, once, on the console itself (with the network PBRify; about 6 minutes and 0.4 GB).
-   It can be stopped and goes on at the next start. The result is made from your disc and stays on your console: do not share it.
+   Without one the app offers to sharpen the disc's own textures, once, on the console itself (with the network PBRify; about 2 minutes and 0.4 GB).
+   It can be done while you play, and stopped at any time: what is done is kept. The result is made from your disc and stays on your console: do not share it.
 3. **Start it** from the home screen (it shows up after the loader's next scan; if not, start the loader again). The first
-   start checks the disc and translates the game, about 12 seconds on our PS5, with a screen that says what it does. Later starts go straight into the game.
+   start checks the disc and translates the game, about 12 seconds on our PS5, with a screen that says what it does, in the console's language
+   (English, German, French, Spanish, Italian, Portuguese, Dutch, Polish or Russian; English for any other). Later starts go straight into the game.
 
 If something is missing or wrong with the image, the screen says what, and goes on by itself once it is there.
 With both discs on the console it asks which one to play; hold L1 at the start to choose again.
@@ -90,14 +91,14 @@ yourself.
 |---|---|
 | your disc image | an `.iso` with any name, in `/data/mhforever/games/` or anywhere sensible on the console or a drive; the app finds it, and offers to copy it from a USB drive |
 | `/data/mhforever/games/<DISC_ID>/` | what the app makes from it (`executable.elf`, `mhfu-<DISC_ID>.code`, and `starts.txt` while a start has not proven good), and an image it copied from USB; for a development build without recompiled code also `mhfu-<DISC_ID>.so` |
-| `/data/mhforever/games/<DISC_ID>/sharpened-1.zip` | the disc's own textures, sharpened on the console, if you chose that (`.part` while it is being made); delete it to have it made again |
+| `/data/mhforever/games/<DISC_ID>/sharpened-2.zip` | the disc's own textures, sharpened on the console, if you chose that (`.part` while it is being made); delete it to have it made again |
 | `/data/mhforever/setup.txt` | the disc image and texture pack used last, and which icon the tile has; delete it to have the app look for everything again |
 | `/data/mhforever/original-icon.png`, `original-icon.txt` | the icon made from your texture pack, and what it was made from; made again when the pack changes |
 | `/data/mhforever/disc.txt` | only with both discs there: the one to start, `US` or `EU`. The app asks once and writes it; hold L1 at the start to choose again |
 | `/data/mhforever/memstick/` | the saves of the player who starts the game |
 | `/data/mhforever/users/user-<id>/memstick/` | the saves of every other PS5 user who joins |
 | `/data/mhforever/game_controls.txt` | what you changed in the in-game menu (bindings, volumes, picture, camera, ...), read at every start; delete it for the defaults |
-| `/data/mhforever/textures/<disc>/` | optional texture pack for that release (e.g. `textures/ULUS10391/` with its `textures.ini`, as in PPSSPP). A pack elsewhere is found too, as a folder or as a ZIP file (without a password; it need not be unpacked), and the app asks whether to use it; the menu's Texture pack section turns it off and on, and chooses between it and the textures sharpened from the disc when both are there |
+| `/data/mhforever/textures/<disc>/` | optional texture pack for that release (e.g. `textures/ULUS10391/` with its `textures.ini`, as in PPSSPP). A pack elsewhere is found too, as a folder or as a ZIP file (without a password; it need not be unpacked), and the app asks whether to use it; the menu's Texture pack section turns it off and on, and chooses between it and the textures sharpened from the disc; when those are not made yet, it offers to make them while you play or at the next start |
 | `/data/mhforever/args.txt` | extra arguments, one per line (`--scale 8`, `--fps 60`, `--software`, ...); they come after the menu's settings and win |
 | `/data/mhforever/log_host.txt` | optional: an IPv4 address the game also sends its log to over UDP (port 9930); `ps5/tools/ps5run.py` writes it |
 | `/data/mhforever/game.log` | the last run's log (the one before: `game.log.1`) |

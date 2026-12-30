@@ -50,8 +50,9 @@ public:
     [[nodiscard]] virtual int minutes() const = 0;
     [[nodiscard]] virtual std::uint64_t bytes() const = 0;
     // On the work's thread, with the step sharpen. Called again after it was stopped it goes on where it was.
+    // `rest`: empty at full speed; while the game plays, says after each short piece of work how many times as long to do nothing (UpscaleNet::pace).
     [[nodiscard]] virtual SetupError make(const std::filesystem::path &image, const std::filesystem::path &executable, const std::filesystem::path &folder,
-                                          const psp::setup::Control &control) = 0;
+                                          const psp::setup::Control &control, const std::function<float()> &rest) = 0;
 };
 
 struct SetupDrives {
@@ -84,7 +85,11 @@ struct ReadyGame {
     bool original_icon{};           // the player wants the game's original icon on the tile, not the app's own; it comes from `textures`
     std::filesystem::path textures; // a folder or a ZIP file; empty: without a pack
     // Both kinds, when both are there, for the game's menu to choose from: the disc's own sharpened ones and a pack of the player's.
+    // `sharp` is empty only where they cannot be made; `sharp_made`: its file is there.
     std::filesystem::path sharp, pack;
+    bool sharp_use{true}; // made while it plays (`sharp_behind`): used at once when they are done; false: only there to choose
+    bool sharp_made{};
+    bool sharp_behind{};            // it is being made while the game plays, and was not finished the last time
     bool textures_asked{};          // the player chose `textures` just now: it counts more than what the menu was left at
     bool textures_gone{};           // the chosen pack is not there now (its drive is not connected)
     psp::setup::SetupErrorCode textures_problem = psp::setup::SetupErrorCode::none; // why the player's pack is not used
@@ -92,6 +97,11 @@ struct ReadyGame {
 
 // The disc a text names, by its number or its region ("ules-01213", "EU"); empty for none of `discs`.
 [[nodiscard]] std::string named_disc(std::string_view text, const std::vector<std::string> &discs);
+
+// What the game's menu decided about sharpening the disc's textures, for the next start: made before the game, made while it plays (gone on
+// with at every start until it is done), or neither. `pack`: the player's own, which then needs no question.
+enum class SharpWish { none, before, behind };
+bool remember_sharp_wish(const std::filesystem::path &data, const std::string &disc, const std::filesystem::path &pack, SharpWish wish);
 
 class SetupFlow {
 public:
@@ -132,6 +142,7 @@ private:
     // Only with a texture pack that has the original icon: at the first setup, with a pack just chosen, and when asked to choose again.
     // Never asked: the app's own ("icon" in setup.txt: "original" or "own").
     [[nodiscard]] Outcome choose_icon(SetupModel &model, const psp::setup::Findings &found, bool choose, const std::string &disc);
+    void make_behind(const std::string &disc, const std::vector<psp::setup::PackHit> &packs);
     [[nodiscard]] Outcome copy_from_usb(SetupModel &model, Chosen &chosen);
     [[nodiscard]] Outcome set_up(SetupModel &model, SetupArtBox &art, const Chosen &chosen);
     [[nodiscard]] Outcome tell(SetupModel &model, const SetupError &error, const std::filesystem::path &file);
@@ -147,6 +158,7 @@ private:
     SetupDrives drives_;
     std::set<std::filesystem::path> declined_, bad_; // of this run: not to be copied, and not the disc's
     bool asked_disc_{}, asked_pack_{}, asked_icon_{};
+    bool sharpened_{};     // just now
     bool sharpen_named_{}; // it is one of the steps on the screen already
     SetupErrorCode sharp_problem_ = SetupErrorCode::none; // why the disc's own textures were not sharpened
     std::string last_seen_;

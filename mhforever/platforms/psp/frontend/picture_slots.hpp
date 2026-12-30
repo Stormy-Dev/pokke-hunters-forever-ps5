@@ -25,15 +25,24 @@ struct PictureCount {
     double waited_ms{}, longest_ms{};        // from its publishing until it was first taken
     std::uint32_t turning{}, turning_again{}, turning_left_out{}; // of these, while a test turned the view (MHF_LOOK)
 
-    void take(std::uint64_t next, double ms, bool turns = false) {
-        if (next == 0) return; // nothing published yet
+    // How many of the display's pictures each of the last three stayed (a game at half the display's rate: two each).
+    std::uint32_t stays{};
+    std::array<std::uint32_t, 3> stayed{};
+
+    // Whether a picture came late: the one before it stayed longer than the last three did.
+    bool take(std::uint64_t next, double ms, bool turns = false) {
+        if (next == 0) return false; // nothing published yet
         ++taken;
         turning += turns ? 1u : 0u;
         if (next == serial) {
             ++again;
             turning_again += turns ? 1u : 0u;
-            return;
+            ++stays;
+            return false;
         }
+        const bool late = serial != 0 && stayed[0] != 0 && stays > std::max({stayed[0], stayed[1], stayed[2]});
+        if (serial != 0) stayed = {stayed[1], stayed[2], stays};
+        stays = 1;
         if (serial != 0 && next > serial) {
             const auto missed = static_cast<std::uint32_t>(next - serial - 1u);
             left_out += missed;
@@ -42,9 +51,10 @@ struct PictureCount {
         serial = next;
         waited_ms += ms;
         longest_ms = std::max(longest_ms, ms);
+        return late;
     }
     [[nodiscard]] std::uint32_t different() const { return taken - again; }
-    void restart() { const std::uint64_t last = serial; *this = PictureCount{}; serial = last; } // counts anew, the last one stays known
+    void restart() { const PictureCount old = *this; *this = PictureCount{}; serial = old.serial, stays = old.stays, stayed = old.stayed; } // counts anew, the last one stays known
 };
 
 // Which of the published pictures the compositor takes.

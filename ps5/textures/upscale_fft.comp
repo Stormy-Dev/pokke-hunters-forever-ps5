@@ -1,0 +1,109 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The network's filter of 17x17 texels by way of the frequencies, where it is one multiplication each: a tenth of the work. Squares of
+// 32x32 texels, of which the 16x16 in the middle come out right. Channels go in pairs, as the two parts of a complex number.
+// make_spv.sh makes upscale_fft_spv.inc of it.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint kStep = 7; // 7 there, 8 the multiplication, 9 back
+layout(constant_id = 3) const uint kEdge = 1;
+layout(set = 0, binding = 0, std430) buffer Features { f16vec4 f[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Weights { uvec4 w[]; };
+layout(push_constant) uniform Push { // as in upscale.comp
+    uvec2 size;
+    uint pictures, after;
+    uint in_at, out_at, also_at; // also_at: the frequencies, [frequency][square][slice]
+    uint weights_at, bias_at, totals_at;
+} p;
+shared vec4 square[1024];
+vec4 a[32]; // two complex numbers each
+
+const float kSmaller = 256.0; // what the frequencies are kept divided by: with 32 a few bright pictures ran over what 16 bits hold
+const float kTurn = 6.283185307179586 / 32.0;
+void transform(float way) { // of a, its order reversed by bits
+    [[unroll]] for (uint s = 0; s < 5; ++s) {
+        const uint half_ = 1u << s;
+        [[unroll]] for (uint j = 0; j < 16; ++j) {
+            const uint inside = j & (half_ - 1), low = (j - inside) * 2 + inside, high = low + half_;
+            const float angle = kTurn * float(inside * (16u >> s));
+            const float c = cos(angle), d = way * sin(angle);
+            const vec4 v = a[high], t = vec4(v.x * c - v.y * d, v.y * c + v.x * d, v.z * c - v.w * d, v.w * c + v.z * d);
+            a[high] = a[low] - t;
+            a[low] += t;
+        }
+    }
+}
+uint reversed(uint i) { return (i & 1u) << 4 | (i & 2u) << 2 | (i & 4u) | (i & 8u) >> 2 | (i & 16u) >> 4; }
+
+uint place(uint start, uint slice, uint picture, ivec2 at) {
+    const uint row = p.size.x + 2 * kEdge, plane = row * (p.size.y + 2 * kEdge);
+    return start + (slice * p.pictures + picture) * plane + uint(at.y + int(kEdge)) * row + uint(at.x + int(kEdge));
+}
+bool within(ivec2 at) { return all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(p.size))); }
+
+void main() {
+    const uvec2 squares = (p.size + 15) / 16;
+    const uint tiles = squares.x * squares.y * p.pictures, own = gl_LocalInvocationID.x;
+    if (kStep == 8) {
+        const uint tile = gl_GlobalInvocationID.x, here = gl_WorkGroupID.y, there = (32 - here / 32) % 32 * 32 + (32 - here % 32) % 32;
+        if (here > there || tile >= tiles) return; // the two that belong together at once
+        f16vec4 x[4], y[4];
+        [[unroll]] for (uint s = 0; s < 4; ++s) {
+            x[s] = f[p.also_at + (here * tiles + tile) * 4 + s];
+            y[s] = f[p.also_at + (there * tiles + tile) * 4 + s];
+        }
+        [[unroll]] for (uint turn = 0; turn < 2; ++turn) {
+            const uint from = p.weights_at + (turn == 0 ? here : there) * 32;
+            [[unroll]] for (uint o = 0; o < 4; ++o) {
+                f16vec4 sum = f16vec4(0);
+                [[unroll]] for (uint half_ = 0; half_ < 2; ++half_) {
+                    f16vec2 part = f16vec2(0);
+                    [[unroll]] for (uint i = 0; i < 4; ++i) {
+                        const uvec4 both = w[from + (o * 2 + half_) * 4 + i];
+                        const f16vec4 z = turn == 0 ? x[i] : y[i], n = turn == 0 ? y[i] : x[i];
+                        const f16vec2 a0 = unpackFloat2x16(both.x), b0 = unpackFloat2x16(both.y), a1 = unpackFloat2x16(both.z), b1 = unpackFloat2x16(both.w);
+                        part += a0 * z.x + f16vec2(-a0.y, a0.x) * z.y + b0 * n.x + f16vec2(b0.y, -b0.x) * n.y; // the other one mirrored
+                        part += a1 * z.z + f16vec2(-a1.y, a1.x) * z.w + b1 * n.z + f16vec2(b1.y, -b1.x) * n.w;
+                    }
+                    if (half_ == 0) sum.xy = part;
+                    else sum.zw = part;
+                }
+                f[p.also_at + ((turn == 0 ? here : there) * tiles + tile) * 4 + o] = sum;
+            }
+            if (here == there) return;
+        }
+        return;
+    }
+    const uint slice = gl_WorkGroupID.x, tile = gl_WorkGroupID.y + gl_WorkGroupID.z * 32768;
+    if (tile >= tiles) return;
+    const uint picture = tile / (squares.x * squares.y), inside = tile % (squares.x * squares.y);
+    const ivec2 corner = ivec2(inside % squares.x, inside / squares.x) * 16 - 8;
+    if (kStep == 7) {
+        [[unroll]] for (uint x = 0; x < 32; ++x) {
+            const ivec2 at = corner + ivec2(x, own);
+            a[reversed(x)] = within(at) ? vec4(f[place(p.in_at, slice, picture, at)]) / kSmaller : vec4(0);
+        }
+        transform(-1.0);
+        [[unroll]] for (uint u = 0; u < 32; ++u) square[own * 32 + u] = a[u];
+        barrier();
+        [[unroll]] for (uint y = 0; y < 32; ++y) a[reversed(y)] = square[y * 32 + own];
+        transform(-1.0);
+        [[unroll]] for (uint v = 0; v < 32; ++v) f[p.also_at + ((v * 32 + own) * tiles + tile) * 4 + slice] = f16vec4(a[v]);
+    } else {
+        [[unroll]] for (uint u = 0; u < 32; ++u) a[reversed(u)] = vec4(f[p.also_at + ((own * 32 + u) * tiles + tile) * 4 + slice]) * (kSmaller / 1024.0);
+        transform(1.0);
+        [[unroll]] for (uint x = 0; x < 32; ++x) square[own * 32 + x] = a[x];
+        barrier();
+        if (own < 8 || own >= 24) return;
+        [[unroll]] for (uint v = 0; v < 32; ++v) a[reversed(v)] = square[v * 32 + own];
+        transform(1.0);
+        const uvec4 both = w[p.bias_at + slice / 2];
+        const vec4 bias = (slice & 1u) == 0 ? vec4(unpackHalf2x16(both.x), unpackHalf2x16(both.y)) : vec4(unpackHalf2x16(both.z), unpackHalf2x16(both.w));
+        [[unroll]] for (uint y = 8; y < 24; ++y) {
+            const ivec2 at = corner + ivec2(own, y);
+            if (within(at)) f[place(p.out_at, slice, picture, at)] = f16vec4(a[y] + bias);
+        }
+    }
+}

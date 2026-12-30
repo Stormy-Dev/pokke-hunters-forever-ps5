@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "texture_making.hpp"
 
 #include "dialog_overlay.hpp"
 #include "hall_chat.hpp"
@@ -708,7 +709,8 @@ void update_dialogs(Session &impl, Runtime &rt) {
 enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFps, kFullscreen, kTextureFilter, kSmaa, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kAmbientOcclusion, kFire, kWidescreen,
-    kMeasureFramePacing, kCopyFramePacing, kCopyFramePacingCsv, kTouchEdit, kGuideBack, kChatWrite, kFpsCounter, kGraphicsPreset, kScreenDisplay
+    kMeasureFramePacing, kCopyFramePacing, kCopyFramePacingCsv, kTouchEdit, kGuideBack, kChatWrite, kFpsCounter, kGraphicsPreset, kScreenDisplay,
+    kTexturesNow, kTexturesNextStart, kTexturesNotNow, kTexturesStop
 };
 constexpr int kGuideBase = 5000; // the Guide section's page buttons: kGuideBase + an index into Session::guide
 constexpr int kGameOptionBase = 3000; // the game's options: kGameOptionBase + an index into Session::game_options
@@ -1143,6 +1145,13 @@ overlay::MenuTab settings_tab(const char *name, const std::string &game, const s
 
 // ---- the graphics presets (Frontend::offer_graphics_presets)
 
+// The packs there are to choose from: the first may still have to be made.
+bool first_pack(const LiveSettings &live) {
+    const textures::Making *m = textures::making();
+    return m != nullptr ? m->state == textures::Making::State::done : !live.texture_pack_folder.empty();
+}
+bool any_pack(const LiveSettings &live) { return first_pack(live) || !live.other_texture_pack_folder.empty(); }
+
 int shadow_darkness(const Session &impl) { return static_cast<int>(impl.live.shadow_strength * 100.0f + 0.5f); }
 
 // Whether the settings are what `p` says. What this game or renderer does not offer, or what shows nothing now (the shadows'
@@ -1159,7 +1168,7 @@ bool is_preset(const Session &impl, const Frontend::GraphicsPreset &p) {
                           shadow_darkness(impl) != p.shadow_darkness)) return false;
         if (p.shadows && live.ambient_occlusion_available && live.ambient_occlusion != p.ambient_occlusion) return false;
     }
-    if (!live.texture_pack_folder.empty()) {
+    if (any_pack(live)) {
         if (live.texture_pack != p.texture_pack) return false;
         if (p.texture_pack && (!live.texture_pack_mipmaps || live.texture_pack_anisotropy != 16)) return false;
     }
@@ -1202,7 +1211,8 @@ void apply_preset(Session &impl, const Frontend::GraphicsPreset &p) {
             live.ambient_occlusion = p.ambient_occlusion;
         }
     }
-    live.texture_pack = p.texture_pack;
+    live.texture_pack = p.texture_pack && any_pack(live);
+    if (live.texture_pack && !first_pack(live)) live.other_texture_pack = true;
     if (p.texture_pack) {
         live.texture_pack_mipmaps = true;
         live.texture_pack_anisotropy = 16;
@@ -1273,7 +1283,9 @@ overlay::MenuView menu_main(const Session &impl, std::vector<overlay::MenuTab> *
     if (!impl.graphics_presets.empty()) video.push_back(preset_row(impl));
     const int recommended = impl.graphics_presets.empty() ? 4 : impl.graphics_presets.front().scale;
     overlay::MenuItem scale = menu_item(Kind::Choice, kScale, "Internal resolution", impl.render_scale - 1);
-    for (int n = 1; n <= kMaxScale; ++n) scale.options.push_back(std::to_string(n) + "\xC3\x97");
+    // Split screen: no more than the player's part of the window shows; four times ten times the PSP's size is more than the memory holds.
+    const int most = impl.live.views > 1 && impl.live.view_scale > 0 ? std::clamp(std::max<int>(impl.live.view_scale, impl.render_scale), 1, kMaxScale) : kMaxScale;
+    for (int n = 1; n <= most; ++n) scale.options.push_back(std::to_string(n) + "\xC3\x97");
     scale.detail = std::to_string(480 * impl.render_scale) + " \xC3\x97 " + std::to_string(272 * impl.render_scale) + (impl.render_scale == recommended ? " (recommended)" : "");
     video.push_back(scale);
     overlay::MenuItem fps = menu_item(Kind::Choice, kFps, "Frame rate");
@@ -1355,17 +1367,38 @@ overlay::MenuView menu_main(const Session &impl, std::vector<overlay::MenuTab> *
         video.push_back(display);
     }
 
-    if (!impl.live.other_texture_pack_folder.empty()) {
-        overlay::MenuItem which = menu_item(Kind::Choice, kTexturePack, "HD textures", !impl.live.texture_pack ? 0 : impl.live.other_texture_pack ? 2 : 1);
-        which.options = {"Off", impl.live.texture_pack_names[0], impl.live.texture_pack_names[1]};
-        which.detail = "Which textures replace the game's. Changes at once.";
+    const textures::Making *making = textures::making();
+    if (making != nullptr || !impl.live.other_texture_pack_folder.empty()) {
+        using State = textures::Making::State;
+        const bool first = first_pack(impl.live), other = !impl.live.other_texture_pack_folder.empty();
+        const State state = making != nullptr ? making->state.load() : State::done;
+        const int used = impl.live.other_texture_pack ? 2 : 1;
+        overlay::MenuItem which = menu_item(Kind::Choice, kTexturePack, "HD textures", !impl.live.texture_pack || (used == 1 ? !first : !other) ? 0 : used);
+        which.options = {"Off", impl.live.texture_pack_names[0] + (first ? "" : state == State::running ? " (being made)" : " (not made yet)")};
+        if (other) which.options.push_back(impl.live.texture_pack_names[1]);
+        which.detail = first ? "Which textures replace the game's. Changes at once."
+                       : state == State::running ? (making->use_when_done ? "The new ones turn on by themselves once they are made." : "The new ones are here to choose once they are made.")
+                                                 : "Choose " + impl.live.texture_pack_names[0] + " to have them made on this console, once.";
         pack.push_back(which);
+        if (state == State::running) {
+            const int left = making->minutes_left;
+            pack.push_back(menu_item(Kind::Info, 0, impl.live.texture_pack_names[0] + ": " + std::to_string(making->percent) + " % made" +
+                                                        (left > 0 ? ", about " + std::to_string(left) + (left == 1 ? " minute left" : " minutes left") : "")));
+            overlay::MenuItem stop = menu_item(Kind::Button, kTexturesStop, "Making them");
+            stop.text = "Pause";
+            stop.detail = "What is made is kept. You can go on at any time.";
+            pack.push_back(stop);
+        } else if (state == State::next_start) {
+            pack.push_back(menu_item(Kind::Info, 0, impl.live.texture_pack_names[0] + ": made at the next start of the game."));
+        } else if (state == State::failed) {
+            pack.push_back(menu_item(Kind::Info, 0, impl.live.texture_pack_names[0] + ": could not be made. Is there enough free space?"));
+        }
     } else if (!impl.live.texture_pack_folder.empty()) {
         overlay::MenuItem on = menu_item(Kind::Toggle, kTexturePack, "HD textures", impl.live.texture_pack ? 1 : 0);
         on.detail = "Replaces the game's textures with the selected pack.";
         pack.push_back(on);
     }
-    if (!impl.live.texture_pack_folder.empty() && impl.live.texture_pack) { // its filtering, shown only while it is on
+    if (any_pack(impl.live) && impl.live.texture_pack) { // its filtering, shown only while it is on
         overlay::MenuItem mips = menu_item(Kind::Toggle, kPackMipmaps, "Mipmaps", impl.live.texture_pack_mipmaps ? 1 : 0);
         mips.detail = "Smooths distant textures and reduces shimmering.";
         pack.push_back(mips);
@@ -1460,6 +1493,22 @@ overlay::MenuView menu_confirm_quit(const Session &impl) {
     return v;
 }
 
+// The textures chosen are not there yet: when are they to be made?
+overlay::MenuView menu_ask_textures(const Session &impl) {
+    using Kind = overlay::MenuItem::Kind;
+    const textures::Making &m = *textures::making();
+    overlay::MenuView v;
+    menu_heading(v, impl);
+    overlay::MenuItem now = menu_item(Kind::Button, kTexturesNow, "Now, while you play");
+    now.detail = "Takes about " + std::to_string(m.minutes_behind) + " minutes in the background. They turn on by themselves.";
+    overlay::MenuItem later = menu_item(Kind::Button, kTexturesNextStart, "At the next start");
+    later.detail = "Takes about " + std::to_string(m.minutes_before) + " minutes before the game starts.";
+    // Named as the tab it comes from: the menu goes back there.
+    v.tabs = {overlay::MenuTab{"Texture pack", {now, later, menu_item(Kind::Button, kTexturesNotNow, "Not now")},
+                               "When shall the console sharpen the textures of your disc? It does so once."}};
+    return v;
+}
+
 // When the launcher asked for it, writes what the player chose in the menu (bindings, volumes, room) where it will find
 // it: the choice then survives the session (the launcher folds the file into its settings).
 void save_controls(const Session &impl) {
@@ -1477,7 +1526,7 @@ void save_controls(const Session &impl) {
             out << "option.scale=" << impl.chosen_scale << "\noption.fps=" << impl.target_fps << "\n";
             out << "option.texturePack=" << (impl.live.texture_pack ? "true" : "false") << "\n";
         }
-        if (!impl.live.other_texture_pack_folder.empty()) {
+        if (!impl.live.other_texture_pack_folder.empty() || textures::making() != nullptr) {
             if (impl.graphics_presets.empty()) out << "option.texturePack=" << (impl.live.texture_pack ? "true" : "false") << "\n";
             out << "option.texturePackUsed=" << impl.live.texture_pack_names[impl.live.other_texture_pack ? 1 : 0] << "\n";
         }
@@ -1540,6 +1589,7 @@ void show_main(Session &impl) { impl.menu.set(menu_main(impl)); }
 // Builds the view shown again (its hints follow the keyboard or the controller).
 void refresh_menu(Session &impl) {
     if (impl.menu_confirming_quit) impl.menu.set(menu_confirm_quit(impl));
+    else if (impl.menu_asking_textures) impl.menu.set(menu_ask_textures(impl));
     else impl.menu.set(menu_main(impl));
 }
 
@@ -1760,7 +1810,7 @@ void start_frame_pacing(Session &impl) {
         impl.capture_settings += impl.live.shadow ? quality[std::clamp(impl.live.shadow_quality.load(), 0, 2)] : "off";
         if (impl.live.shadow && impl.live.shadow_whole_map) impl.capture_settings += " (whole map)";
     }
-    if (!impl.live.texture_pack_folder.empty()) impl.capture_settings += impl.live.texture_pack ? ", pack on" : ", pack off";
+    if (any_pack(impl.live)) impl.capture_settings += impl.live.texture_pack ? ", pack on" : ", pack off";
     impl.capture_settings += ", filter ";
     impl.capture_settings += texture_filter_name(impl.live.texture_filter.load());
     impl.capture_settings += impl.live.smaa ? ", SMAA on" : ", SMAA off";
@@ -1783,8 +1833,8 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
             set_code_typing(impl, false);
             return true;
         }
-        if (impl.menu_confirming_quit) {
-            impl.menu_confirming_quit = false;
+        if (impl.menu_confirming_quit || impl.menu_asking_textures) {
+            impl.menu_confirming_quit = impl.menu_asking_textures = false;
             show_main(impl);
             return true;
         }
@@ -1838,6 +1888,18 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
         case kQuit:
             impl.menu_confirming_quit = true;
             impl.menu.set(menu_confirm_quit(impl));
+            return true;
+        case kTexturesNow:
+        case kTexturesNextStart:
+        case kTexturesNotNow:
+        case kTexturesStop:
+            impl.menu_asking_textures = false;
+            if (textures::Making *m = textures::making(); m != nullptr && m->state != textures::Making::State::done) {
+                if (e.id == kTexturesNow) m->start();
+                if (e.id == kTexturesNextStart) m->at_next_start();
+                if (e.id == kTexturesStop) m->stop();
+            }
+            refresh_menu(impl);
             return true;
         case kQuitNo:
             impl.menu_confirming_quit = false;
@@ -1952,9 +2014,14 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
             save_controls(impl);
             break;
         case kTexturePack:
-            if (!impl.live.other_texture_pack_folder.empty() && e.value != 0) impl.live.other_texture_pack = e.value == 2; // off keeps which it was
+            if (e.value == 1 && !first_pack(impl.live)) { // it has to be made first; the choice stays as it was
+                if (const textures::Making *m = textures::making(); m != nullptr) impl.menu_asking_textures = m->state != textures::Making::State::running;
+                refresh_menu(impl);
+                break;
+            }
+            if (e.value != 0) impl.live.other_texture_pack = e.value == 2; // off keeps which it was
             impl.live.texture_pack = e.value != 0;
-            if (!impl.graphics_presets.empty() || !impl.live.other_texture_pack_folder.empty()) save_controls(impl);
+            if (!impl.graphics_presets.empty() || !impl.live.other_texture_pack_folder.empty() || textures::making() != nullptr) save_controls(impl);
             refresh_menu(impl); // its mipmaps and anisotropic filtering show with it
             break;
         case kPackMipmaps:
@@ -2032,7 +2099,7 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
         case kScale:
             impl.render_scale = e.value + 1;
             impl.live.scale = impl.render_scale; // the drawing thread applies it at the next picture
-            if (!impl.graphics_presets.empty()) {
+            if (!impl.graphics_presets.empty() && impl.live.views <= 1) { // split screen's is not kept: the whole window has another
                 impl.chosen_scale = impl.render_scale;
                 impl.live.scale_most = impl.render_scale;
                 save_controls(impl);
@@ -2139,7 +2206,7 @@ void open_menu(Session &impl, Runtime &rt) {
     }
     if (impl.font_directory.empty()) impl.font_directory = rt.options().font_directory;
     if (!impl.dialog_thread.joinable() && impl.gpu_state == 1) impl.dialog_thread = std::thread([&impl] { impl.dialog_worker(); });
-    impl.menu_confirming_quit = false;
+    impl.menu_confirming_quit = impl.menu_asking_textures = false;
     if (!std::exchange(impl.action_menu_set, true)) {
         impl.action_menu.set(impl.io.has_action_inputs() ? impl.game_id : std::string(), impl.action_bindings);
     }
@@ -2628,7 +2695,35 @@ host::ActionOutput play_actions(Session &impl, Runtime &rt) {
 // the session's start): "open", "close", "<row's label>=<value>" (a Choice's index, a switch's 0 or 1, a slider's
 // number), or "sweep[=<seconds each>]": every row of the Video section through all of its values and back to what it was.
 // "sweepall[=<seconds each>]" does so in every section but the online ones, which would talk to a server.
-// The changes go the way a key press goes; nothing is saved to the player's settings. MHF_MENU_PLAYER=<n>: only player n's.
+// The changes go the way a key press goes; nothing is saved to the player's settings (MHF_MENU_SAVES=1: it is). MHF_MENU_PLAYER=<n>: only player n's.
+// Textures made while the game runs: the menu says how far they are, and once they are there every player gets them.
+void poll_textures(Session &impl) {
+    const textures::Making *m = textures::making();
+    if (m == nullptr) return;
+    const auto state = m->state.load(std::memory_order_acquire);
+    if (state != textures::Making::State::done) impl.textures_awaited = true;
+    const int shown = static_cast<int>(state) * 100000 + m->minutes_left * 200 + m->percent;
+    if (shown == impl.textures_shown) return;
+    const bool first_look = impl.textures_shown < 0;
+    impl.textures_shown = shown;
+    if (state == textures::Making::State::done && impl.textures_awaited) {
+        impl.textures_awaited = false;
+        impl.menu_asking_textures = false;
+        const bool use = m->use_when_done;
+        if (use) {
+            impl.live.other_texture_pack = false;
+            impl.live.texture_pack = true;
+            save_controls(impl);
+        }
+        Session::Notice notice;
+        notice.title = impl.live.texture_pack_names[0] + " textures are ready";
+        notice.detail = use ? "They are on now. Change it in the menu's Texture pack tab." : "Choose them in the menu's Texture pack tab.";
+        const std::lock_guard lock(impl.dialog_mutex);
+        impl.notice_queue.push_back(std::move(notice));
+    }
+    if (impl.menu_open && !first_look) refresh_menu(impl);
+}
+
 class MenuScript {
 public:
     explicit MenuScript(const std::string &tag) {
@@ -2642,7 +2737,7 @@ public:
     }
     [[nodiscard]] bool on() const { return !steps_.empty(); }
     void poll(Session &impl, Runtime &rt) {
-        impl.controls_file.clear(); // the player's settings stay as they are
+        if (static const bool saves = std::getenv("MHF_MENU_SAVES") != nullptr; !saves) impl.controls_file.clear(); // the player's settings stay as they are
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count();
         if (at_ >= steps_.size() || now < steps_[at_].at) return;
         const Step step = steps_[at_++];
@@ -2672,11 +2767,11 @@ private:
         return out;
     }
     static void change(Session &impl, Runtime &rt, const std::string &label, int value) {
-        for (const overlay::MenuTab &tab : sections(impl)) {
+        for (const overlay::MenuTab &tab : impl.menu_asking_textures ? menu_ask_textures(impl).tabs : sections(impl)) {
             for (const overlay::MenuItem &item : tab.items) {
                 if (item.label != label) continue;
                 overlay::Menu::Event e;
-                e.kind = overlay::Menu::Event::Kind::Changed;
+                e.kind = item.kind == overlay::MenuItem::Kind::Button ? overlay::Menu::Event::Kind::Activated : overlay::Menu::Event::Kind::Changed;
                 e.id = item.id;
                 e.value = value;
                 menu_handle(impl, rt, e);
@@ -2789,6 +2884,7 @@ void Session::attach(Runtime &rt, std::function<void()> extra) {
                 impl->live.view_aspect.store(view, std::memory_order_relaxed);
                 impl->live.wide_aspect.store(aspect, std::memory_order_relaxed);
             }
+            poll_textures(*impl);
             if (menu_script->on()) menu_script->poll(*impl, *console);
             const host::ActionOutput acted = play_actions(*impl, *console);
             const host::GamepadState pad = impl->io.input();

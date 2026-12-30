@@ -54,7 +54,7 @@ static void disc(const char *iso, const char *exe) {
     job.image = iso;
     job.executable = exe;
     job.max_texels = 2 * 290 * 290;
-    job.limit = 500;
+    job.limit = 500; // the menus' pictures first
     int runs = 0;
     std::atomic<bool> stop{false};
     job.upscale = [&](std::span<const std::uint8_t> rgb, std::uint32_t w, std::uint32_t h, std::uint32_t pictures, std::vector<std::uint8_t> &out) {
@@ -83,6 +83,9 @@ static void disc(const char *iso, const char *exe) {
     stop = false;
     const int first = runs;
     CHECK(!make_sharp_pack(job, control) && runs - first < all && !fs::exists(part));
+    fs::rename(job.file, part); // a whole pack of an older version: nothing is made twice, and it is whole again
+    const int second = runs;
+    CHECK(!make_sharp_pack(job, control) && runs == second && !fs::exists(part));
 
     std::vector<DiscTexture> textures;
     CHECK(read_disc_textures(iso, exe, textures, [](auto, auto) { return true; }) && textures.size() > 6000);
@@ -91,7 +94,7 @@ static void disc(const char *iso, const char *exe) {
         const auto pack = mhf::psp::textures::Pack::open(folder / name, "ULUS10391", error);
         CHECK(pack != nullptr);
         if (pack == nullptr) return;
-        int found = 0, same = 0;
+        int found = 0, same = 0, smaller = 0;
         double worst = 0;
         for (const DiscTexture &t : textures) {
             mhf::psp::textures::Key key{std::stoull(t.names[0].substr(0, 16), nullptr, 16), static_cast<std::uint32_t>(std::stoul(t.names[0].substr(16), nullptr, 16))};
@@ -100,8 +103,9 @@ static void disc(const char *iso, const char *exe) {
             if (match.entry == nullptr) continue;
             CHECK(worth_sharpening(t));
             ++found;
+            smaller += t.width != t.field_width ? 1 : 0;
             mhf::psp::textures::Image image;
-            if (!mhf::psp::textures::decode_image(pack->path_of(match.entry->image()), image, error) || image.width != t.width * 4) continue;
+            if (!mhf::psp::textures::decode_image(pack->path_of(match.entry->image()), image, error) || image.width != t.field_width * 4 || image.height != t.field_height * 4) continue;
             const auto pixels = t.pixels();
             std::size_t good = 0;
             double off = 0;
@@ -117,7 +121,7 @@ static void disc(const char *iso, const char *exe) {
         }
         std::printf("%s: %d textures, %d of them the disc's (alpha exact, colours off by %.1f of 255 at most on average), %.1f KB each\n", name, found, same, worst,
                     static_cast<double>(fs::file_size(folder / name)) / 1000 / std::max(1, found));
-        CHECK(found >= 500 && same == found);
+        CHECK(found >= 500 && same == found && smaller > 0);
     }
     fs::remove_all(folder);
 }

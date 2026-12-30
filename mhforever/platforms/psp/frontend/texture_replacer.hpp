@@ -49,6 +49,8 @@ public:
     Replacer(const std::string &pack_folder, const std::string &game_id, const std::string &builtin_folder, const std::string &other_folder = {});
 
     // The player's pack that is used: the first, or the other one after use_other(true).
+    // The first may still be made while the game runs (texture_making.hpp): opened once it is there.
+    void open_when_made();
     [[nodiscard]] const Pack *pack() const noexcept { return other_used_ ? other_.get() : pack_.get(); }
     // Whether the pack changed: then the renderer drops what it made of the old one. A pack that is not there is not chosen.
     bool use_other(bool other) noexcept {
@@ -78,6 +80,7 @@ public:
 private:
     std::unique_ptr<Pack> pack_;    // the player's texture pack, when one was given and could be opened
     std::unique_ptr<Pack> other_;   // the second one
+    std::string made_later_, game_id_; // the first one's file while it is not there yet; else empty
     bool other_used_ = false;
     std::unique_ptr<Pack> builtin_; // the textures MHForever ships
     std::unique_ptr<Loader> loader_;

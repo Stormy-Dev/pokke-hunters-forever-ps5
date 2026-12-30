@@ -511,6 +511,7 @@ private:
     std::vector<std::uint8_t> assigned_;
     // Writes at most six vertices a triangle (one clipped into a quad) to `out`; returns how many. `fixed` tells
     // whether every draw of those triangles kept its transform (Draw::kFixed): then they are the same at every moment.
+    [[nodiscard]] RawTriangle fade(const RawTriangle &tri, std::size_t ordinal) const;
     std::size_t place_batch(std::size_t batch, const BatchView &entry, std::size_t from, std::size_t to, ScreenVertex *out,
                             bool &fixed) const;
 
@@ -539,6 +540,7 @@ private:
     void group_draws();
     std::vector<Matrix> transforms_; // per group: world point to clip space at the picture's moment
     // The triangles of the previous flip in drawing order; per batch of this flip, the order of its first triangle.
+    std::vector<std::uint8_t> fades_; // per draw of the shown flip: 1 when its colours differ from its partner's (fade)
     std::vector<const RawTriangle *> old_tris_;
     std::vector<const RawTriangle *> new_tris_; // the shown flip's 3D triangles in the same order as new_first counts
     std::vector<std::size_t> batch_ordinal_;

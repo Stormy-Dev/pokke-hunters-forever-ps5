@@ -454,6 +454,21 @@ void Replay::prepare(const std::vector<BatchView> &now, const std::vector<BatchV
     in_shares(tasks_, group_draw_.size(), 256, [&](std::size_t first, std::size_t last) {
         for (std::size_t k = first; k < last; ++k) prepare_draw(group_draw_[k]);
     });
+    // What fades (dust, smoke, a flash) goes from one flip's colours to the next as evenly as it moves, or it would step at every flip.
+    // Small draws that are not skinned only: scenery keeps its colours, and is most of the triangles.
+    constexpr std::size_t kFading = 128;
+    fades_.assign(newer.size(), 0);
+    for (const std::uint32_t n : needed) {
+        const std::int32_t o = n < older_of.size() ? older_of[n] : -1;
+        if (o < 0 || static_cast<std::size_t>(o) >= older.size() || newer[n].skinned) continue;
+        const std::size_t oi = static_cast<std::size_t>(o), count = new_count[n];
+        if (count == 0 || count > kFading || count != old_count[oi] || new_first[n] + count > new_tris_.size() || old_first[oi] + count > old_tris_.size()) continue;
+        for (std::size_t k = 0; k < count && fades_[n] == 0; ++k) {
+            for (int i = 0; i < 3; ++i) {
+                if (std::memcmp(new_tris_[new_first[n] + k]->v[i].color, old_tris_[old_first[oi] + k]->v[i].color, 4) != 0) fades_[n] = 1;
+            }
+        }
+    }
     static const bool judder = std::getenv("MHF_JUDDER_LOG") != nullptr;
     if (judder) measure_judder();
 }
@@ -879,6 +894,21 @@ void Replay::prepare_draw(std::uint32_t n) {
 constexpr std::size_t kLook = sizeof(RawVertex) - offsetof(RawVertex, u);
 static_assert(kLook == sizeof(ScreenVertex) - offsetof(ScreenVertex, u) && offsetof(RawVertex, fog) - offsetof(RawVertex, u) == offsetof(ScreenVertex, fog) - offsetof(ScreenVertex, u));
 
+// A triangle of a draw that fades (fades_), the `ordinal`th of the flip's, with its colours at this moment.
+RawTriangle Replay::fade(const RawTriangle &tri, std::size_t ordinal) const {
+    RawTriangle out = tri;
+    const std::size_t index = ordinal - new_first[tri.draw], o = static_cast<std::size_t>(older_of[tri.draw]);
+    if (index >= old_count[o]) return out;
+    const RawTriangle &was = *old_tris_[old_first[o] + index];
+    for (int i = 0; i < 3; ++i) {
+        for (int c = 0; c < 4; ++c) {
+            const float then = was.v[i].color[c], now = tri.v[i].color[c];
+            out.v[i].color[c] = to_byte(then + (now - then) * t_);
+        }
+    }
+    return out;
+}
+
 std::size_t Replay::place_batch(std::size_t batch, const BatchView &entry, std::size_t from, std::size_t to,
                                 ScreenVertex *out, bool &fixed) const {
     struct Clip {
@@ -912,7 +942,9 @@ std::size_t Replay::place_batch(std::size_t batch, const BatchView &entry, std::
     const DeformTriangle *const deform = deform_points_.data();
     const gpu::GuardBand band = guard_band;
     for (std::size_t k = from; k < to; ++k) {
-        const RawTriangle &tri = raw[k];
+        RawTriangle faded;
+        const RawTriangle &tri = raw[k].draw < fades_.size() && fades_[raw[k].draw] != 0 ? (faded = fade(raw[k], batch_ordinal_[batch] + k), faded) : raw[k];
+        if (&tri == &faded) fixed = false; // it changes from picture to picture, even where nothing moves
         if (tri.draw != current) {
             if (tri.draw >= group_of_.size() || tri.draw >= viewports_now.size()) continue;
             current = tri.draw;

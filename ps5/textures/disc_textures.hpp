@@ -13,18 +13,19 @@ namespace mhf::ps5 {
 
 struct DiscTexture {
     std::uint32_t width{}, height{};
+    std::uint32_t field_width{}, field_height{}; // the texture the game has it in, powers of two: the picture is its upper left part
     bool eight_bits{};                  // else four to a texel
     std::vector<std::uint8_t> texels;   // indices, as the game has them (in blocks of 16 bytes by 8 rows)
     std::vector<std::uint32_t> palette; // RGBA8888
     std::vector<std::string> names;     // the pack's keys, 24 hex digits each, for any address
     std::uint32_t file{};               // of DATA.BIN
-    bool alone{};                       // see worth_sharpening()
+    bool alone{};                       // from a file that is nothing but textures: menus, the display, maps. Its sides do not go on at the other end.
     bool follows{};                     // its key takes in what lies behind the palette
 
     [[nodiscard]] std::vector<std::uint32_t> pixels() const; // RGBA8888, row by row
 };
 
-// The game's world, people, monsters and things. A file that is nothing but textures (`alone`) has writing and the display's pictures: they stay as they are.
+// Not what is only a few texels wide.
 [[nodiscard]] bool worth_sharpening(const DiscTexture &texture);
 
 // False when the image cannot be read, has no such file, or `go_on` says no (done, total: files).

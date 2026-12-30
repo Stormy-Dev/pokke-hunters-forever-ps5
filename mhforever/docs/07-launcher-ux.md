@@ -306,7 +306,9 @@ OpenGL renderer draws it with the picture; it is hidden while the in-game menu i
   In split screen a preset never draws more than the player's part of the window shows.
 - Two texture packs (`--other-texture-pack` with `--texture-pack-names <first> <second>`, for the program that starts the game):
   **HD textures** is then a choice of Off and the two, which changes at once; the controls file keeps the last one drawn
-  (`option.texturePackUsed=<name>`, `--use-other-texture-pack` for the second).
+  (`option.texturePackUsed=<name>`, `--use-other-texture-pack` for the second). A program that can make the first one itself
+  (`platforms/psp/frontend/texture_making.hpp`) has the menu ask when: now, while the game plays, with how far it is on the tab,
+  or at the next start.
 - Joining a friend's room (Online): a click in the field (or Enter on it) and the keyboard types the code (Enter joins,
   Esc stops); with a controller A pops up a small keyboard under the field, the 32 characters a room code can hold plus
   Delete and Join (B closes it; the keyboard types meanwhile too). Paste takes the code from the clipboard.

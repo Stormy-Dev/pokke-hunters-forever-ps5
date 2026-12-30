@@ -110,7 +110,7 @@ struct Sharp final : SharpTextures {
     fs::path file(const fs::path &folder) const override { return folder / "sharpened.zip"; }
     int minutes() const override { return 7; }
     std::uint64_t bytes() const override { return 1'000'000'000; }
-    SetupError make(const fs::path &image, const fs::path &executable, const fs::path &folder, const Control &control) override {
+    SetupError make(const fs::path &image, const fs::path &executable, const fs::path &folder, const Control &control, const std::function<float()> &) override {
         ++made;
         CHECK(fs::exists(image) && fs::exists(executable) && fs::exists(folder / "code"));
         control.tell(SetupStep::sharpen, 1, 3);
@@ -443,16 +443,20 @@ void sharpened_textures() {
     Sharp sharp;
     w.options.sharp = &sharp;
     const fs::path made = w.data / "games/ULUS10391/sharpened.zip";
-    const auto first = [](SetupModel &m, const SetupView &v) { if (is(v, SetupText::textures_look)) m.press(SetupButton::confirm); };
+    const auto first = [](SetupModel &m, const SetupView &v) {
+        if (is(v, SetupText::textures_look)) m.press(SetupButton::confirm);
+        if (is(v, SetupText::make_when)) { CHECK(v.options.size() == 2 && v.selected == 0); m.press(SetupButton::confirm); } // now
+    };
     write(w.data / "games/a.iso", disc("ULUS10391"));
     sharp.waits = true;
     auto game = w.run([&](SetupModel &m, const SetupView &v) { // "Play now"
         first(m, v);
         if (is(v, SetupText::sharpen)) { CHECK(v.step == "Step 5 of 5" && v.note == setup_text(SetupText::sharpen_note, SetupLanguage::english)); m.press(SetupButton::cancel); }
-        if (is(v, SetupText::stop_sharpen)) { CHECK(v.options.size() == 3); m.press(SetupButton::down), m.press(SetupButton::confirm); }
+        if (is(v, SetupText::stop_sharpen)) { CHECK(v.options.size() == 3 && v.selected == 0); m.press(SetupButton::confirm); }
     });
     CHECK(game && game->textures.empty() && !game->textures_gone && game->textures_problem == SetupErrorCode::none && sharp.made == 1 && w.saw(SetupText::textures_look));
-    CHECK(!w.quick()); // there is something left to do
+    CHECK(game && game->sharp_behind && game->sharp_use && w.quick() && w.quick()->sharp_behind); // the rest is made meanwhile
+    CHECK(remember_sharp_wish(w.data, "ULUS10391", {}, SharpWish::before) && !w.quick()); // the game's menu: at the next start
     game = w.run([&](SetupModel &m, const SetupView &v) { // closed in the middle: the game stays set up
         if (is(v, SetupText::sharpen)) { CHECK(v.step.empty()); m.press(SetupButton::cancel); }
         if (is(v, SetupText::stop_sharpen)) m.press(SetupButton::up), m.press(SetupButton::confirm);
@@ -464,27 +468,89 @@ void sharpened_textures() {
     CHECK(game && game->textures.empty() && game->textures_problem == SetupErrorCode::no_space && !w.quick()); // the next start tries again
     sharp.error = SetupErrorCode::none;
     game = w.run();
-    CHECK(game && game->sharp.empty() && game->pack.empty()); // only one kind
+    CHECK(game && game->sharp == made && game->sharp_made && game->pack.empty() && game->textures_asked); // only one kind, just made
     CHECK(game && game->textures == made && w.quick() && w.quick()->textures == made && w.code.made == 1 && sharp.made == 4);
     pack(w.data / "textures/Mine"); // a pack of the player's own turns up: asked, and not told to take it
     CHECK(!w.quick());
     game = w.run([&](SetupModel &m, const SetupView &v) {
-        if (is(v, SetupText::textures_look)) { CHECK(v.options.size() == 3 && v.selected == 0 && v.options[1].title == "Mine"); m.press(SetupButton::down), m.press(SetupButton::confirm); }
+        if (is(v, SetupText::textures_look)) { CHECK(v.options.size() == 3 && v.selected == 1 && v.options[0].title == "Mine"); m.press(SetupButton::up), m.press(SetupButton::confirm); }
     });
     CHECK(game && game->textures == w.data / "textures/Mine" && sharp.made == 4);
     CHECK(game && game->sharp == made && game->pack == game->textures && game->textures_asked); // the game's menu has both
     auto later = w.quick();
     CHECK(later && later->sharp == made && later->pack == w.data / "textures/Mine" && !later->textures_asked);
     game = w.run([&](SetupModel &m, const SetupView &v) { // L1: the originals
-        if (is(v, SetupText::textures_look)) { CHECK(v.selected == 1); m.press(SetupButton::down), m.press(SetupButton::confirm); }
+        if (is(v, SetupText::textures_look)) { CHECK(v.selected == 0); m.press(SetupButton::down), m.press(SetupButton::down), m.press(SetupButton::confirm); }
     }, true);
-    CHECK(game && game->textures.empty() && game->sharp.empty() && game->pack.empty() && w.quick());
+    CHECK(game && game->textures.empty() && game->sharp_made && game->pack == w.data / "textures/Mine" && w.quick()); // the menu has both all the same
     game = w.run([&](SetupModel &m, const SetupView &v) { // and back: nothing is made twice
-        if (is(v, SetupText::textures_look)) { CHECK(v.selected == 2); m.press(SetupButton::down), m.press(SetupButton::confirm); }
+        if (is(v, SetupText::textures_look)) { CHECK(v.selected == 2); m.press(SetupButton::up), m.press(SetupButton::confirm); }
     }, true);
     CHECK(game && game->textures == made && sharp.made == 4);
     later = w.quick();
     CHECK(later && later->textures == made && later->sharp == made && later->pack == w.data / "textures/Mine");
+
+    // Everything stays open: the sharpened ones while the game plays, with a pack of the player's own or without.
+    for (const int which : {0, 1, 2, 3}) { // sharpened; own pack, the others as well; own pack alone; the originals, the others as well
+        World open;
+        Sharp idle;
+        open.options.sharp = &idle;
+        write(open.data / "games/a.iso", disc("ULUS10391"));
+        pack(open.data / "textures/Mine");
+        const fs::path own_pack = open.data / "textures/Mine";
+        int asked = 0;
+        game = open.run([&](SetupModel &m, const SetupView &v) {
+            if (is(v, SetupText::textures_look)) {
+                const int to = which == 0 ? 1 : which == 3 ? 2 : 0;
+                CHECK(v.selected == 0); // the player's own
+                for (int i = v.selected; i > to; --i) m.press(SetupButton::up);
+                for (int i = v.selected; i < to; ++i) m.press(SetupButton::down);
+                m.press(SetupButton::confirm);
+            }
+            if (is(v, which == 0 ? SetupText::make_when : SetupText::make_too)) {
+                ++asked;
+                CHECK(v.selected == 0);
+                if (which != 2) m.press(SetupButton::down);
+                m.press(SetupButton::confirm);
+            }
+        });
+        CHECK(asked == 1 && idle.made == 0); // the game did not wait
+        CHECK(game && game->textures == (which == 3 ? fs::path{} : own_pack) && game->pack == own_pack);
+        CHECK(game && game->sharp_behind == (which != 2) && game->sharp_use == (which == 0 || which == 2));
+        const auto next = open.quick(); // the same at the next start, without a question
+        CHECK(next && next->sharp_behind == (which != 2) && next->sharp_use == (which == 0 || which == 2) && next->textures == game->textures);
+    }
+
+    // Cross and nothing else: the pack of the player's own, else the sharpened ones, made before the game.
+    for (const bool has_pack : {true, false}) {
+        World cross;
+        Sharp made_now;
+        cross.options.sharp = &made_now;
+        write(cross.data / "games/a.iso", disc("ULUS10391"));
+        if (has_pack) pack(cross.data / "textures/Mine");
+        game = cross.run([](SetupModel &m, const SetupView &v) { if (!v.options.empty()) m.press(SetupButton::confirm); });
+        CHECK(game && cross.saw(SetupText::textures_look) && !game->sharp_behind && made_now.made == (has_pack ? 0 : 1));
+        CHECK(game && game->textures == cross.data / (has_pack ? "textures/Mine" : "games/ULUS10391/sharpened.zip"));
+    }
+
+    // What the game's menu decides, for the next start.
+    World menu;
+    menu.options.sharp = &sharp;
+    write(menu.data / "games/a.iso", disc("ULUS10391"));
+    const fs::path mine = menu.data / "textures/ULUS10391", there = menu.data / "games/ULUS10391/sharpened.zip";
+    pack(mine);
+    game = menu.run();
+    CHECK(game && game->textures == mine && game->pack == mine && game->sharp == there && !game->sharp_made && !game->sharp_behind);
+    CHECK(remember_sharp_wish(menu.data, "ULUS10391", mine, SharpWish::behind));
+    game = menu.quick();
+    CHECK(game && game->sharp_behind && game->textures == mine);
+    CHECK(remember_sharp_wish(menu.data, "ULUS10391", mine, SharpWish::before) && !menu.quick());
+    game = menu.run(); // made before the game, without a question
+    CHECK(game && game->textures == there && game->sharp_made && !game->sharp_behind && game->pack == mine && game->textures_asked && !menu.saw(SetupText::textures_look));
+    game = menu.quick();
+    CHECK(game && game->textures == there && !game->textures_asked);
+    CHECK(remember_sharp_wish(menu.data, "ULUS10391", mine, SharpWish::none) && menu.quick() && menu.quick()->textures == mine);
+    sharp.made = 4;
 
     World old; // set up before there was this: asked once. One in the app's own folder stays without a word
     write(old.data / "games/a.iso", disc("ULUS10391"));

@@ -1,0 +1,64 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A convolution on the matrix units of a PC's graphics processor (VK_KHR_cooperative_matrix): kM texels of a row by kM channels at a time.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+layout(local_size_x_id = 7, local_size_y = 1) in;
+layout(constant_id = 1) const uint kInputs = 64; // channels read
+layout(constant_id = 2) const int kReach = 1;
+layout(constant_id = 3) const uint kEdge = 8;
+layout(constant_id = 5) const uint kM = 16; // the matrices' size: 8 or 16
+layout(constant_id = 6) const uint kR = 4;  // rows of texels for one read of the weights
+layout(constant_id = 8) const uint kG = 1;  // groups of kM outputs for one read of the texels
+layout(set = 0, binding = 0, std430) buffer Features { f16vec4 f[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Weights { f16vec4 w[]; };
+layout(push_constant) uniform Push {
+    uvec2 size;
+    uint pictures, after, in_at, out_at, also_at, weights_at, bias_at, totals_at;
+} p;
+#define MAT(use) coopmat<float16_t, gl_ScopeSubgroup, kM, kM, use>
+shared f16vec4 done[kG * kR * kM * kM / 4];
+
+void main() {
+    const uint row = p.size.x + 2 * kEdge, plane = row * (p.size.y + 2 * kEdge), high = (p.size.y + kR - 1) / kR;
+    const uint picture = gl_WorkGroupID.y / high, y0 = gl_WorkGroupID.y % high * kR, x0 = gl_WorkGroupID.x * kM;
+    const uint first = (y0 + kEdge) * row + x0 + kEdge;              // the texel, in its plane
+    const uint side = 2 * kReach + 1;
+    MAT(gl_MatrixUseAccumulator) sum[kG * kR];
+    [[unroll]] for (uint r = 0; r < kG * kR; ++r) sum[r] = MAT(gl_MatrixUseAccumulator)(0.0hf);
+    for (uint t = 0; t < side * side; ++t) {
+        const uint from = first + (t / side) * row + t % side - kReach * row - kReach;
+        [[unroll]] for (uint i = 0; i < kInputs; i += kM) {
+            const uint start = p.in_at + ((i / 16 * p.pictures + picture) * plane + from) * 4 + i % 16 / 4;
+            MAT(gl_MatrixUseA) texels[kR];
+            [[unroll]] for (uint r = 0; r < kR; ++r) coopMatLoad(texels[r], f, start + r * row * 4, 4, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint g = 0; g < kG; ++g) {
+                const uint out_ = (gl_WorkGroupID.z * kG + g) * kM;
+                MAT(gl_MatrixUseB) by;
+                coopMatLoad(by, w, p.weights_at * 2 + ((out_ / 16 * side * side + t) * (kInputs / 16) * 64) + i * 4 + out_ % 16 / 4, 4, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint r = 0; r < kR; ++r) sum[g * kR + r] = coopMatMulAdd(texels[r], by, sum[g * kR + r]);
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < kG * kR; ++r) coopMatStore(sum[r], done, r * kM * kM / 4, kM / 4, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint n = gl_LocalInvocationIndex; n < kG * kR * kM * kM / 4; n += gl_WorkGroupSize.x) {
+        const uint slice = n % (kM / 4), x = n / (kM / 4) % kM, r = n / (kM * kM / 4) % kR;
+        const uint out_ = (gl_WorkGroupID.z * kG + n / (kR * kM * kM / 4)) * kM, group = out_ / 16, part = out_ % 16 / 4; // of 16 channels, and where in them
+        if (x0 + x >= p.size.x || y0 + r >= p.size.y) continue;
+        const uint at = ((group * p.pictures + picture) * plane + first + r * row + x) * 4 + part + slice;
+        f16vec4 v = done[n] + w[p.bias_at * 2 + group * 4 + part + slice];
+        if (p.after == 1u) {
+            const vec4 e = exp(min(vec4(v), 20.0)), q = e * (e + 2.0);
+            v *= f16vec4(q / (q + 2.0));
+        } else if (p.after == 2u) {
+            v = f16vec4(vec4(f[p.also_at + at]) / (1.0 + exp(-vec4(v))));
+        } else if (p.after == 3u) { // the input picture: a slice alone
+            v += f16vec4(f[p.also_at + picture * plane + first + r * row + x][(group * 16 + (part + slice) * 4) / 16]);
+        }
+        f[p.out_at + at] = v;
+    }
+}

@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -24,7 +25,13 @@ public:
     // Both sizes are at least 1; at most max_texels() texels in all. False when the graphics processor failed: then it stays unusable.
     [[nodiscard]] virtual bool run(std::span<const std::uint8_t> rgb, std::uint32_t width, std::uint32_t height, std::uint32_t pictures,
                                    std::vector<std::uint8_t> &out, std::string &error) = 0;
+    // At most this many texels in one run(); fewer while the game plays, where one run is one picture's piece.
     [[nodiscard]] virtual std::uint32_t max_texels() const = 0;
+    // While the game plays: each step of the network goes to the graphics processor alone, about a millisecond's work, and after it nothing
+    // for `rest` times as long, asked after each. The two share one queue: longer work would make the game's pictures late. Empty: at full speed.
+    virtual void pace(std::function<float()> rest) = 0;
+    // The longest step since the last call, in microseconds.
+    [[nodiscard]] virtual std::uint32_t longest() = 0;
     [[nodiscard]] virtual std::string device() const = 0;
 };
 

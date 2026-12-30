@@ -86,6 +86,9 @@ struct Session {
     int overlay_pixel_w{1920}, overlay_pixel_h{1088};    // the size the menu and the dialogs are shown at (dialog_mutex)
     std::atomic<bool> menu_open{false};
     bool menu_confirming_quit{};
+    bool menu_asking_textures{}; // when to make the textures that are not there yet (texture_making.hpp)
+    bool textures_awaited{};     // they were not there at the last look: once they are, they are used
+    int textures_shown = -1;     // how far the menu said they are
     std::unique_ptr<overlay::MenuRenderer> menu_layouter; // the mouse needs to know where everything is drawn
     bool menu_requested{};
     bool guide_down{};

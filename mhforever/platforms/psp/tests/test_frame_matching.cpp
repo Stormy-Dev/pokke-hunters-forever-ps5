@@ -389,5 +389,26 @@ int main() {
         for (std::size_t k = 0; k < 4u; ++k) MHF_CHECK(std::fabs(one[k] - other[k]) < 1e-3f);
     }
 
+    // Clouds of dust that go away from the eye one behind the other: each is next to where the one ahead of it just was, and still they
+    // keep apart. The numbers are a landing Teostra's.
+    {
+        const Matrix cam = camera(0, 0, 0);
+        const auto clouds = [&](std::initializer_list<float> away) {
+            std::vector<DrawSummary> out = frame(scene, cam, {});
+            for (const float z : away) out.push_back(draw(0x08B00000u, cam, at(50, 0, -z)));
+            mark_eligible(out, 0x88000u);
+            return out;
+        };
+        const std::size_t first = scene.props.size();
+        Matcher matcher;
+        const auto before = clouds({1089, 1078, 1044}), after = clouds({1096, 1085, 1051});
+        const Matching &m = matcher.match(before, after, {});
+        for (std::size_t k = 0; k < 3u; ++k) MHF_CHECK(m.newer_of[first + k] == static_cast<std::int32_t>(first + k));
+        // One that stands still keeps its partner, whatever goes and comes beside it.
+        Matcher other;
+        const auto then = clouds({500, 700}), now = clouds({700, 900});
+        MHF_CHECK(other.match(then, now, {}).newer_of[first + 1u] == static_cast<std::int32_t>(first));
+    }
+
     return mhf::test::finish("frame_matching");
 }
