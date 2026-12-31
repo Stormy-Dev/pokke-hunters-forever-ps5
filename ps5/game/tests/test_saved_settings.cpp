@@ -20,7 +20,7 @@ int failures = 0;
 // `file` with the mipmaps, the finer fires, the smooth music changes and the console's picture (widescreen, SMAA, shadows, draw distance) and the analog camera turned off where it does not say: their default (on) is checked on its own.
 std::string joined(const std::string &file) {
     std::istringstream in("option.packMipmaps=false\noption.fire=original\noption.smoothMusicChanges=false\n"
-                          "option.widescreen=false\noption.smaa=false\noption.projectedShadows=false\noption.shadowQuality=0\noption.villageDrawDistance=100\noption.analogCamera=false\n" + file);
+                          "option.widescreen=false\noption.smaa=false\noption.projectedShadows=false\noption.shadowQuality=0\noption.villageDrawDistance=100\noption.analogCamera=false\noption.rumble=0\noption.rumbleSteps=false\noption.lightBar=false\n" + file);
     std::string out;
     for (const std::string &a : mhf::ps5::saved_settings_args(in)) (out += a) += ' ';
     return out;
@@ -31,7 +31,7 @@ int main() {
     EXPECT(joined("").empty());
     std::istringstream nothing("");
     EXPECT((mhf::ps5::saved_settings_args(nothing) == std::vector<std::string>{"--widescreen", "--smaa", "--pack-mipmaps", "--projected-shadows", "--fire", "enhanced",
-                                                                                 "--shadow-quality", "2", "--village-draw-distance", "400", "--smooth-music-changes", "--analog-camera"})); // on unless turned off
+                                                                                 "--shadow-quality", "2", "--village-draw-distance", "400", "--smooth-music-changes", "--rumble", "2", "--light-bar", "1", "--analog-camera"})); // on unless turned off
     // What session.cpp save_controls writes (the keyboard left out on the console).
     const std::string file = "keymap=south=KeyK,east=KeyL\r\n"
                              "padmap=south=east,east=south\n"
@@ -41,13 +41,13 @@ int main() {
                              "option.packMipmaps=true\noption.anisotropy=4\n"
                              "option.projectedShadows=false\noption.wholeMapShadows=false\noption.shadowQuality=0\noption.shadowDarkness=70\noption.ambientOcclusion=false\noption.fire=enhanced\n"
                              "option.gatheringAssistance=false\noption.holdToGather=true\noption.analogCamera=true\n"
-                             "option.analogCameraTurnSpeed=100\noption.analogCameraTiltSpeed=0\n"
+                             "option.analogCameraTurnSpeed=100\noption.analogCameraTiltSpeed=0\noption.analogAimSpeed=150\n"
                              "room=ABC\nserver=example.invalid\n";
     const std::string args = joined(file);
     EXPECT(args == "--padmap south=east,east=south --music-volume 40 --sfx-volume 100 --horn-songs --horn-songs-place top-left "
                    "--adhoc-server example.invalid --adhoc-room ABC "
                    "--widescreen --texture-filter linear --pack-mipmaps --anisotropy 4 --no-whole-map-shadows --no-ambient-occlusion --fire enhanced --shadow-darkness 70 --hold-to-gather "
-                   "--analog-camera --analog-camera-tilt-speed 0 ");
+                   "--analog-camera --analog-camera-tilt-speed 0 --analog-aim-speed 150 ");
     if (failures != 0) std::fprintf(stderr, "got: %s\n", args.c_str());
     // Bad values are left out; the last line of a name counts.
     // The monster health and its numbers (games/mhfu/host/main.cpp, monsterHealth).
@@ -56,6 +56,8 @@ int main() {
     EXPECT(joined("option.smoothMusicChanges=true\n") == "--smooth-music-changes ");
     EXPECT(joined("option.smoothMusicChanges=no\n") == "--smooth-music-changes "); // only "false" turns it off
     EXPECT(joined("option.skipIntro=true\n") == "--skip-intro ");
+    EXPECT(joined("option.rumble=3\n") == "--rumble 3 ");
+    EXPECT(joined("option.lightBar=2\n") == "--light-bar 2 ");
     EXPECT(joined("option.skipIntro=false\n").empty());
     // The options that came with MHForever 0.21.0.
     EXPECT(joined("option.fpsCounter=true\noption.weaponTree=1\noption.loadouts=true\noption.fastTransitions=true\n"
@@ -82,7 +84,7 @@ int main() {
         std::istringstream old("option.widescreen=true\noption.smaa=false\noption.projectedShadows=true\noption.wholeMapShadows=true\n"
                                "option.shadowQuality=1\noption.shadowDarkness=100\noption.villageDrawDistance=250\noption.fire=enhanced\n");
         EXPECT((mhf::ps5::saved_settings_args(old) == std::vector<std::string>{"--widescreen", "--pack-mipmaps", "--projected-shadows", "--fire", "enhanced", "--shadow-quality", "1",
-                                                                                "--shadow-darkness", "100", "--village-draw-distance", "250", "--smooth-music-changes", "--analog-camera"}));
+                                                                                "--shadow-darkness", "100", "--village-draw-distance", "250", "--smooth-music-changes", "--rumble", "2", "--light-bar", "1", "--analog-camera"}));
     }
     // args.txt comes last and wins (the last one of an argument counts); the console's 120 only when nobody chose.
     const auto with = [](std::vector<std::string> args, const std::string &extra) {

@@ -323,6 +323,9 @@ void Replay::group_draws() {
     }
 }
 
+// The most triangles of a draw that fades (small ones: dust, smoke, a flash), and of all the flip before's fading out.
+constexpr std::size_t kFading = 128, kMostLeaving = 1024;
+
 // Interpolation v2, once a flip: per draw what its transform needs whatever the moment, and the shown picture's 3D
 // batches cut into shares of about the same number of triangles.
 void Replay::prepare(const std::vector<BatchView> &now, const std::vector<BatchView> &before) {
@@ -334,14 +337,23 @@ void Replay::prepare(const std::vector<BatchView> &now, const std::vector<BatchV
     old_tris_.clear();
     old_first.assign(older.size(), 0);
     old_count.assign(older.size(), 0);
-    for (const BatchView &e : before) {
+    old_batch_.assign(older.size(), -1);
+    for (std::size_t i = 0; i < before.size(); ++i) {
+        const BatchView &e = before[i];
         if (e.through) continue;
         for (const RawTriangle &tri : *e.raw) {
             if (tri.draw >= older.size()) continue;
-            if (old_count[tri.draw]++ == 0) old_first[tri.draw] = old_tris_.size();
+            if (old_count[tri.draw]++ == 0) {
+                old_first[tri.draw] = old_tris_.size();
+                old_batch_[tri.draw] = static_cast<std::int32_t>(i);
+            } else if (old_batch_[tri.draw] != static_cast<std::int32_t>(i)) {
+                old_batch_[tri.draw] = -1;
+            }
             old_tris_.push_back(&tri);
         }
     }
+    find_leaving(now, before);
+    std::size_t leaving = 0;
     // The shown flip's triangles in one pass: each draw's in drawing order, the draws its complete 3D batches need
     // (wanted_), and those batches cut into chunks.
     new_first.assign(newer.size(), 0);
@@ -350,6 +362,7 @@ void Replay::prepare(const std::vector<BatchView> &now, const std::vector<BatchV
     new_tris_.clear();
     draws.resize(newer.size()); // only the first draw of each group is read, and each is written whole below
     wanted_.assign(newer.size(), 0);
+    new_fades_.assign(newer.size(), 0);
     chunks.clear();
     first_chunk.assign(now.size(), 0);
     constexpr std::size_t kChunk = 768;
@@ -362,7 +375,10 @@ void Replay::prepare(const std::vector<BatchView> &now, const std::vector<BatchV
         const bool complete = e.raw_complete;
         for (const RawTriangle &tri : *e.raw) {
             if (tri.draw < newer.size()) {
-                if (new_count[tri.draw]++ == 0) new_first[tri.draw] = ordinal;
+                if (new_count[tri.draw]++ == 0) {
+                    new_first[tri.draw] = ordinal;
+                    new_fades_[tri.draw] = e.fade != BatchView::Fade::None ? 1 : 0;
+                }
                 if (complete) wanted_[tri.draw] = 1;
             }
             new_tris_.push_back(&tri);
@@ -370,6 +386,10 @@ void Replay::prepare(const std::vector<BatchView> &now, const std::vector<BatchV
         }
         if (!complete) continue;
         for (std::size_t from = 0; from < e.raw->size(); from += kChunk) chunks.push_back({i, from, std::min(e.raw->size(), from + kChunk)});
+        const std::size_t from = leaving < leaving_.size() ? leaving_[leaving].first : 0;
+        std::size_t to = from;
+        for (; leaving < leaving_.size() && leaving_[leaving].batch == i; ++leaving) to = leaving_[leaving].first + leaving_[leaving].count;
+        if (to != from) chunks.push_back({i, from, to, true});
     }
     chunk_out.resize(chunks.size());
     chunk_count.assign(chunks.size(), 0);
@@ -451,26 +471,244 @@ void Replay::prepare(const std::vector<BatchView> &now, const std::vector<BatchV
         deform_triangles += new_count[n];
     }
     if (deform_points_.size() < deform_triangles) deform_points_.resize(deform_triangles);
+    find_same_models();
     in_shares(tasks_, group_draw_.size(), 256, [&](std::size_t first, std::size_t last) {
         for (std::size_t k = first; k < last; ++k) prepare_draw(group_draw_[k]);
     });
     // What fades (dust, smoke, a flash) goes from one flip's colours to the next as evenly as it moves, or it would step at every flip.
-    // Small draws that are not skinned only: scenery keeps its colours, and is most of the triangles.
-    constexpr std::size_t kFading = 128;
-    fades_.assign(newer.size(), 0);
+    // Small draws, and figures of any size (skinned): their light is worked out once a flip, and would step on a wing that turns.
+    // Scenery keeps its colours, and is most of the triangles.
+    fades_.assign(newer.size(), kSteady);
     for (const std::uint32_t n : needed) {
         const std::int32_t o = n < older_of.size() ? older_of[n] : -1;
-        if (o < 0 || static_cast<std::size_t>(o) >= older.size() || newer[n].skinned) continue;
+        if (o < 0 || static_cast<std::size_t>(o) >= older.size()) continue;
+        const bool figure = newer[n].skinned;
+        if (figure && !lit_pairs) continue;
         const std::size_t oi = static_cast<std::size_t>(o), count = new_count[n];
-        if (count == 0 || count > kFading || count != old_count[oi] || new_first[n] + count > new_tris_.size() || old_first[oi] + count > old_tris_.size()) continue;
-        for (std::size_t k = 0; k < count && fades_[n] == 0; ++k) {
+        if (count == 0 || (count > kFading && !figure) || count != old_count[oi] || new_first[n] + count > new_tris_.size() || old_first[oi] + count > old_tris_.size()) continue;
+        for (std::size_t k = 0; k < count && fades_[n] == kSteady; ++k) {
             for (int i = 0; i < 3; ++i) {
-                if (std::memcmp(new_tris_[new_first[n] + k]->v[i].color, old_tris_[old_first[oi] + k]->v[i].color, 4) != 0) fades_[n] = 1;
+                const RawVertex &is = new_tris_[new_first[n] + k]->v[i], &was = old_tris_[old_first[oi] + k]->v[i];
+                if (std::memcmp(is.color, was.color, 4) != 0 || std::memcmp(is.spec, was.spec, 3) != 0) fades_[n] = kPairFades;
             }
         }
     }
     static const bool judder = std::getenv("MHF_JUDDER_LOG") != nullptr;
     if (judder) measure_judder();
+    soften_changes();
+    static const bool effects = std::getenv("MHF_EFFECT_LOG") != nullptr;
+    if (effects) log_changes(now);
+}
+
+// The flip before's effects that end with it, each given the last batch of the shown flip with the same state.
+void Replay::find_leaving(const std::vector<BatchView> &now, const std::vector<BatchView> &before) {
+    leaving_.clear();
+    leaving_tris_.clear();
+    fresh_.clear();
+    replaced_ = 0;
+    no_batch_ = over_limit_ = 0;
+    if (!soft_pairs || !camera_motion.valid || older_viewports_.size() < older.size()) return;
+    older_taken_.assign(older.size(), 0);
+    for (const std::int32_t o : older_of) {
+        if (o >= 0 && static_cast<std::size_t>(o) < older.size()) older_taken_[static_cast<std::size_t>(o)] = 1;
+    }
+    std::vector<std::uint8_t> &refused = refused_new_;
+    refused.assign(summaries_before.size(), 0);
+    for (const Matching::Refused &r : refused_) {
+        if (r.older < older.size()) older_taken_[r.older] = 2;
+        if (r.newer < refused.size()) refused[r.newer] = 1;
+    }
+    // How strong the game draws a triangle: the most of its corners' alpha, or colours.
+    const auto strength = [](const RawTriangle &tri, BatchView::Fade by) {
+        int most = 0;
+        for (const RawVertex &v : tri.v)
+            most = std::max(most, by == BatchView::Fade::Alpha ? int{v.color[3]} : std::max({int{v.color[0]}, int{v.color[1]}, int{v.color[2]}}));
+        return most;
+    };
+    constexpr int kFaint = 48;
+    for (std::size_t i = 0; i < now.size(); ++i) {
+        const BatchView &e = now[i];
+        if (e.fade == BatchView::Fade::None || e.through || !e.raw_complete) continue;
+        bool open = false; // the last of fresh_ is the draw of the triangles being read
+        std::uint32_t draw = 0xFFFFFFFFu;
+        for (const RawTriangle &tri : *e.raw) {
+            if (tri.draw != draw) {
+                draw = tri.draw;
+                open = draw < summaries_before.size() && summaries_before[draw].eligible && !summaries_before[draw].skinned &&
+                       (draw >= older_of.size() || older_of[draw] < 0) && refused[draw] == 0;
+                if (open) fresh_.push_back({draw, i, true});
+            }
+            if (open && strength(tri, e.fade) >= kFaint) fresh_.back().steady = false;
+        }
+    }
+    const Matrix camera = rigid_at(camera_motion, 1.0f);
+    const auto middle = [](const DrawSummary &d) {
+        std::array<float, 3> at{};
+        for (std::size_t k = 0; k < 3u && d.world_points != 0u; ++k) {
+            at[k] = d.view[12u + k];
+            for (std::size_t j = 0; j < 3u; ++j) at[k] += d.view[4u * j + k] * d.world_sum[j] / static_cast<float>(d.world_points);
+        }
+        return at;
+    };
+    const auto size_of = [](const DrawSummary &d) {
+        return std::max({d.world_high[0] - d.world_low[0], d.world_high[1] - d.world_low[1], d.world_high[2] - d.world_low[2]});
+    };
+    // Whether the shown flip drew this one anew, from other points: the nearest effect of its state and about its size.
+    const auto replaced = [&](const DrawSummary &d, const BatchView &was) {
+        if (d.world_points == 0u) return false;
+        const std::array<float, 3> p = middle(d);
+        const float size = size_of(d);
+        Fresh *best = nullptr;
+        float least = 0.0f;
+        for (Fresh &f : fresh_) {
+            const DrawSummary &n = summaries_before[f.draw];
+            if (now[f.batch].state != was.state || now[f.batch].fade != was.fade || n.world_points == 0u || new_replaces_[f.draw] != 0) continue;
+            const float other = size_of(n), larger = std::max(size, other);
+            if (larger > 1.5f * std::min(size, other)) continue;
+            const std::array<float, 3> q = middle(n);
+            float sum = 0.0f;
+            for (std::size_t k = 0; k < 3u; ++k) {
+                const float gap = q[k] - (camera[k] * p[0] + camera[4u + k] * p[1] + camera[8u + k] * p[2] + camera[12u + k]);
+                sum += gap * gap;
+            }
+            const float reach = cut_thresholds.flat_effect_share * larger;
+            if (sum > reach * reach || (best != nullptr && sum >= least)) continue;
+            best = &f;
+            least = sum;
+        }
+        if (best == nullptr) return false;
+        new_replaces_[best->draw] = 1;
+        best->steady = true;
+        return true;
+    };
+    new_replaces_.assign(summaries_before.size(), 0);
+    std::size_t triangles = 0;
+    for (std::size_t i = 0; i < older.size(); ++i) {
+        const DrawSummary &d = older[i];
+        if (older_taken_[i] != 0 || !d.eligible || d.skinned || old_count[i] == 0 || old_count[i] > kFading || old_batch_[i] < 0) continue;
+        const BatchView &was = before[static_cast<std::size_t>(old_batch_[i])];
+        if (was.fade == BatchView::Fade::None) continue;
+        if (replaced(d, was)) {
+            ++replaced_;
+            continue;
+        }
+        int strongest = 0;
+        for (std::size_t j = 0; j < old_count[i]; ++j) strongest = std::max(strongest, strength(*old_tris_[old_first[i] + j], was.fade));
+        if (strongest < kFaint) continue;
+        std::size_t batch = now.size();
+        while (batch-- > 0) {
+            const BatchView &e = now[batch];
+            if (e.fade == was.fade && e.state == was.state && !e.through && e.raw_complete && !e.raw->empty()) break;
+        }
+        if (batch >= now.size()) { // none
+            ++no_batch_;
+            continue;
+        }
+        if (triangles + old_count[i] > kMostLeaving) {
+            ++over_limit_;
+            continue;
+        }
+        triangles += old_count[i];
+        leaving_.push_back({batch, static_cast<std::uint32_t>(i), 0, old_count[i]});
+    }
+    std::ranges::stable_sort(leaving_, {}, &Leaving::batch);
+    for (std::size_t k = 0; k < leaving_.size(); ++k) {
+        Leaving &l = leaving_[k];
+        l.first = leaving_tris_.size();
+        for (std::size_t j = 0; j < l.count; ++j) {
+            leaving_tris_.push_back(*old_tris_[old_first[l.older] + j]);
+            leaving_tris_.back().draw = static_cast<std::uint32_t>(summaries_before.size() + k);
+        }
+    }
+}
+
+void Replay::soften_changes() {
+    softened_ = effects_change_ = false;
+    for (const std::uint32_t n : needed) {
+        if (new_fades_[n] != 0 && (fades_[n] != kSteady || draws[group_draw_[group_of_[n]]].kind != Draw::kFixed)) effects_change_ = true;
+    }
+    if (!soft_pairs || !camera_motion.valid) return;
+    for (const Fresh &f : fresh_) {
+        const std::uint32_t n = f.draw;
+        if (f.steady || new_count[n] == 0 || new_count[n] > kFading) continue;
+        if (draws[group_draw_[group_of_[n]]].kind != Draw::kFollow) continue;
+        fades_[n] = kFadesIn;
+        softened_ = effects_change_ = true;
+    }
+    if (leaving_.empty()) return;
+    // Each is a draw and a group of its own, after the shown flip's.
+    const std::size_t first = summaries_before.size(), count = first + leaving_.size();
+    draws.resize(count);
+    group_of_.resize(count);
+    fades_.resize(count, kFadesOut);
+    viewports_now.resize(count);
+    for (std::size_t k = 0; k < leaving_.size(); ++k) {
+        const DrawSummary &d = older[leaving_[k].older];
+        const std::size_t n = first + k;
+        Draw &out = draws[n];
+        out = Draw{};
+        out.fixed = multiply(d.projection, d.view);
+        Matrix inverse{};
+        if (affine_inverse(d.eye, inverse)) {
+            // As the older camera saw it, then moved with the camera.
+            out.kind = Draw::kFollow;
+            out.own = d.eye;
+            out.back = multiply(inverse, d.view);
+            out.projection_new = d.projection;
+        }
+        viewports_now[n] = older_viewports_[leaving_[k].older];
+        group_of_[n] = static_cast<std::uint32_t>(group_draw_.size());
+        group_draw_.push_back(static_cast<std::uint32_t>(n));
+    }
+    softened_ = effects_change_ = true;
+}
+
+// MHF_EFFECT_LOG=1: one line for each flip with effects that have no partner, by the number of its first picture between.
+// "followed" are pairs believed past max_flat_effect_motion; "new" and "ended" have no partner at all; "refused" are pairs given up, with how far the farthest had moved.
+void Replay::log_changes(const std::vector<BatchView> &now) const {
+    const auto size_of = [](const DrawSummary &d) {
+        float size = 0.0f;
+        for (std::size_t k = 0; k < 3u && d.world_points != 0u; ++k) size = std::max(size, d.world_high[k] - d.world_low[k]);
+        return size;
+    };
+    std::vector<std::uint8_t> old_refused(older.size(), 0), new_refused(summaries_before.size(), 0);
+    std::size_t refused = 0, fresh = 0, ended = 0, in = 0, big = 0, other = 0;
+    float moved = 0.0f, refused_size = 0.0f, fresh_size = 0.0f, ended_size = 0.0f;
+    for (const Matching::Refused &r : refused_) {
+        old_refused[r.older] = 1;
+        new_refused[r.newer] = 1;
+        if (new_fades_[r.newer] == 0) continue;
+        ++refused;
+        moved = std::max(moved, r.distance);
+        refused_size = std::max({refused_size, size_of(older[r.older]), size_of(summaries_before[r.newer])});
+    }
+    for (const std::uint32_t n : needed) {
+        const DrawSummary &d = summaries_before[n];
+        if (!d.eligible || d.skinned || new_count[n] == 0 || (n < older_of.size() && older_of[n] >= 0)) continue;
+        if (new_fades_[n] == 0) {
+            ++other;
+            continue;
+        }
+        if (fades_[n] == kFadesIn) ++in;
+        if (new_count[n] > kFading) ++big;
+        if (new_refused[n] != 0) continue;
+        ++fresh;
+        fresh_size = std::max(fresh_size, size_of(d));
+    }
+    for (std::size_t i = 0; i < older.size() && i < older_taken_.size(); ++i) {
+        if (older_taken_[i] != 0 || old_refused[i] != 0 || !older[i].eligible || older[i].skinned || old_count[i] == 0) continue;
+        ++ended;
+        ended_size = std::max(ended_size, size_of(older[i]));
+    }
+    if (refused + fresh + ended + other + followed_ + reordered_ == 0 && effect_turn_ < 10.0f) return;
+    std::size_t effects = 0;
+    for (const BatchView &e : now) effects += e.fade != BatchView::Fade::None ? 1u : 0u;
+    std::fprintf(stderr, "[effects %llu] followed %u (moved up to %.0f), turned up to %.0f deg, not in drawing order %u, new %zu (up to %.0f units), drawn anew %zu, refused %zu (up to %.0f units, moved %.0f), ended %zu (up to %.0f units), "
+                         "faded in %zu, out %zu (%zu triangles), too big %zu, no batch %zu, over the limit %zu, new and not an effect %zu, "
+                         "effect batches %zu\n",
+                 static_cast<unsigned long long>(flip_label), followed_, static_cast<double>(followed_motion_), static_cast<double>(effect_turn_), reordered_, fresh, static_cast<double>(fresh_size), replaced_, refused, static_cast<double>(refused_size),
+                 static_cast<double>(moved), ended, static_cast<double>(ended_size), in, leaving_.size(), leaving_tris_.size(), big, no_batch_,
+                 over_limit_, other, effects);
 }
 
 // MHF_JUDDER_LOG. For each group with a partner: up to six of its points where the flip before drew them (t 0), where
@@ -651,14 +889,10 @@ void Replay::find_suspects() {
     suspects_.clear();
 }
 
-// Whether a skinned draw of a mesh drawn more than once and its partner are the same model, point for point: no point
-// moves more than half the piece's size in one flip. Freedom draws a herd or a crowd from one mesh; a piece paired with the same piece of
-// another animal or villager would blend each point from one to the other (long thin triangles across the picture).
-// Such a draw is then not blended point by point: it moves as a whole.
-bool Replay::same_points(const Draw &d, std::size_t count) const {
-    if (d.old_first + count > old_tris_.size() || d.new_first + count > new_tris_.size()) return false;
-    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
-    float moved = 0.0f; // the largest move, squared
+// How far the draw's points moved in the model between the two flips, and the box they fill now.
+Replay::PointsMoved Replay::points_moved(const Draw &d, std::size_t count) const {
+    PointsMoved out;
+    if (d.old_first + count > old_tris_.size() || d.new_first + count > new_tris_.size()) return out;
     for (std::size_t k = 0; k < count; ++k) {
         const RawTriangle &now = *new_tris_[d.new_first + k], &then = *old_tris_[d.old_first + k];
         for (int i = 0; i < 3; ++i) {
@@ -667,16 +901,114 @@ bool Replay::same_points(const Draw &d, std::size_t count) const {
             for (int row = 0; row < 3; ++row) {
                 const float now_at = d.back[row] * a[0] + d.back[4 + row] * a[1] + d.back[8 + row] * a[2] + d.back[12 + row];
                 const float then_at = d.back_old[row] * b[0] + d.back_old[4 + row] * b[1] + d.back_old[8 + row] * b[2] + d.back_old[12 + row];
-                lo[row] = std::min(lo[row], now_at);
-                hi[row] = std::max(hi[row], now_at);
+                out.lo[row] = std::min(out.lo[row], now_at);
+                out.hi[row] = std::max(out.hi[row], now_at);
                 dist += (now_at - then_at) * (now_at - then_at);
             }
-            moved = std::max(moved, dist);
+            out.moved = std::max(out.moved, dist);
         }
     }
-    float size = 0.0f; // the model's size, squared (the diagonal of its box)
+    out.known = true;
+    return out;
+}
+
+void Replay::PointsMoved::add(const PointsMoved &other) noexcept {
+    for (int row = 0; row < 3; ++row) {
+        lo[row] = std::min(lo[row], other.lo[row]);
+        hi[row] = std::max(hi[row], other.hi[row]);
+    }
+    moved = std::max(moved, other.moved);
+    known = true;
+}
+
+// The same model, point for point: no point moves more than half the model's size (the diagonal of its box) in one flip.
+bool Replay::PointsMoved::same_model() const noexcept {
+    float size = 0.0f; // squared
     for (int row = 0; row < 3; ++row) size += (hi[row] - lo[row]) * (hi[row] - lo[row]);
-    return moved <= std::max(0.25f * size, 1.0f);
+    return known && moved <= std::max(0.25f * size, 1.0f);
+}
+
+bool Replay::shared_mesh(const DrawSummary &d) const {
+    return std::max(newer_key_draws_.count(d.key_hash), older_key_draws_.count(d.key_hash)) > 1u;
+}
+
+// Freedom draws a herd or a crowd from one mesh; a piece paired with the same piece of another animal or villager would
+// blend each point from one to the other (long thin triangles across the picture). So the instances of one mesh are
+// checked point for point (PointsMoved::same_model). The check is made on the whole animal, not on each draw: Freedom
+// Unite draws a Popo as some 520 strips of a few triangles, and a strip of a head that shakes moves by more than half
+// its own size in one flip (upstream, #329). An animal is a run of skinned draws with one world matrix and no mesh twice;
+// the pieces that came from the same animal as most of it are judged together, and a piece paired with another animal's
+// is judged alone, by its own size.
+void Replay::find_same_models() {
+    const std::vector<DrawSummary> &newer = summaries_before;
+    same_model_.assign(newer.size(), 0);
+    pieces_.clear();
+    bool unsure = false; // a piece assign_instances has not settled
+    for (const std::uint32_t n : group_draw_) {
+        const DrawSummary &d = newer[n];
+        const std::int32_t o = n < older_of.size() ? older_of[n] : -1;
+        if (!d.skinned || new_count[n] == 0 || o < 0 || static_cast<std::size_t>(o) >= older.size()) continue;
+        if (new_count[n] != old_count[static_cast<std::size_t>(o)] || !shared_mesh(d)) continue;
+        pieces_.push_back({n, static_cast<std::uint32_t>(o), {}});
+        unsure = unsure || assigned_[n] == 0;
+    }
+    if (!unsure) return;
+    in_shares(tasks_, pieces_.size(), 64, [&](std::size_t first, std::size_t last) {
+        for (std::size_t k = first; k < last; ++k) {
+            Piece &p = pieces_[k];
+            const DrawSummary &d = newer[p.now], &from = older[p.then];
+            Matrix eye_inverse{}, older_inverse{};
+            if (!affine_inverse(d.eye, eye_inverse) || !affine_inverse(from.eye, older_inverse)) continue;
+            Draw at{};
+            at.old_first = old_first[p.then];
+            at.new_first = new_first[p.now];
+            at.back = multiply(eye_inverse, d.view);
+            at.back_old = multiply(older_inverse, from.view);
+            p.moved = points_moved(at, new_count[p.now]);
+        }
+    });
+    const std::vector<DrawSummary> *flips[2] = {&newer, &older};
+    for (std::size_t f = 0; f < 2; ++f) {
+        const std::vector<DrawSummary> &all = *flips[f];
+        body_[f].assign(all.size(), 0);
+        std::unordered_map<std::uint64_t, std::uint32_t> last_body; // of each mesh
+        const DrawSummary *before = nullptr;
+        std::uint32_t body = 0;
+        for (std::size_t i = 0; i < all.size(); ++i) {
+            const DrawSummary &d = all[i];
+            if (!d.eligible || !d.skinned) {
+                before = nullptr;
+                continue;
+            }
+            const auto seen = last_body.find(d.key_hash);
+            if (before == nullptr || before->world != d.world || before->view != d.view ||
+                (seen != last_body.end() && seen->second == body))
+                ++body;
+            last_body[d.key_hash] = body;
+            body_[f][i] = body;
+            before = &d;
+        }
+    }
+    struct Animal {
+        PointsMoved moved;
+        std::uint32_t pieces = 0;
+    };
+    std::unordered_map<std::uint64_t, Animal> animals; // by the animal now and the one before
+    std::unordered_map<std::uint32_t, std::uint32_t> most; // for each animal now, the most pieces that came from one animal
+    const auto animal_of = [&](const Piece &p) { return (std::uint64_t{body_[0][p.now]} << 32u) | body_[1][p.then]; };
+    for (const Piece &p : pieces_) {
+        if (!p.moved.known) continue;
+        Animal &animal = animals[animal_of(p)];
+        animal.moved.add(p.moved);
+        std::uint32_t &pieces = most[body_[0][p.now]];
+        pieces = std::max(pieces, ++animal.pieces);
+    }
+    for (const Piece &p : pieces_) {
+        if (!p.moved.known) continue;
+        const Animal &animal = animals[animal_of(p)];
+        const bool whole = animal.pieces == most[body_[0][p.now]];
+        same_model_[p.now] = (whole ? animal.moved : p.moved).same_model() ? 1 : 0;
+    }
 }
 
 float Replay::largest_move(const Draw &d, std::size_t count, std::size_t older_index) const {
@@ -856,9 +1188,9 @@ void Replay::prepare_draw(std::uint32_t n) {
                 out.new_first = new_first[n];
                 out.back_old = multiply(older_inverse, from.view);
                 // A mesh drawn once in both flips has its partner for certain (the hunter's pieces); instances of one
-                // mesh (a herd) are checked point for point.
-                if (std::max(newer_key_draws_.count(d.key_hash), older_key_draws_.count(d.key_hash)) > 1u)
-                    out.deform = assigned_[n] != 0 || same_points(out, new_count[n]) ||
+                // mesh (a herd) are checked, animal by animal (find_same_models).
+                if (shared_mesh(d))
+                    out.deform = assigned_[n] != 0 || same_model_[n] != 0 ||
                                  nearest_instance(out, new_count[n], oi, d.key_hash);
                 skinned_[out.deform ? 3 : 2].fetch_add(1, std::memory_order_relaxed);
             }
@@ -895,8 +1227,20 @@ constexpr std::size_t kLook = sizeof(RawVertex) - offsetof(RawVertex, u);
 static_assert(kLook == sizeof(ScreenVertex) - offsetof(ScreenVertex, u) && offsetof(RawVertex, fog) - offsetof(RawVertex, u) == offsetof(ScreenVertex, fog) - offsetof(ScreenVertex, u));
 
 // A triangle of a draw that fades (fades_), the `ordinal`th of the flip's, with its colours at this moment.
-RawTriangle Replay::fade(const RawTriangle &tri, std::size_t ordinal) const {
+RawTriangle Replay::fade(const RawTriangle &tri, std::size_t ordinal, BatchView::Fade by) const {
     RawTriangle out = tri;
+    if (fades_[tri.draw] != kPairFades) {
+        const float much = fades_[tri.draw] == kFadesIn ? t_ : 1.0f - t_;
+        for (RawVertex &v : out.v) {
+            if (by == BatchView::Fade::Alpha) v.color[3] = to_byte(static_cast<float>(v.color[3]) * much);
+            if (by != BatchView::Fade::Colour) continue;
+            for (int c = 0; c < 3; ++c) {
+                v.color[c] = to_byte(static_cast<float>(v.color[c]) * much);
+                v.spec[c] = to_byte(static_cast<float>(v.spec[c]) * much);
+            }
+        }
+        return out;
+    }
     const std::size_t index = ordinal - new_first[tri.draw], o = static_cast<std::size_t>(older_of[tri.draw]);
     if (index >= old_count[o]) return out;
     const RawTriangle &was = *old_tris_[old_first[o] + index];
@@ -904,6 +1248,10 @@ RawTriangle Replay::fade(const RawTriangle &tri, std::size_t ordinal) const {
         for (int c = 0; c < 4; ++c) {
             const float then = was.v[i].color[c], now = tri.v[i].color[c];
             out.v[i].color[c] = to_byte(then + (now - then) * t_);
+        }
+        for (int c = 0; c < 3; ++c) {
+            const float then = was.v[i].spec[c], now = tri.v[i].spec[c];
+            out.v[i].spec[c] = to_byte(then + (now - then) * t_);
         }
     }
     return out;
@@ -943,7 +1291,7 @@ std::size_t Replay::place_batch(std::size_t batch, const BatchView &entry, std::
     const gpu::GuardBand band = guard_band;
     for (std::size_t k = from; k < to; ++k) {
         RawTriangle faded;
-        const RawTriangle &tri = raw[k].draw < fades_.size() && fades_[raw[k].draw] != 0 ? (faded = fade(raw[k], batch_ordinal_[batch] + k), faded) : raw[k];
+        const RawTriangle &tri = raw[k].draw < fades_.size() && fades_[raw[k].draw] != 0 ? (faded = fade(raw[k], batch_ordinal_[batch] + k, entry.fade), faded) : raw[k];
         if (&tri == &faded) fixed = false; // it changes from picture to picture, even where nothing moves
         if (tri.draw != current) {
             if (tri.draw >= group_of_.size() || tri.draw >= viewports_now.size()) continue;
@@ -1133,8 +1481,14 @@ Matrix Replay::place_at(float t) {
             // once a flip. (A fixed draw neither moves nor deforms: its transform does not depend on t.)
             if (chunk_fixed_[k] != 0) continue;
             const Chunk &c = chunks[k];
+            if (c.leaving && t >= 1.0f) { // gone
+                chunk_count[k] = 0;
+                continue;
+            }
             bool fixed = true;
-            chunk_count[k] = place_batch(c.batch, now_[c.batch], c.from, c.to, chunk_out[k].data(), fixed);
+            BatchView entry = now_[c.batch];
+            if (c.leaving) entry.raw = &leaving_tris_;
+            chunk_count[k] = place_batch(c.batch, entry, c.from, c.to, chunk_out[k].data(), fixed);
             chunk_fixed_[k] = fixed ? 1 : 0;
         }
     };
@@ -1239,6 +1593,7 @@ void Replay::match_begin(std::uint32_t shown) {
     // The lists change places rather than move, so that recording the next flip reuses the memory of one before it
     // instead of growing a new list draw by draw: the flip shown is summaries_before, the one before it older.
     older.swap(summaries_before);
+    older_viewports_.swap(viewports_now);
     viewports_now.swap(recording_viewports);
     recording_viewports.clear();
     summaries_before.swap(recording);
@@ -1258,6 +1613,19 @@ void Replay::match_end() {
             }
             camera_motion = m.camera_found ? rigid_motion(m.camera) : RigidMotion{};
             ready = m.cut == nullptr;
+        }
+        refused_ = m.refused;
+        static const bool effects = std::getenv("MHF_EFFECT_LOG") != nullptr;
+        if (effects) {
+            followed_ = m.followed;
+            followed_motion_ = m.max_followed_motion;
+            effect_turn_ = m.max_effect_turn;
+            reordered_ = m.reordered;
+            if (m.cut != nullptr) {
+                std::fprintf(stderr, "[effects %llu] not blended: %s (%u draws matched, of %u before and %u now, camera turned %.1f deg, moved %.0f units)\n",
+                             static_cast<unsigned long long>(flip_label), m.cut, m.matched, m.eligible_older, m.eligible_newer,
+                             static_cast<double>(m.camera_angle_degrees), static_cast<double>(m.camera_distance));
+            }
         }
         if (log) {
             totals.us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
@@ -1288,6 +1656,7 @@ void Replay::match_end() {
             }
         }
     } else {
+        refused_.clear();
         matcher.forget_motion();
     }
     if (!log || std::chrono::steady_clock::now() - totals.start < std::chrono::seconds(1) || totals.flips == 0) return;

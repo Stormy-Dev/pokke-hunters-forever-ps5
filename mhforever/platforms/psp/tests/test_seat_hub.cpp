@@ -451,6 +451,21 @@ int main() {
     hub.step(host);
     MHF_CHECK(two.input().up);
     MHF_CHECK(!one.input().up);
+    // Each player feels their own game, once for each time it asks.
+    one.rumble(1.0f, 0.5f, 100);
+    two.rumble(0.5f, 1.0f, 200);
+    hub.step(host);
+    hub.step(host);
+    MHF_CHECK((host.rumbles == std::vector<std::pair<int, int>>{{0, 100}, {1, 200}}));
+    // And has their own light, told once.
+    MHF_CHECK(host.lights.empty());
+    one.light(0x2FBF71);
+    two.light(0xC4161C);
+    hub.step(host);
+    hub.step(host);
+    two.light(-1);
+    hub.step(host);
+    MHF_CHECK((host.lights == std::vector<std::pair<int, int>>{{0, 0x2FBF71}, {1, 0xC4161C}, {1, -1}}));
 
     // A controller that is gone: its seat reads idle and says so; it plays again when it is back.
     host.unplug(9);

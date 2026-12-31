@@ -27,7 +27,12 @@ struct WindowHooks {
     std::function<bool(VkInstance, VkSurfaceKHR &)> create_surface; // empty: draw off screen
     // The window's drawing area in pixels, for surfaces that leave the swapchain's size to the caller (Wayland).
     std::function<void(int &, int &)> pixel_size;
+    bool hdr{}; // an HDR10 swapchain where the display offers one (--hdr)
 };
+
+// The swapchain's format among those the surface offers: with `hdr` HDR10 (10 bits, BT.2020, PQ) where it is there, else a
+// plain 8-bit one. `formats` is not empty.
+[[nodiscard]] VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR> &formats, bool hdr);
 
 class Context {
 public:
@@ -77,6 +82,10 @@ public:
     void destroy_swapchain();
     VkSwapchainKHR swapchain{};
     VkSurfaceFormatKHR swapchain_format{};
+    // The window shows HDR: its first swapchain was an HDR10 one. The renderers then keep what of a picture glows, and
+    // the Presenter converts the finished picture (vk_present.hpp). Settled before any renderer is made.
+    bool hdr{};
+    [[nodiscard]] bool hdr10() const { return swapchain_format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT; }
     VkExtent2D swapchain_extent{};
     VkImageUsageFlags swapchain_usage{};
     VkPresentModeKHR present_mode{};
@@ -88,6 +97,7 @@ private:
     bool pick_device();
     bool create_device();
     void create_pipeline_cache();
+    bool hdr_wanted_{}; // until the first swapchain is made, and after it if that is an HDR10 one
     [[nodiscard]] bool has_device_extension(VkPhysicalDevice candidate, const char *name) const;
 
     [[nodiscard]] std::unique_lock<std::mutex> lock_queue();

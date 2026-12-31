@@ -134,6 +134,14 @@ if(MHF_BUILD_TESTS)
     target_include_directories(test_mhfu_monster_health PRIVATE host ${PROJECT_SOURCE_DIR}/core ${PROJECT_SOURCE_DIR}/tests/support)
     mhf_target_warnings(test_mhfu_monster_health)
     add_test(NAME mhfu_monster_health COMMAND test_mhfu_monster_health)
+    add_executable(test_mhfu_rumble tests/test_rumble.cpp)
+    target_include_directories(test_mhfu_rumble PRIVATE host ${PROJECT_SOURCE_DIR}/tests/support)
+    mhf_target_warnings(test_mhfu_rumble)
+    add_test(NAME mhfu_rumble COMMAND test_mhfu_rumble)
+    add_executable(test_mhfu_light tests/test_light.cpp)
+    target_include_directories(test_mhfu_light PRIVATE host ${PROJECT_SOURCE_DIR}/tests/support)
+    mhf_target_warnings(test_mhfu_light)
+    add_test(NAME mhfu_light COMMAND test_mhfu_light)
     add_executable(test_mhfu_fight_bot tests/test_fight_bot.cpp host/fight_bot_logic.cpp)
     target_include_directories(test_mhfu_fight_bot PRIVATE host ${PROJECT_SOURCE_DIR}/tests/support)
     mhf_target_warnings(test_mhfu_fight_bot)
@@ -302,7 +310,7 @@ if(MHF_MHFU_GENERATED OR MHF_MHFU_MODULE)
         endif()
     endif()
     mhf_add_game_program(mhfu host/main.cpp host/action_state.cpp ../shared/hunter_state.cpp ../shared/analog_camera.cpp
-        ../shared/enhancements.cpp ../shared/fast_start.cpp ../shared/hold_to_gather.cpp host/horn_songs.cpp host/guide.cpp host/gathering.cpp ../shared/gathering_logic.cpp host/gathering_art.cpp
+        ../shared/enhancements.cpp ../shared/hall_chat.cpp ../shared/fast_start.cpp ../shared/hold_to_gather.cpp host/horn_songs.cpp host/guide.cpp host/gathering.cpp ../shared/gathering_logic.cpp host/gathering_art.cpp
         host/gathering_game_art.cpp ../shared/sharpness_gauge.cpp ../shared/sharpness_logic.cpp host/monster_health.cpp
         host/monster_health_logic.cpp host/logic_rate.cpp host/fight_bot.cpp host/fight_bot_logic.cpp host/look_bot.cpp
         host/loadouts.cpp host/loadout_logic.cpp host/weapon_tree.cpp host/weapon_tree_logic.cpp host/game_ui.cpp
@@ -334,7 +342,7 @@ if(MHF_MHFU_GENERATED OR MHF_MHFU_MODULE)
         mhf_texture_pack mhf_texture_images mhf_psp_achievements)
     mhf_psp_copy_fonts(mhfu)
     if(WIN32)
-        target_sources(mhfu PRIVATE ${MHF_WINDOWS_ICON_RC})
+        target_sources(mhfu PRIVATE ${MHF_WINDOWS_RESOURCES})
     endif()
     if(TARGET mhf_psp_frontend)
         target_link_libraries(mhfu PRIVATE mhf_psp_frontend)

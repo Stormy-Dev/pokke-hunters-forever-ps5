@@ -1,5 +1,6 @@
 # Core: console-independent code (docs/02-architecture.md §1).
 add_library(mhf_core STATIC
+    base/dds.cpp
     base/version.cpp
     host/action_player.cpp
     host/actions.cpp

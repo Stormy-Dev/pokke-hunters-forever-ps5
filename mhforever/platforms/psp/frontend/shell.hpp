@@ -42,6 +42,7 @@ public:
 
     // Frontend::set_renderer and Frontend::open, for every session.
     bool set_renderer(const std::string &name);
+    void set_hdr(bool on) { hdr_ = on; } // Frontend::set_hdr
     bool open(const char *title, bool hidden, int scale, bool gpu, int render_scale, bool fullscreen,
               TextureFilter texture_filter, int target_fps);
 
@@ -111,6 +112,7 @@ private:
     std::unique_ptr<host::Host> host_;
     DirectIO direct_io_;
     bool vulkan_{}; // the GPU renderer is Vulkan's (set_renderer), not OpenGL's
+    bool hdr_{};
     std::unique_ptr<Vulkan> vk_;
     std::unique_ptr<Split> split_; // after vk_: its pictures and compositor go before the Presenter and the context
     std::vector<std::unique_ptr<SessionIO>> ios_; // add_session's, open_split's

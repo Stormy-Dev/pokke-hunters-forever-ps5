@@ -113,6 +113,15 @@ struct Matching {
     static constexpr std::int32_t kFollowCamera = -2;
     std::uint32_t eligible_older{}, eligible_newer{}, matched{};
     std::uint32_t rejected{}, rejected_shared{}; // pairs given up (moved too far on their own), and of a shared mesh
+    struct Refused {
+        std::uint32_t older, newer;
+        float distance;
+    };
+    std::vector<Refused> refused;                // those pairs
+    std::uint32_t followed{};                    // flat effects that moved past max_flat_effect_motion and were believed
+    float max_followed_motion{};
+    std::uint32_t reordered{};                   // flat effects paired otherwise than in the order they are drawn
+    float max_effect_turn{};                     // the most one that keeps its partner turned, in degrees
     std::uint32_t repaired{};                    // instances given a nearer partner than drawing order's
     std::uint32_t too_many_instances{};          // meshes with more instances than the cap: left in drawing order
     float max_own_motion{}, max_rejected_motion{};
@@ -152,6 +161,27 @@ struct CutThresholds {
     // another one too: blended, it would sweep across the picture. Khezu's lightning (measured 2026-12-15 on the PS5):
     // flat, 170-400 across, about 300 from the one it would pair with. 0: off.
     float max_flat_effect_motion{60.0f};
+    // But a big one may go further, up to this share of its size, and one that keeps on as it moved and grew in the flip
+    // before, its way and its size at most `flat_effect_steady` off: the dust of a monster that leaps ahead (Freedom Unite's
+    // Teostra, 2026-12-30 on the PS5: 324, 461, then 599 across, 111 a flip) was refused at every flip and stepped 30 times
+    // a second. Khezu's bolts jump by 0.7 of their size and more.
+    float flat_effect_share{0.4f};
+    float flat_effect_steady{0.2f};
+    // One that turned further is another one too: the sheets of a cloud stand in one place, each turned its own way.
+    float max_flat_effect_turn_degrees{60.0f};
+    // Fewer matched draws than min_matched_fraction of the fuller frame are still no cut when that many of the emptier one's
+    // matched and at least this many pairs stood still but for the camera: a big monster that leaves the view takes two thirds
+    // of the draws with it (Teostra: 234 of 343).
+    std::uint32_t min_still_pairs{8u};
+    // Nor are they one when nearly everything drawn before is drawn again, and there was a picture's worth of it: something only
+    // came in (Chameleos, 2026-12-30 on the PS5: 212 of 214 found again among 431, the camera at rest).
+    float min_kept_fraction{0.9f};
+    std::uint32_t min_kept_draws{64u};
+    // The other way round (it goes again: 211 of 433 left) only with more draws and the camera at rest: the hunter alone, somewhere
+    // else, was all drawn before too.
+    std::uint32_t min_left_draws{128u};
+    float max_left_camera_distance{10.0f};
+    float max_left_camera_angle_degrees{1.0f};
     // Instances of one mesh paired by where they are, once the camera's motion is taken out (up to this many).
     bool nearest_instances{true};
     std::uint32_t max_nearest_instances{256u}; // Freedom draws up to 93 falling petals, and its herds, as one mesh
@@ -168,6 +198,7 @@ public:
     void forget_motion() noexcept {
         previous_blended_ = false;
         has_previous_camera_ = false;
+        moved_.clear();
     }
 
     static std::uint64_t hash_of(const DrawSummary &draw) noexcept;
@@ -192,6 +223,13 @@ private:
     void pair_nearest_instances(const std::vector<DrawSummary> &older, const std::vector<DrawSummary> &newer,
                                 const CutThresholds &thresholds);
 
+    // How each flat effect of the frame before (its newer one, now the older) moved and grew into it beyond the camera's motion.
+    struct Moved {
+        bool known{};
+        std::array<float, 3> way{}, grown{};
+    };
+    std::vector<Moved> moved_, moved_now_;
+
     std::vector<Slot> slots_;
     std::vector<std::int32_t> next_, older_slot_, older_next_;
     std::vector<std::uint8_t> done_slot_;
@@ -199,6 +237,7 @@ private:
     // then the older and the newer instance's place, so ties keep drawing order.
     std::vector<std::uint64_t> candidates_;
     std::vector<std::array<float, 3>> instance_from_, instance_to_;
+    std::vector<std::array<std::array<float, 3>, 3>> instance_axes_from_, instance_axes_to_;
     std::vector<std::int32_t> instance_older_, instance_newer_, instance_partner_, instance_place_;
     std::vector<std::uint8_t> instance_taken_;
     // The camera vote's lists (match), kept from frame to frame for their memory: the objects (pairs of eye matrices)

@@ -116,6 +116,17 @@ bool Context::create_instance(const WindowHooks &hooks) {
     }
     std::vector<const char *> extensions;
     for (const auto &e : hooks.instance_extensions) extensions.push_back(e.c_str());
+    if (hooks.hdr && hooks.create_surface) { // without it a surface names no format but the plain ones
+        std::uint32_t n = 0;
+        api.vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> all(n);
+        api.vkEnumerateInstanceExtensionProperties(nullptr, &n, all.data());
+        hdr_wanted_ = std::any_of(all.begin(), all.end(), [](const VkExtensionProperties &e) {
+            return std::strcmp(e.extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0;
+        });
+        if (hdr_wanted_) extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+        else std::fprintf(stderr, "[vulkan] HDR: the driver has none, the picture is shown as without it\n");
+    }
     std::vector<const char *> layers;
     // Debugging: MHF_VULKAN_VALIDATION=1 turns on the validation layer where it is installed.
     if (const char *v = std::getenv("MHF_VULKAN_VALIDATION"); v != nullptr && v[0] == '1') {
@@ -348,6 +359,32 @@ bool Context::format_supports(VkFormat format, VkFormatFeatureFlags wanted, bool
 
 // ---------------------------------------------------------------- swapchain
 
+VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR> &formats, bool hdr) {
+    if (hdr) {
+        for (const auto &f : formats) {
+            if ((f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
+                f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+                return f;
+            }
+        }
+    }
+    // A plain 8-bit format: the PSP's colors are shown as they are, without an sRGB conversion.
+    // Without one, the first format that is not sRGB (an sRGB one would show the picture too bright).
+    for (const auto &f : formats) {
+        if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+            f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            return f;
+        }
+    }
+    for (const auto &f : formats) {
+        if (f.format != VK_FORMAT_B8G8R8A8_SRGB && f.format != VK_FORMAT_R8G8B8A8_SRGB &&
+            f.format != VK_FORMAT_A8B8G8R8_SRGB_PACK32) {
+            return f;
+        }
+    }
+    return formats[0];
+}
+
 bool Context::create_swapchain(bool vsync, VkExtent2D wanted) {
     if (surface == VK_NULL_HANDLE) return false;
     VkSurfaceCapabilitiesKHR caps{};
@@ -364,23 +401,8 @@ bool Context::create_swapchain(bool vsync, VkExtent2D wanted) {
     std::vector<VkSurfaceFormatKHR> formats(n);
     api.vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &n, formats.data());
     if (formats.empty()) return false;
-    // A plain 8-bit format: the PSP's colors are shown as they are, without an sRGB conversion.
-    // Without one, the first format that is not sRGB (an sRGB one would show the picture too bright).
-    VkSurfaceFormatKHR format = formats[0];
-    for (const auto &f : formats) {
-        if (f.format != VK_FORMAT_B8G8R8A8_SRGB && f.format != VK_FORMAT_R8G8B8A8_SRGB &&
-            f.format != VK_FORMAT_A8B8G8R8_SRGB_PACK32) {
-            format = f;
-            break;
-        }
-    }
-    for (const auto &f : formats) {
-        if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
-            f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-            format = f;
-            break;
-        }
-    }
+    const VkSurfaceFormatKHR format = choose_surface_format(formats, hdr_wanted_);
+    const bool hdr_format = format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
     api.vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &n, nullptr);
     std::vector<VkPresentModeKHR> modes(n);
     api.vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &n, modes.data());
@@ -437,7 +459,17 @@ bool Context::create_swapchain(bool vsync, VkExtent2D wanted) {
         api.vkDestroySwapchainKHR(device, swapchain, nullptr);
         swapchain = VK_NULL_HANDLE;
     }
-    if (!check(r, "vkCreateSwapchainKHR")) return false;
+    if (!check(r, "vkCreateSwapchainKHR")) {
+        if (!hdr_format) return false;
+        std::fprintf(stderr, "[vulkan] HDR: no HDR10 swapchain, the picture is shown as without it\n");
+        hdr_wanted_ = false;
+        return create_swapchain(vsync, wanted);
+    }
+    if (hdr_wanted_ && !hdr_format) {
+        std::fprintf(stderr, "[vulkan] HDR: the display offers none, the picture is shown as without it\n");
+        hdr_wanted_ = false; // for good: what draws was made for this
+    }
+    if (hdr_format) hdr = true;
     swapchain = created;
     swapchain_format = format;
     swapchain_extent = extent;

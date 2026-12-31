@@ -316,17 +316,29 @@ template <typename Work> void in_shares(TaskPool &pool, std::size_t count, std::
 // ---------------------------------------------------------------- the second design (frame_matching.hpp)
 
 // What the second design reads of a batch: whether it is 2D, whether every primitive of it is among its raw triangles
-// (no 3D sprite, no point without a world), and those triangles.
+// (no 3D sprite, no point without a world), and those triangles. For an effect that may fade (Replay::soften_changes):
+// what makes less of it, and a number for its state, the same in two flips for batches one can be drawn with the other.
 struct BatchView {
+    enum class Fade : std::uint8_t { None, Alpha, Colour };
     bool through{};
     bool raw_complete{};
     const std::vector<RawTriangle> *raw{};
+    Fade fade{Fade::None};
+    std::uint64_t state{};
 };
 // The views of a renderer's batches (Entry has setup.through, raw_complete and raw).
 template <class Entry> [[nodiscard]] std::vector<BatchView> views_of(const std::vector<Entry> &entries) {
     std::vector<BatchView> views;
     views.reserve(entries.size());
     for (const Entry &e : entries) views.push_back({e.setup.through, e.raw_complete, &e.raw});
+    return views;
+}
+// The same, `look` (entry, view) telling each 3D batch's fade and state.
+template <class Entry, class Look> [[nodiscard]] std::vector<BatchView> views_of(const std::vector<Entry> &entries, const Look &look) {
+    std::vector<BatchView> views = views_of(entries);
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (!views[i].through && views[i].raw_complete) look(entries[i], views[i]);
+    }
     return views;
 }
 
@@ -403,6 +415,7 @@ public:
     // A share of a batch's triangles, placed by one thread into its own vertices.
     struct Chunk {
         std::size_t batch, from, to;
+        bool leaving = false; // of leaving_tris_, drawn with the batch
     };
     bool prepared = false;
     std::vector<Draw> draws; // the first draw of each group (group_of_) holds its group's
@@ -413,6 +426,20 @@ public:
     [[nodiscard]] std::span<const ScreenVertex> placed(std::size_t chunk) const {
         return {chunk_out[chunk].data(), chunk_count[chunk]};
     }
+    // Effects without a partner fade in, and the flip before's fade out (soften_changes); MHF_SOFT_PAIRS=0: they appear and
+    // vanish at the flip, for comparing.
+    bool soft_pairs = [] {
+        const char *set = std::getenv("MHF_SOFT_PAIRS");
+        return set == nullptr || set[0] != '0';
+    }();
+    // A figure's light goes from one flip's to the next's as evenly as the figure moves; MHF_LIT_PAIRS=0: it steps at the flip, for comparing.
+    bool lit_pairs = [] {
+        const char *set = std::getenv("MHF_LIT_PAIRS");
+        return set == nullptr || set[0] != '0';
+    }();
+    [[nodiscard]] bool softened() const noexcept { return softened_; }
+    // Whether an effect moves, or fades, over this flip: it then covers something else in each picture (the shadows' mask).
+    [[nodiscard]] bool effects_change() const noexcept { return effects_change_; }
     // Per draw of either flip where its triangles start and how many there are.
     std::vector<std::size_t> old_first, old_count, new_first, new_count;
 
@@ -493,7 +520,25 @@ private:
     void prepare_draw(std::uint32_t n);
     void deform_points(Draw &d, std::uint32_t n);
     void turn_about(Draw &out, const DrawSummary &now, const DrawSummary &then, std::size_t count) const;
-    [[nodiscard]] bool same_points(const Draw &d, std::size_t count) const;
+    // How far a skinned draw's points moved in the model between the two flips, and the box they fill now.
+    struct PointsMoved {
+        bool known = false;
+        float lo[3]{1e30f, 1e30f, 1e30f}, hi[3]{-1e30f, -1e30f, -1e30f};
+        float moved = 0.0f; // the largest move, squared
+        void add(const PointsMoved &other) noexcept;
+        [[nodiscard]] bool same_model() const noexcept;
+    };
+    [[nodiscard]] PointsMoved points_moved(const Draw &d, std::size_t count) const;
+    [[nodiscard]] bool shared_mesh(const DrawSummary &d) const; // drawn more than once in one of the flips
+    // The shown flip's skinned draws of shared meshes, each with its partner; and which are the same model as it.
+    struct Piece {
+        std::uint32_t now = 0, then = 0;
+        PointsMoved moved;
+    };
+    std::vector<Piece> pieces_;
+    std::vector<std::uint8_t> same_model_;
+    std::vector<std::uint32_t> body_[2]; // per draw of either flip, the animal it is a piece of
+    void find_same_models();
     // The largest move of a point between the newer draw `d` (its points now, through d.back) and the older draw
     // `older_index` (its points then, through its own matrices), squared; < 0: they cannot be compared.
     [[nodiscard]] float largest_move(const Draw &d, std::size_t count, std::size_t older_index) const;
@@ -511,7 +556,40 @@ private:
     std::vector<std::uint8_t> assigned_;
     // Writes at most six vertices a triangle (one clipped into a quad) to `out`; returns how many. `fixed` tells
     // whether every draw of those triangles kept its transform (Draw::kFixed): then they are the same at every moment.
-    [[nodiscard]] RawTriangle fade(const RawTriangle &tri, std::size_t ordinal) const;
+    [[nodiscard]] RawTriangle fade(const RawTriangle &tri, std::size_t ordinal, BatchView::Fade by) const;
+    // Effects drawn in one of the two flips only (a new cloud, one that ended) would appear and vanish
+    // whole at the flip: they fade in over the pictures between, and out, each following the camera only. Not a pair refused,
+    // nor one drawn anew in the other's place and size: two half-faded clouds cover less than one, and it would pulse at
+    // every flip. Nor what is faint as the game draws it. The flip before's are drawn with a batch of the same state: find_leaving gives each its batch, before the
+    // chunks are cut; soften_changes prepares both kinds once the draws are.
+    void find_leaving(const std::vector<BatchView> &now, const std::vector<BatchView> &before);
+    void soften_changes();
+    void log_changes(const std::vector<BatchView> &now) const; // MHF_EFFECT_LOG
+    struct Leaving {
+        std::size_t batch;   // of the shown flip, drawn with it
+        std::uint32_t older; // the draw
+        std::size_t first, count; // its triangles in leaving_tris_
+    };
+    std::vector<Leaving> leaving_;
+    std::vector<RawTriangle> leaving_tris_; // copies; their draws are numbered on from the shown flip's
+    std::vector<std::uint8_t> older_taken_;  // per draw of the flip before: it has a partner
+    std::vector<std::int32_t> old_batch_;    // per draw of the flip before: the batch it is in, -1 in several
+    std::vector<std::uint8_t> new_fades_;    // per draw of the shown flip: its batch may fade
+    struct Fresh {
+        std::uint32_t draw;
+        std::size_t batch;
+        bool steady; // shown as the flip drew it
+    };
+    std::vector<Fresh> fresh_; // the shown flip's effects without a partner
+    std::size_t replaced_ = 0;
+    std::vector<std::uint8_t> refused_new_, new_replaces_; // per draw of the shown flip
+    std::vector<std::array<float, 8>> older_viewports_;
+    std::vector<Matching::Refused> refused_;
+    std::uint32_t followed_ = 0; // MHF_EFFECT_LOG (Matching::followed)
+    float followed_motion_ = 0.0f, effect_turn_ = 0.0f;
+    std::uint32_t reordered_ = 0;
+    std::size_t no_batch_ = 0, over_limit_ = 0; // leaving effects no batch could take, and past the limit
+    bool softened_ = false, effects_change_ = false;
     std::size_t place_batch(std::size_t batch, const BatchView &entry, std::size_t from, std::size_t to, ScreenVertex *out,
                             bool &fixed) const;
 
@@ -540,7 +618,9 @@ private:
     void group_draws();
     std::vector<Matrix> transforms_; // per group: world point to clip space at the picture's moment
     // The triangles of the previous flip in drawing order; per batch of this flip, the order of its first triangle.
-    std::vector<std::uint8_t> fades_; // per draw of the shown flip: 1 when its colours differ from its partner's (fade)
+    // Per draw of the shown flip, then per leaving one: its colours go from its partner's to its own, it fades in, or out (fade).
+    enum : std::uint8_t { kSteady, kPairFades, kFadesIn, kFadesOut };
+    std::vector<std::uint8_t> fades_;
     std::vector<const RawTriangle *> old_tris_;
     std::vector<const RawTriangle *> new_tris_; // the shown flip's 3D triangles in the same order as new_first counts
     std::vector<std::size_t> batch_ordinal_;

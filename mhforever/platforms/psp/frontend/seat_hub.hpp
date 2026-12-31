@@ -161,6 +161,13 @@ private:
         std::string prompt;
         // What the session asked for, done by the main thread at its next step.
         std::optional<host::PadBindings> padmap;
+        struct Rumble {
+            float low{}, high{};
+            int ms{};
+        };
+        std::optional<Rumble> rumble;
+        int light = -1, light_shown = -1; // Host::light: wanted, and what the controller `light_pad` was told
+        std::uint64_t light_pad = 0;
         std::optional<host::KeyBindings> keymap;
         // Seat 0's advanced controls (host/actions.hpp): the names asked for, what of them is held (the wheel's steps
         // added up until taken), and what belongs to an action.
@@ -231,6 +238,8 @@ public:
     [[nodiscard]] bool has_keyboard() const override { return kKeyboard && seat_ == 0; } // the keyboard is player 1's
     void set_keymap(const host::KeyBindings &bindings) override;
     void set_padmap(const host::PadBindings &bindings) override;
+    void rumble(float low, float high, int ms) override;
+    void light(int rgb) override;
     [[nodiscard]] std::vector<host::KeyEvent> take_key_events() override;
     [[nodiscard]] std::vector<host::MouseEvent> take_mouse_events() override;
     void set_mouse_events(bool on) override;

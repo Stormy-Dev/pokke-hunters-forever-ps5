@@ -182,6 +182,7 @@ bool Shell::start_vulkan(bool split) {
     vk::WindowHooks hooks;
     hooks.get_instance_proc_addr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(window.get_instance_proc_addr);
     hooks.instance_extensions = window.instance_extensions;
+    hooks.hdr = hdr_;
     hooks.create_surface = [create = window.create_surface](VkInstance instance, VkSurfaceKHR &surface) {
         return create(instance, &surface);
     };

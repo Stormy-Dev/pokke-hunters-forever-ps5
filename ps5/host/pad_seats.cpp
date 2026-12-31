@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "pad_seats.hpp"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace mhf::ps5 {
 
 PadSeats::~PadSeats() {
     for (Pad &p : pads_) {
+        if (p.handle >= 0 && p.running) device_.motors(p.handle, 0, 0);
+        if (p.handle >= 0 && p.light >= 0) device_.light(p.handle, -1);
         if (p.handle >= 0) device_.close(p.handle);
     }
 }
@@ -54,12 +57,17 @@ void PadSeats::poll(Clock::time_point now) {
             p.handle = device_.open(p.user);
             if (p.handle < 0) continue;
             std::fprintf(stderr, "[ps5host] user %d controller open\n", p.user);
+            if (p.light >= 0) device_.light(p.handle, p.light);
             // Connected from the start: a controller that opens is there, even before its first sample is read.
             p.sample = PadSample{};
             p.sample.connected = true;
             PadSample s;
             if (device_.read(p.handle, s) == 1) p.sample = s;
             continue;
+        }
+        if (p.running && now >= p.quiet_at) {
+            p.running = false;
+            device_.motors(p.handle, 0, 0);
         }
         PadSample s;
         const int r = device_.read(p.handle, s);
@@ -68,9 +76,28 @@ void PadSeats::poll(Clock::time_point now) {
         } else if (r < 0) { // spent: the device closed it; try again later
             std::fprintf(stderr, "[ps5host] user %d controller gone\n", p.user);
             p.handle = -1;
+            p.running = false;
             p.sample = PadSample{};
             p.next_try = now + std::chrono::seconds(1);
         }
+    }
+}
+
+void PadSeats::rumble(std::uint64_t id, float low, float high, int ms, Clock::time_point now) {
+    const auto level = [](float v) { return static_cast<std::uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f); };
+    for (Pad &p : pads_) {
+        if (p.user < 0 || id_of(p.user) != id || p.handle < 0 || ms <= 0) continue;
+        device_.motors(p.handle, level(low), level(high));
+        p.running = true;
+        p.quiet_at = now + std::chrono::milliseconds(ms);
+    }
+}
+
+void PadSeats::light(std::uint64_t id, int rgb) {
+    for (Pad &p : pads_) {
+        if (p.user < 0 || id_of(p.user) != id || p.light == rgb) continue;
+        p.light = rgb;
+        if (p.handle >= 0) device_.light(p.handle, rgb);
     }
 }
 

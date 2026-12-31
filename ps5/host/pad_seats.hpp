@@ -26,6 +26,8 @@ public:
     virtual std::int32_t open(std::int32_t user) = 0;              // a handle, or <0
     virtual int read(std::int32_t handle, PadSample &sample) = 0;   // 1 new sample, 0 none, <0 spent (closed)
     virtual void close(std::int32_t handle) = 0;
+    virtual void motors(std::int32_t handle, std::uint8_t heavy, std::uint8_t light) = 0; // until the next call
+    virtual void light(std::int32_t handle, int rgb) = 0; // 0xRRGGBB, or -1 for the console's own; until the next call
 };
 
 class PadSeats {
@@ -38,6 +40,11 @@ public:
 
     // Reads every open controller; looks for users and opens controllers when it is time.
     void poll(Clock::time_point now);
+
+    // Runs a controller's motors (0..1 each) for `ms`; poll() stops them. In place of what they still do.
+    void rumble(std::uint64_t id, float low, float high, int ms, Clock::time_point now);
+    // The colour of a controller's light (PadDevice::light), also once it opens again; given back at the end.
+    void light(std::uint64_t id, int rgb);
 
     [[nodiscard]] int count() const;                       // users known (logged in)
     [[nodiscard]] host::GamepadInfo info(int index) const; // id = user id + 1 (0 means none), profile "user-<id>"
@@ -57,6 +64,9 @@ private:
         std::string name;
         PadSample sample;
         Clock::time_point next_try{};
+        bool running = false; // the motors, until `quiet_at`
+        Clock::time_point quiet_at{};
+        int light = -1;
     };
     void scan();
     PadDevice &device_;

@@ -1,10 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
-project(MHForever VERSION 0.24.1 LANGUAGES C CXX)
+project(MHForever VERSION 0.26.1 LANGUAGES C CXX)
 
-# Windows executables carry the MHForever icon (a resource file, compiled by the platform resource compiler).
+# Windows executables carry the MHForever icon (a resource file, compiled by the platform resource compiler) and a manifest
+# that makes the paths they are given UTF-8.
 if(WIN32)
     enable_language(RC)
-    set(MHF_WINDOWS_ICON_RC ${CMAKE_SOURCE_DIR}/assets/branding/MHForever.rc)
+    set(MHF_WINDOWS_MANIFEST ${CMAKE_SOURCE_DIR}/assets/branding/MHForever.manifest)
+    set(MHF_WINDOWS_RESOURCES ${CMAKE_SOURCE_DIR}/assets/branding/MHForever.rc ${MHF_WINDOWS_MANIFEST})
 endif()
 
 # Release programs must run on a clean Windows install: link the C/C++ runtime statically (no VC++ redistributable).
@@ -27,12 +29,16 @@ set(MHF_HOST_LIBRARY "" CACHE STRING "Library target with the platform's host, f
 option(MHF_BUILD_LAUNCHER "Build the launcher (needs Node.js to build its UI; WebKitGTK on Linux)" ON)
 option(MHF_WARNINGS_AS_ERRORS "Treat warnings in our own code as errors" OFF)
 option(MHF_DNS_FALLBACK "Online play: ask public DNS servers when the system cannot resolve a server name (for platforms without a usable resolver)" OFF)
+option(MHF_PRECOMPILED_HEADERS "Read the standard library's headers once per library of ours, not once per file" ON)
 option(MHF_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
 set(MHF_GAMES "mhfu;mhf1;mhf2;mhp3;mhdos" CACHE STRING "Semicolon-separated list of game modules to build")
 
 # Floating-point semantics must match across platforms (docs/04-recompiler.md §9).
 if(MSVC)
     add_compile_options(/fp:precise /utf-8)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_compile_options(/clang:-ffp-contract=off)
+    endif()
 else()
     add_compile_options(-ffp-contract=off -fno-fast-math)
 endif()
@@ -69,6 +75,13 @@ function(mhf_target_warnings target)
             target_compile_options(${target} PRIVATE -Werror)
         endif()
     endif()
+    # The headers most of our files read, which took more than half of the time; not worth it for a couple of files.
+    get_target_property(sources ${target} SOURCES)
+    list(FILTER sources INCLUDE REGEX "\\.cpp$")
+    list(LENGTH sources count)
+    if(MHF_PRECOMPILED_HEADERS AND count GREATER 5)
+        target_precompile_headers(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${PROJECT_SOURCE_DIR}/cmake/std_headers.hpp>")
+    endif()
 endfunction()
 
 if(MHF_BUILD_TESTS)
@@ -91,6 +104,8 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ffmpeg.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/fonts.cmake)
 # A game's program: an executable, or on Android the library the app loads (cmake/game_program.cmake).
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/game_program.cmake)
+# Which programs a build folder makes, and their recompiled code (cmake/game_editions.cmake).
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/game_editions.cmake)
 add_subdirectory(third_party/aemu_postoffice)
 add_subdirectory(core)
 add_subdirectory(platforms/psp)

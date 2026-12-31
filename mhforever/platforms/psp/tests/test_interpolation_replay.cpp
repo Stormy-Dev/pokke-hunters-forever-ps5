@@ -138,9 +138,156 @@ std::vector<RawTriangle> record_instances(Replay &replay, const std::vector<floa
     return batch;
 }
 
+// Effects: clouds of one mesh (a shared one when there are several), one triangle each, standing at x = `xs`, `alpha` strong. Recorded
+// after the scenery of record_flip as the draws from 9 on; returns their batch.
+struct Batch3d {
+    struct {
+        bool through;
+    } setup;
+    bool raw_complete;
+    std::vector<RawTriangle> raw;
+    BatchView::Fade fade{BatchView::Fade::None};
+    std::uint64_t state{};
+};
+const auto look = [](const Batch3d &e, BatchView &view) { view.fade = e.fade, view.state = e.state; };
+Batch3d record_clouds(Replay &replay, const std::vector<float> &xs, std::uint8_t alpha, BatchView::Fade fade = BatchView::Fade::Alpha,
+                      std::uint64_t state = 7, std::uint32_t address = 0xC000u) {
+    Batch3d batch{{false}, true, {}, fade, state};
+    for (const float x : xs) {
+        const MadeDraw d = made_draw(address, x, -100.0f);
+        replay.record_draw(d.info);
+        RawTriangle t = d.triangle;
+        t.draw = static_cast<std::uint32_t>(replay.recording.size() - 1);
+        for (RawVertex &v : t.v) v.color[0] = 100, v.color[3] = alpha;
+        add_world_points(replay.recording.back(), t.v[0].world, t.v[1].world, t.v[2].world);
+        batch.raw.push_back(t);
+    }
+    return batch;
+}
+// Where the first corner of a cloud at x is on the screen.
+float cloud_at(float x) { return 240.0f + (x - 1.0f) / 100.0f * 240.0f; }
+// What the pictures show of the flip's last batch, the clouds.
+std::vector<ScreenVertex> clouds_shown(const Replay &replay) {
+    std::vector<ScreenVertex> out;
+    for (std::size_t k = replay.first_chunk[1]; k < replay.chunks.size(); ++k) {
+        const std::span<const ScreenVertex> placed = replay.placed(k);
+        out.insert(out.end(), placed.begin(), placed.end());
+    }
+    return out;
+}
+// Two flips, the clouds at `then` in the first and at `now` in the second, ready to be placed.
+void two_flips(Replay &replay, std::vector<Batch3d> &before, std::vector<Batch3d> &after, const std::vector<float> &then,
+               const std::vector<float> &now, BatchView::Fade fade = BatchView::Fade::Alpha, std::uint64_t state_now = 7,
+               std::uint8_t alpha_now = 200, std::uint32_t address_now = 0xC000u) {
+    before = {{{false}, true, record_flip(replay, 5.0f)}};
+    before.push_back(record_clouds(replay, then, 200, fade));
+    replay.match(0);
+    after = {{{false}, true, record_flip(replay, 5.0f)}};
+    after.push_back(record_clouds(replay, now, alpha_now, fade, state_now, address_now));
+    replay.match(0);
+    MHF_CHECK(replay.ready);
+    replay.prepare(views_of(after, look), views_of(before, look));
+}
+
 } // namespace
 
 int main() {
+    // Effects without a partner fade between two flips instead of appearing and vanishing at the flip.
+    {
+        using Fade = BatchView::Fade;
+        std::vector<Batch3d> before, after;
+        { // a new cloud: evenly, a quarter more in each picture, where it is
+            Replay replay;
+            two_flips(replay, before, after, {}, {10.0f});
+            MHF_CHECK(replay.softened());
+            for (const float t : {0.25f, 0.5f, 0.75f, 1.0f}) {
+                replay.place_at(t);
+                const auto shown = clouds_shown(replay);
+                MHF_CHECK(shown.size() == 3 && near(shown[0].x, cloud_at(10.0f), 0.05f) && shown[0].color[3] == static_cast<int>(200.0f * t + 0.5f) &&
+                          shown[0].color[0] == 100);
+                MHF_CHECK(replay.placed(0).size() == 27 && replay.placed(0)[0].color[3] == 255); // the scenery stays
+            }
+        }
+        { // light that is added: its colours, not its alpha
+            Replay replay;
+            two_flips(replay, before, after, {}, {10.0f}, Fade::Colour);
+            replay.place_at(0.25f);
+            const auto shown = clouds_shown(replay);
+            MHF_CHECK(shown.size() == 3 && shown[0].color[0] == 25 && shown[0].color[3] == 200);
+        }
+        { // Khezu's lightning: a bolt gone and another 300 away, a pair refused: the new one as the flip drew it, once, none sweeps across
+            Replay replay;
+            two_flips(replay, before, after, {0.0f, -40.0f}, {0.0f, 260.0f});
+            for (const float t : {0.25f, 0.5f, 0.75f, 1.0f}) {
+                replay.place_at(t);
+                const auto shown = clouds_shown(replay);
+                MHF_CHECK(shown.size() == 6 && near(shown[3].x, cloud_at(260.0f), 0.05f) && shown[0].color[3] == 200 && shown[3].color[3] == 200);
+            }
+        }
+        { // one that ended: less of it in each picture, where it was
+            Replay replay;
+            two_flips(replay, before, after, {0.0f, -40.0f}, {0.0f});
+            for (const float t : {0.25f, 0.5f, 0.75f}) {
+                replay.place_at(t);
+                const auto shown = clouds_shown(replay);
+                MHF_CHECK(shown.size() == 6);
+                if (shown.size() != 6) continue;
+                MHF_CHECK(near(shown[0].x, cloud_at(0.0f), 0.05f) && shown[0].color[3] == 200); // the one that stayed
+                MHF_CHECK(near(shown[3].x, cloud_at(-40.0f), 0.05f) && shown[3].color[3] == static_cast<int>(200.0f * (1.0f - t) + 0.5f));
+            }
+            replay.place_at(1.0f); // the flip as it was drawn
+            MHF_CHECK(clouds_shown(replay).size() == 3);
+        }
+        { // a cloud that stays the same, drawn from other points in the second flip: as strong in every picture, drawn once
+            Replay replay;
+            two_flips(replay, before, after, {10.0f}, {10.2f}, Fade::Alpha, 7, 200, 0xC800u);
+            MHF_CHECK(replay.ready && !replay.softened());
+            for (const float t : {0.25f, 0.5f, 0.75f, 1.0f}) {
+                replay.place_at(t);
+                const auto shown = clouds_shown(replay);
+                MHF_CHECK(shown.size() == 3 && shown[0].color[3] == 200);
+            }
+        }
+        { // one the game itself begins faintly is left as it is
+            Replay replay;
+            two_flips(replay, before, after, {}, {10.0f}, Fade::Alpha, 7, 20);
+            replay.place_at(0.25f);
+            const auto shown = clouds_shown(replay);
+            MHF_CHECK(shown.size() == 3 && shown[0].color[3] == 20);
+        }
+        { // clouds that move on by less than the limit are pairs: they move, at their full strength
+            Replay replay;
+            two_flips(replay, before, after, {0.0f, -80.0f}, {20.0f, -60.0f});
+            MHF_CHECK(!replay.softened() && replay.effects_change()); // the shadows' mask goes with them
+            replay.place_at(0.5f);
+            const auto shown = clouds_shown(replay);
+            MHF_CHECK(shown.size() == 6 && near(shown[0].x, cloud_at(10.0f), 0.05f) && near(shown[3].x, cloud_at(-70.0f), 0.05f) &&
+                      shown[0].color[3] == 200 && shown[3].color[3] == 200);
+        }
+        { // what is not an effect appears as before, and what ended is not drawn again
+            Replay replay;
+            two_flips(replay, before, after, {0.0f, -40.0f}, {0.0f}, Fade::None);
+            MHF_CHECK(!replay.softened() && !replay.effects_change());
+            replay.place_at(0.25f);
+            MHF_CHECK(clouds_shown(replay).size() == 3);
+        }
+        { // no batch of the same state: what ended cannot be drawn
+            Replay replay;
+            two_flips(replay, before, after, {0.0f, -40.0f}, {0.0f}, Fade::Alpha, 8);
+            replay.place_at(0.25f);
+            MHF_CHECK(clouds_shown(replay).size() == 3);
+        }
+        { // no more than so many triangles of what ended
+            Replay replay;
+            std::vector<float> many{0.0f};
+            for (int i = 0; i < 1500; ++i) many.push_back(-0.05f * static_cast<float>(i));
+            // Too many draws without a partner would be a cut.
+            replay.cut_thresholds.min_matched_fraction = 0.0f;
+            two_flips(replay, before, after, many, {0.0f});
+            replay.place_at(0.5f);
+            MHF_CHECK(clouds_shown(replay).size() == 3u + 3u * 1024u);
+        }
+    }
     // ---- 2D: a sprite that slid rigidly is blended, one that stretched or jumped is refused.
     {
         const std::vector<ScreenVertex> before = quad(100, 100), slid = quad(108, 100);
@@ -424,6 +571,41 @@ int main() {
             (void)record_flip(replay, 10.0f, 5000.0f);
             replay.match(0);
             MHF_CHECK(!replay.ready);
+        }
+    }
+
+    // ---- A figure's light (worked out once a flip, in its colours) goes as evenly as the figure moves, however many triangles
+    // it has: from 200 to 100, and its shine from 40 to 80. The scenery beside it keeps its own; with lit_pairs off it steps.
+    for (const bool even : {true, false}) {
+        Replay replay;
+        replay.lit_pairs = even;
+        const auto lit = [&](std::uint8_t colour, std::uint8_t shine) {
+            std::vector<RawTriangle> batch = record_instances(replay, {10.0f});
+            RawTriangle t = batch.back();
+            for (RawVertex &v : t.v) {
+                for (int c = 0; c < 3; ++c) v.color[c] = colour, v.spec[c] = shine;
+            }
+            batch.back() = t;
+            batch.insert(batch.end(), 199, t);
+            return batch;
+        };
+        if (!replay.enabled) break;
+        const std::vector<RawTriangle> first = lit(200, 40);
+        replay.match(0);
+        const std::vector<RawTriangle> second = lit(100, 80);
+        replay.match(0);
+        const std::vector<Batch3d> shown = {{{false}, true, second}}, before = {{{false}, true, first}};
+        replay.prepare(views_of(shown), views_of(before));
+        for (const float moment : {0.25f, 0.5f, 0.75f, 1.0f}) {
+            replay.place_at(moment);
+            const std::span<const ScreenVertex> out = replay.placed(0);
+            MHF_CHECK(out.size() == 3u * 208u);
+            if (out.size() != 3u * 208u) break;
+            const float t = even ? moment : 1.0f;
+            for (const std::size_t at : {std::size_t{24}, out.size() - 1}) {
+                MHF_CHECK(out[at].color[0] == static_cast<int>(200.5f - 100.0f * t) && out[at].spec[0] == static_cast<int>(40.5f + 40.0f * t));
+            }
+            MHF_CHECK(out[0].color[0] == second[0].v[0].color[0]);
         }
     }
 

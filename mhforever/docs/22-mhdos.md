@@ -15,7 +15,9 @@ Monster Hunter 2, known as Dos (PlayStation 2, 2006; released in Japan only), as
 
 The launcher tells a PS2 disc by the `BOOT2` line of its `SYSTEM.CNF`, and the translated copy as it does Portable 3rd's
 (`20-mhp3-module.md` section 2): the first bytes the translation changes in `DATA.BIN` are not the release's. MHForever
-never patches anything; players patch their own image. Both copies use one memory card.
+never patches anything; players patch their own image. The code was made from version 1.03 of the translation (Break Arts):
+with 1.02 the game stays on a black screen (a player's report, 2026-12-28), so the launcher names the version to use when a
+translated copy's program is another one. Both copies use one memory card.
 
 One program serves both. Their code differs in 32 instructions of 8 functions (how wide a letter is, which characters
 take two bytes, where a table of names is, one call the translation sends through its own code), and each of those
@@ -46,10 +48,12 @@ therefore remembers which modules a region has held and how far each one reaches
 ## 3. Settings
 
 The launcher's own settings, under the same names as the other games': internal resolution, texture filtering,
-frame rate (60 unless the player chooses another), fullscreen, widescreen (on unless the player turns it off), volume, the bindings, the analog camera and its two speeds. Dos adds one:
+frame rate (60 unless the player chooses another), fullscreen, widescreen (on unless the player turns it off), volume, the bindings, the analog
+camera with its speeds and the mouse camera. Dos adds one:
 
 - **PSP controls** (`pspControls`, `--psp-controls`): attacks on Triangle and Circle instead of the right stick, which
-  turns the camera, as in the PSP games. The analog camera needs it.
+  turns the camera, as in the PSP games. The analog camera needs it. A tap of Triangle draws the Great Sword with a
+  slash at once, and holding it charges the slash: they are two attacks in Dos, right stick up and right stick down.
 
 All of them can be changed in the game's menu too, and the launcher keeps what was changed there.
 
@@ -58,6 +62,15 @@ attacks are the hunter's own right stick, so they are the same with the PSP cont
 
 The hooks behind them are in `games/mhdos/host/controls.cpp`. They are always installed and call the game's own functions
 when the settings are off.
+
+The mouse camera works with the PSP controls and without them; Android has none, as a drag there is the right stick.
+While the hunter aims, the camera has no buttons, and the mouse and the analog stick move the aim, as in Freedom Unite: the
+D-pad turns the hunter (u16 at +0xE, copy at +0xA4) by 576 a frame and raises the aim (s8 at +0x821, -100 to 100) by 5. The
+byte at +0x6AF is not 0 meanwhile for a bowgun. A bow (class 10) aims for as long as R1 is held with it out, and that byte is
+not for it. Measured with a light bowgun and a bow.
+
+The game takes a push of the stick of less than about 40% for none. With the analog camera on, the pad's angle and push
+(0x6AE0C2, 0x6AE0C6) get the light ones back from the pad's own report (0x24BDC4) before the game hands them out.
 
 ### Frame rate
 
@@ -127,6 +140,21 @@ some hits land exactly there. The last bit then decides, and the console's is it
 (the rest of our arithmetic cuts off, as its FPU mostly does), and 1 times 0.2 or 0.8 gives the value just below. The
 function at `0x3C49E0` follows the console in this. The cases are those Break Arts found and published for emulators
 (break-arts.com/projects/mh2dos_floats); the code is ours.
+
+### Texture packs
+
+A pack in PCSX2's format works as it is: a folder of PNG or DDS images, each named by the texture it replaces
+(`platforms/ps2/tools/texture_names.hpp` has the format). PCSX2 keeps them in `<serial>/replacements`; any folder will do.
+The launcher's Texture pack section takes them (`--texture-pack <folder>`, with `--pack-mipmaps` and `--anisotropy`), and
+achievements work with one.
+
+`platforms/ps2/texture_pack.cpp` makes PCSX2's name for each texture the renderer reads from the console's memory: XXH3 of its
+blocks (of its texels, when it is smaller than a block, only a part of it is used or its format leaves bits of the block to
+others), XXH3 of its palette, and its registers. A texture with mip levels has two names, with them and without, since PCSX2
+takes one or the other by how far it is drawn. Images are loaded off the game's thread and the game's own texture is drawn
+until they are ready. Mip level files (`-mip1`) are not read: *Mipmaps* makes them.
+
+`--dump-textures <folder>` writes every texture the game draws with, once, under those names, to make a pack from.
 
 ### Online play
 

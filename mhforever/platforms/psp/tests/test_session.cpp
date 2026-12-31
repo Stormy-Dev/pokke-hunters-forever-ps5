@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -29,15 +30,20 @@ using mhf::psp::Runtime;
 using mhf::psp::Session;
 
 struct FakeIO final : psp::SessionIO {
-    bool running = true;
+    void rumble(float, float, int) override {}
+    void light(int) override {}
+    std::atomic<bool> running = true;
     host::GamepadState pad;
     std::vector<host::KeyEvent> keys;
     int polls = 0, presents = 0, keymaps = 0;
     std::size_t audio_frames = 0;
     bool mouse_events = false, cursor = false, text_input = true, relative_mouse = false;
 
+    int escape_after = 0; // above 0: Escape comes after that many polls
+
     bool poll() override {
         ++polls;
+        if (escape_after > 0 && --escape_after == 0) keys.push_back({host::KeyEvent::Kind::Escape, {}});
         return running;
     }
     host::GamepadState input() const override { return pad; }
@@ -81,6 +87,7 @@ void open_software(Session &session) {
     session.open = true;
     session.gpu = false;
     session.title = "MHForever - test";
+    session.pauses = false; // these tests poll by hand, on one thread
 }
 
 // One poll of the runtime's host hook, as the scheduler makes them. The hook reads the host every 2 ms at most: this one counts.
@@ -432,7 +439,50 @@ void check_no_graphics_presets() {
 
 } // namespace
 
+// The menu pauses the game: the poll after the one that opens it comes back only once it is closed, and the PSP's clock stood still.
+void check_menu_pauses() {
+    FakeIO io;
+    Session session(io);
+    open_software(session);
+    session.pauses = true;
+    Runtime rt(options());
+    int extra = 0;
+    session.attach(rt, [&extra] { ++extra; });
+    poll_a_while(rt);
+    const int presents = io.presents, extra_before = extra;
+    const std::uint64_t clock = rt.now_us();
+    const auto start = std::chrono::steady_clock::now();
+    io.pad.guide = true;
+    poll(rt);
+    MHF_CHECK(session.menu_open);
+    io.escape_after = 20; // 16 ms apart with the software picture
+    poll(rt);
+    const auto real = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+    MHF_CHECK(!session.menu_open);
+    MHF_CHECK(io.presents > presents + 5); // the menu went on being shown
+    MHF_CHECK(extra <= extra_before + 2);  // the game's own hook did not run
+    MHF_CHECK(real > 200000);
+    MHF_CHECK(rt.now_us() - clock < static_cast<std::uint64_t>(real) / 2u);
+    io.pad.guide = false;
+    poll_a_while(rt);
+    MHF_CHECK(!session.menu_open);
+
+    // The window closed behind the menu: the pause ends too.
+    io.pad.guide = true;
+    io.running = true;
+    std::thread closer([&io] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        io.running = false;
+    });
+    poll(rt);
+    MHF_CHECK(session.menu_open);
+    poll(rt);
+    closer.join();
+    MHF_CHECK(!io.running);
+}
+
 int main() {
+    check_menu_pauses();
     check_screen_display();
     check_settings_saved();
     check_graphics_presets();

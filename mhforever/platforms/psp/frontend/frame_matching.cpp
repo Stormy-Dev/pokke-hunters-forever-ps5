@@ -98,6 +98,26 @@ bool flat(const DrawSummary &d) noexcept {
     const float wide = std::max({x, y, z});
     return wide > 0.0f && std::min({x, y, z}) <= 0.01f * wide;
 }
+bool flat_effect(const DrawSummary &d) noexcept { return !d.skinned && flat(d); }
+// How the axes of a draw's model stand in eye space, each one long; `camera`, when given, takes them on into the next frame's.
+std::array<std::array<float, 3>, 3> axes_of(const DrawSummary &d, const Matrix *camera) noexcept {
+    std::array<std::array<float, 3>, 3> axes{};
+    for (std::size_t a = 0; a < 3u; ++a) {
+        const float *in = d.eye.data() + 4u * a;
+        for (std::size_t k = 0; k < 3u; ++k)
+            axes[a][k] = camera == nullptr ? in[k] : (*camera)[k] * in[0] + (*camera)[4u + k] * in[1] + (*camera)[8u + k] * in[2];
+        const float length = length3(axes[a].data());
+        for (float &v : axes[a]) v = length > 1e-12f ? v / length : 0.0f;
+    }
+    return axes;
+}
+std::array<float, 3> box_of(const DrawSummary &d) noexcept {
+    return {d.world_high[0] - d.world_low[0], d.world_high[1] - d.world_low[1], d.world_high[2] - d.world_low[2]};
+}
+float size_of(const DrawSummary &d) noexcept {
+    const std::array<float, 3> box = box_of(d);
+    return std::max({box[0], box[1], box[2]});
+}
 } // namespace
 
 std::uint64_t Matcher::hash_of(const DrawSummary &draw) noexcept {
@@ -129,6 +149,8 @@ const Matching &Matcher::match(
     out = Matching{};
     out.newer_of = std::move(newer_of);
     out.newer_of.assign(older.size(), -1);
+    if (moved_.size() != older.size()) moved_.assign(older.size(), Moved{});
+    moved_now_.assign(newer.size(), Moved{});
 
     // The newer frame's eligible draws by key, in an open-addressed table
     // rebuilt each frame: each key's draws are chained in drawing order, and
@@ -390,6 +412,7 @@ const Matching &Matcher::match(
 
     if (out.camera_found && thresholds.nearest_instances) pair_nearest_instances(older, newer, thresholds);
 
+    std::uint32_t still_pairs = 0;
     // Each pair's own motion: where the camera's motion would have taken the
     // older draw against where the newer one is, in eye space.
     if (out.camera_found && thresholds.max_own_motion > 0.0f) {
@@ -407,9 +430,52 @@ const Matching &Matcher::match(
             float limit = thresholds.max_own_motion;
             if (shared && !from.skinned && !to.skinned && thresholds.max_flat_effect_motion > 0.0f && flat(from) && flat(to))
                 limit = std::min(limit, thresholds.max_flat_effect_motion);
+            if (!from.skinned && !to.skinned && distance <= 2.0f) ++still_pairs;
+            if (shared && flat_effect(from) && flat_effect(to)) {
+                Moved now{true, {}, {}};
+                const auto axes_from = axes_of(from, &c), axes_to = axes_of(to, nullptr);
+                float straight = 1.0f; // the cosine of the axis that turned most
+                for (std::size_t a = 0; a < 3u; ++a) {
+                    if (length3(axes_from[a].data()) == 0.0f || length3(axes_to[a].data()) == 0.0f) continue;
+                    float cosine = 0.0f;
+                    for (std::size_t k = 0; k < 3u; ++k) cosine += axes_from[a][k] * axes_to[a][k];
+                    straight = std::min(straight, cosine);
+                }
+                const float turn = std::acos(std::clamp(straight, -1.0f, 1.0f)) * 57.29578f;
+                const bool turned = turn > thresholds.max_flat_effect_turn_degrees;
+                const std::array<float, 3> &p = from.eye_translation, box_from = box_of(from), box_to = box_of(to);
+                for (std::size_t k = 0; k < 3u; ++k) {
+                    now.way[k] = to.eye_translation[k] - (c[k] * p[0] + c[4u + k] * p[1] + c[8u + k] * p[2] + c[12u + k]);
+                    now.grown[k] = box_to[k] - box_from[k];
+                }
+                if (turned) limit = -1.0f;
+                else out.max_effect_turn = std::max(out.max_effect_turn, turn);
+                if (!turned && distance > limit && distance <= thresholds.max_own_motion) {
+                    const float size = std::max(size_of(from), size_of(to));
+                    const Moved &was = moved_[i];
+                    bool believed = distance <= thresholds.flat_effect_share * size;
+                    if (!believed && was.known) {
+                        // The way of the flip before, turned with the camera.
+                        std::array<float, 3> off{}, grown{};
+                        for (std::size_t k = 0; k < 3u; ++k) {
+                            off[k] = now.way[k] - (c[k] * was.way[0] + c[4u + k] * was.way[1] + c[8u + k] * was.way[2]);
+                            grown[k] = now.grown[k] - was.grown[k];
+                        }
+                        believed = length3(off.data()) <= thresholds.flat_effect_steady * distance &&
+                                   length3(grown.data()) <= thresholds.flat_effect_steady * size;
+                    }
+                    if (believed) {
+                        limit = distance;
+                        ++out.followed;
+                        out.max_followed_motion = std::max(out.max_followed_motion, distance);
+                    }
+                }
+                moved_now_[static_cast<std::size_t>(partner)] = now;
+            }
             if (distance > limit) {
                 out.newer_of[i] = Matching::kFollowCamera;
                 ++out.rejected;
+                out.refused.push_back({static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(partner), distance});
                 out.max_rejected_motion = std::max(out.max_rejected_motion, distance);
                 if (shared) ++out.rejected_shared;
             } else {
@@ -428,10 +494,19 @@ const Matching &Matcher::match(
             std::clamp(previous_distance_ * thresholds.continuous_growth + thresholds.continuous_distance_margin,
                 max_distance, std::max(max_distance, thresholds.max_continuous_distance));
     }
+    const bool only_more = out.camera_found && out.eligible_newer > out.eligible_older && out.matched >= thresholds.min_kept_draws &&
+        static_cast<float>(out.matched) >= thresholds.min_kept_fraction * static_cast<float>(out.eligible_older);
+    const bool only_less = out.camera_found && out.eligible_newer < out.eligible_older && out.matched >= thresholds.min_left_draws &&
+        static_cast<float>(out.matched) >= thresholds.min_kept_fraction * static_cast<float>(out.eligible_newer) &&
+        out.camera_distance <= thresholds.max_left_camera_distance &&
+        out.camera_angle_degrees <= thresholds.max_left_camera_angle_degrees;
     if (out.eligible_newer == 0u || out.matched == 0u) {
         out.cut = "nothing to blend";
-    } else if (static_cast<float>(out.matched) <
-        thresholds.min_matched_fraction * static_cast<float>(std::max(out.eligible_newer, out.eligible_older))) {
+    } else if (!only_more && !only_less && static_cast<float>(out.matched) <
+            thresholds.min_matched_fraction * static_cast<float>(std::max(out.eligible_newer, out.eligible_older)) &&
+        (still_pairs < thresholds.min_still_pairs ||
+            static_cast<float>(out.matched) <
+                thresholds.min_matched_fraction * static_cast<float>(std::min(out.eligible_newer, out.eligible_older)))) {
         out.cut = "few draws match";
     } else if (out.camera_found && out.camera_angle_degrees > max_angle) {
         out.cut = "camera turned";
@@ -439,6 +514,8 @@ const Matching &Matcher::match(
         out.cut = "camera moved";
     }
     if (out.cut != nullptr) has_previous_camera_ = false;
+    moved_.swap(moved_now_);
+    if (out.cut != nullptr) moved_.clear();
     out.continued = out.cut == nullptr && out.camera_found &&
         (out.camera_angle_degrees > thresholds.max_camera_angle_degrees ||
             out.camera_distance > thresholds.max_camera_distance);
@@ -505,7 +582,8 @@ void Matcher::pair_nearest_instances(
             bool still = true;
             for (std::int32_t k = slot.older_first; k >= 0 && still; k = older_next_[static_cast<std::size_t>(k)]) {
                 const std::int32_t partner = out.newer_of[static_cast<std::size_t>(k)];
-                still = partner >= 0 &&
+                const Moved &moved = moved_[static_cast<std::size_t>(k)];
+                still = partner >= 0 && !(moved.known && length3(moved.way.data()) > 1.0f) &&
                     distance_squared(c, older[static_cast<std::size_t>(k)], newer[static_cast<std::size_t>(partner)]) <=
                         kStillSquared;
             }
@@ -530,13 +608,21 @@ void Matcher::pair_nearest_instances(
         };
         instance_from_.clear();
         instance_to_.clear();
+        bool effects = true;
         for (const std::int32_t k : instance_older_) {
             const DrawSummary &d = older[static_cast<std::size_t>(k)];
-            instance_from_.push_back(carry(d.eye_translation));
-            instance_from_.push_back(d.world_points != 0u ? carry(eye_position(d)) : std::array<float, 3>{});
+            effects = effects && flat_effect(d);
+            // An effect that was moving is looked for where it would be by now: the one behind it may have come to where it was.
+            const auto ahead = [&](std::array<float, 3> p) {
+                for (std::size_t row = 0; row < 3u; ++row) p[row] += moved_[static_cast<std::size_t>(k)].way[row];
+                return carry(p);
+            };
+            instance_from_.push_back(ahead(d.eye_translation));
+            instance_from_.push_back(d.world_points != 0u ? ahead(eye_position(d)) : std::array<float, 3>{});
         }
         for (const std::int32_t k : instance_newer_) {
             const DrawSummary &d = newer[static_cast<std::size_t>(k)];
+            effects = effects && flat_effect(d);
             instance_to_.push_back(d.eye_translation);
             instance_to_.push_back(d.world_points != 0u ? eye_position(d) : std::array<float, 3>{});
         }
@@ -596,17 +682,35 @@ void Matcher::pair_nearest_instances(
                 for (std::size_t b = 0; b < instance_newer_.size() && partner[a] >= 0; ++b)
                     if (instance_newer_[b] == partner[a]) instance_place_[a] = static_cast<std::int32_t>(b);
             }
+            // How each effect's sheet stands, too: those of one cloud have about the same place, and only their turn tells them apart. Blended
+            // into another's, a sheet turned in the pictures between and back at the flip.
+            if (effects) {
+                instance_axes_from_.clear();
+                instance_axes_to_.clear();
+                for (const std::int32_t k : instance_older_) instance_axes_from_.push_back(axes_of(older[static_cast<std::size_t>(k)], &c));
+                for (const std::int32_t k : instance_newer_) instance_axes_to_.push_back(axes_of(newer[static_cast<std::size_t>(k)], nullptr));
+            }
             const auto way = [&](std::size_t a, std::int32_t b) {
                 if (b < 0) return 0.0f;
                 const DrawSummary &from = older[static_cast<std::size_t>(instance_older_[a])];
                 const DrawSummary &to = newer[static_cast<std::size_t>(instance_newer_[static_cast<std::size_t>(b)])];
                 const bool both = from.world_points != 0u && to.world_points != 0u;
+                const std::array<float, 3> &grew = moved_[static_cast<std::size_t>(instance_older_[a])].grown;
                 const std::array<float, 3> &p = instance_from_[2u * a + (both ? 1u : 0u)];
                 const std::array<float, 3> &q = instance_to_[2u * static_cast<std::size_t>(b) + (both ? 1u : 0u)];
                 float sum = 0.0f;
                 for (std::size_t k = 0; k < 3u; ++k) {
-                    const float grown = both ? (to.world_high[k] - to.world_low[k]) - (from.world_high[k] - from.world_low[k]) : 0.0f;
+                    const float grown = both ? (to.world_high[k] - to.world_low[k]) - (from.world_high[k] - from.world_low[k]) - grew[k] : 0.0f;
                     sum += (q[k] - p[k]) * (q[k] - p[k]) + grown * grown;
+                }
+                if (effects) {
+                    const float half = 0.5f * std::min(size_of(from), size_of(to));
+                    const auto &then = instance_axes_from_[a], &now = instance_axes_to_[static_cast<std::size_t>(b)];
+                    for (std::size_t axis = 0; axis < 3u; ++axis)
+                        for (std::size_t k = 0; k < 3u; ++k) {
+                            const float off = half * (now[axis][k] - then[axis][k]);
+                            sum += off * off;
+                        }
                 }
                 return std::sqrt(sum);
             };
@@ -624,6 +728,18 @@ void Matcher::pair_nearest_instances(
                     }
                 }
             }
+            // Effects in a row, each now where the one ahead of it was: as good a way for all of them together is that one stood still for
+            // each and the first went back to the end of the row. As many as before and no longer a way in the order they are drawn:
+            // that order, which the game's pool of them keeps.
+            if (effects && instance_older_.size() == instance_newer_.size()) {
+                float found = 0.0f, in_order = 0.0f;
+                for (std::size_t a = 0; a < instance_place_.size(); ++a) {
+                    found += way(a, instance_place_[a]);
+                    in_order += way(a, static_cast<std::int32_t>(a));
+                }
+                if (in_order <= 1.01f * found + 1.0f)
+                    for (std::size_t a = 0; a < instance_place_.size(); ++a) instance_place_[a] = static_cast<std::int32_t>(a);
+            }
             for (std::size_t a = 0; a < partner.size(); ++a)
                 if (instance_place_[a] >= 0) partner[a] = instance_newer_[static_cast<std::size_t>(instance_place_[a])];
         }
@@ -634,6 +750,7 @@ void Matcher::pair_nearest_instances(
             if (partner[a] >= 0) ++out.matched;
             was = partner[a];
             ++out.repaired;
+            if (effects) ++out.reordered;
         }
     }
 }

@@ -43,6 +43,9 @@ public:
     // OpenGL, issue #216; the GE's core drawing, see vk_backend.hpp). Before open(). False for any other name. Vulkan
     // falls back to OpenGL where it cannot start, also in a build without it.
     bool set_renderer(const std::string &name);
+    // HDR10 on a display that offers it (Vulkan only, off by default): the picture as it is, white at 203 nits, and the flames
+    // brighter. Before open(). Without such a display nothing changes.
+    void set_hdr(bool on);
 
     // Opens the window (hidden = no visible window, for tests). Returns false when no display is available.
     // With `gpu`, the GE draws through OpenGL at `render_scale` times the PSP resolution (software rendering is the
@@ -233,6 +236,11 @@ public:
         bool opengl_only = false;         // upstream's Vulkan renderer does not draw it yet; ours draws everything OpenGL's does, so it is not used
         std::string section{};            // the part of the menu's Enhancements it is in, as in the launcher: "Hunting"
         std::string unit = "%";           // after a slider's number
+        int decimals = 0;                 // how many of that number's digits go after its point
+        // An option of a mod (docs/23-mods.md): it has the Mods tab, and only what the player changes there is saved, as
+        // "mod-option.<name>=<value><tab><mod>".
+        std::string mod{}, mod_option{};
+        bool touched = false;
     };
     void add_game_option(GameOption option);
     // Looks to choose from as a whole (an enhancement, for a console whose power is known): the Video tab starts with a
@@ -271,6 +279,10 @@ public:
     // The large monsters' health at the top middle of the quest HUD (overlay/song_panel.hpp, MonsterHealthPanel), from the
     // `extra` poll: shown with the quest HUD as the songs are; std::nullopt hides it.
     void set_monster_health(std::optional<overlay::MonsterHealthPanel> panel);
+    // The motors of this player's controller (Host::rumble), from the `extra` poll.
+    void rumble(float low, float high, int ms);
+    // The colour of its light (Host::light), from the `extra` poll too.
+    void light(int rgb);
     [[nodiscard]] bool game_input_blocked() const;
     // Mouse look: while `wanted` says so and the game has the input (no menu, system dialog or song placing), the mouse
     // is held in the window and its motion reaches the game's hooks (ControllerState::mouse_x and mouse_y). Asked on the

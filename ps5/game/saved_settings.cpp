@@ -138,11 +138,18 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
     number("option.damageSpread", "--damage-spread", "");
     if (on("option.monsterHealth")) args.push_back("--monster-health");
     if (on("option.monsterHealthNumbers")) args.push_back("--monster-health-numbers"); // shown only with the health on
+    // The controller's vibration is on (normal) unless chosen otherwise.
+    if (value("option.rumble") == nullptr) args.insert(args.end(), {"--rumble", "2"});
+    number("option.rumble", "--rumble", "0");
+    // The controller's light shows the health as embers unless chosen otherwise.
+    if (const std::string *light = value("option.lightBar"); light == nullptr || *light == "true") args.insert(args.end(), {"--light-bar", "1"});
+    number("option.lightBar", "--light-bar", "0");
     // The right stick turns the camera freely, on unless turned off: the game's own camera only jumps in steps.
     if (on_by_default("option.analogCamera")) args.push_back("--analog-camera");
     // The speeds even with the camera off: the menu can turn it on while playing.
     number("option.analogCameraTurnSpeed", "--analog-camera-turn-speed", "100");
     number("option.analogCameraTiltSpeed", "--analog-camera-tilt-speed", "100");
+    number("option.analogAimSpeed", "--analog-aim-speed", "100");
     return args;
 }
 

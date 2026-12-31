@@ -4,9 +4,9 @@ An unofficial fork of [MHForever](https://github.com/Mango77x/MHForever) for a j
 Freedom Unite from your own disc image (Europe `ULES01213` or North America `ULUS10391`): put the `.iso` on the console and start the
 app; the PS5 translates the game itself.
 
-**Modified version**: `mhforever/` is MHForever 0.24.1, changed by Stormy-Dev in December 2026 (a Vulkan renderer with every
+**Modified version**: `mhforever/` is MHForever 0.26.1, changed by Stormy-Dev in December 2026 (a Vulkan renderer with every
 feature of the OpenGL one, split screen for up to four players, the PS5 as a platform, and fixes). The changed files differ from
-[the original](https://github.com/Mango77x/MHForever/tree/740e5740cd8812f44df4bfdc55a0405f08304c58); `ps5/` and `toolchain/` are this project's own.
+[the original](https://github.com/Mango77x/MHForever/tree/6fdeddd1bb3e0e70e03def3d93eb7acf2490abe1); `ps5/` and `toolchain/` are this project's own.
 
 **Neither this repository nor the app contains game data or game code**, and they do not help you get any.
 

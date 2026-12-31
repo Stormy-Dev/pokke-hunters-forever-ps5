@@ -410,5 +410,149 @@ int main() {
         MHF_CHECK(other.match(then, now, {}).newer_of[first + 1u] == static_cast<std::int32_t>(first));
     }
 
+    // Dust a monster throws up as it leaps: flat sheets of one mesh, big and growing, that go their own way.
+    {
+        struct Cloud {
+            float x, size;
+        };
+        const auto clouds = [&](std::initializer_list<Cloud> all, float camera_x = 0.0f) {
+            const Matrix cam = camera(0, camera_x, 0);
+            std::vector<DrawSummary> out = frame(scene, cam, {});
+            for (const Cloud &c : all) {
+                DrawSummary d = draw(0x08B00000u, cam, at(c.x, 0, -900.0f));
+                const float h = 0.5f * c.size, p[3] = {c.x - camera_x - h, -h, -900}, q[3] = {c.x - camera_x + h, -h, -900}, r[3] = {c.x - camera_x, h, -900};
+                add_world_points(d, p, q, r);
+                out.push_back(d);
+            }
+            mark_eligible(out, 0x88000u);
+            return out;
+        };
+        const std::size_t first = scene.props.size();
+        const auto in_order = [&](const Matching &m, std::size_t count) {
+            for (std::size_t k = 0; k < count; ++k)
+                if (m.newer_of[first + k] != static_cast<std::int32_t>(first + k)) return false;
+            return true;
+        };
+        // The leaping Teostra's: 111 a flip, 324, 461 and 599 across. In a row 111 apart, so that each comes to where the one ahead
+        // of it was: they keep to themselves, in the flip after they appear and in the next.
+        const auto one = clouds({{0, 324}, {111, 324}, {222, 324}}), two = clouds({{111, 461}, {222, 461}, {333, 461}}),
+                   three = clouds({{222, 599}, {333, 599}, {444, 599}});
+        {
+            Matcher matcher;
+            const Matching &m = matcher.match(one, two, {});
+            MHF_CHECK(m.rejected == 0 && m.followed == 3u && in_order(m, 3u) && std::fabs(m.max_followed_motion - 111.0f) < 0.5f);
+            const Matching &next = matcher.match(two, three, {});
+            MHF_CHECK(next.rejected == 0 && in_order(next, 3u));
+        }
+        // Moving on, one has ended and another begun behind them: found where they would be by now, not where the next one was.
+        {
+            Matcher matcher;
+            (void)matcher.match(one, two, {});
+            const Matching &m = matcher.match(two, clouds({{111, 324}, {222, 599}, {333, 599}}), {});
+            MHF_CHECK(m.newer_of[first] == static_cast<std::int32_t>(first + 1) && m.newer_of[first + 1] == static_cast<std::int32_t>(first + 2));
+        }
+        // A small one, 63 a flip, a little past the limit: believed as it goes on as before, and with the camera moving; not when it
+        // jumps another way, nor without a flip before.
+        for (const float camera_x : {0.0f, 40.0f}) {
+            Matcher matcher;
+            const auto a = clouds({{0, 100}, {-1500, 100}}), b = clouds({{58, 104}, {-1500, 100}}, camera_x);
+            (void)matcher.match(a, b, {});
+            MHF_CHECK(matcher.match(b, clouds({{121, 108}, {-1500, 100}}, 2.0f * camera_x), {}).newer_of[first] == static_cast<std::int32_t>(first));
+            (void)matcher.match(a, b, {});
+            MHF_CHECK(matcher.match(b, clouds({{-5, 108}, {-1500, 100}}, 2.0f * camera_x), {}).newer_of[first] == Matching::kFollowCamera);
+            matcher.forget_motion();
+            MHF_CHECK(matcher.match(b, clouds({{121, 108}, {-1500, 100}}, 2.0f * camera_x), {}).newer_of[first] == Matching::kFollowCamera);
+        }
+        // Khezu's lightning, 170 to 400 across: about 300 from the one before, at another size each time.
+        {
+            Matcher matcher;
+            const auto a = clouds({{0, 170}, {-1500, 170}}), b = clouds({{300, 400}, {-1500, 170}}), c = clouds({{600, 200}, {-1500, 170}});
+            MHF_CHECK(matcher.match(a, b, {}).newer_of[first] == Matching::kFollowCamera);
+            MHF_CHECK(matcher.match(b, c, {}).newer_of[first] == Matching::kFollowCamera);
+        }
+    }
+
+    // The sheets of one big cloud, each turned its own way about the line of sight and drifting a little: nearer to where another
+    // one was than to its own place. Each keeps to the one that stands as it did, though they are drawn in another order.
+    {
+        const auto sheets = [&](std::initializer_list<std::array<float, 3>> all) { // x, y, turn
+            std::vector<DrawSummary> out = frame(scene, identity(), {});
+            for (const auto &[x, y, turn] : all) {
+                Matrix world = at(x, y, -900.0f);
+                const float r = turn * 3.14159265f / 180.0f;
+                world[0] = std::cos(r), world[1] = std::sin(r), world[4] = -std::sin(r), world[5] = std::cos(r);
+                DrawSummary d = draw(0x08B00000u, identity(), world);
+                const float p[3] = {x - 400, y - 400, -900}, q[3] = {x + 400, y - 400, -900}, s[3] = {x, y + 400, -900};
+                add_world_points(d, p, q, s);
+                out.push_back(d);
+            }
+            mark_eligible(out, 0x88000u);
+            return out;
+        };
+        const std::size_t first = scene.props.size();
+        Matcher matcher;
+        const Matching &m = matcher.match(sheets({{0, 0, 0}, {30, 0, 90}, {60, 0, 200}}), sheets({{90, 0, 203}, {30, 0, 2}, {60, 0, 93}}), {});
+        MHF_CHECK(m.newer_of[first] == static_cast<std::int32_t>(first + 1) && m.newer_of[first + 1] == static_cast<std::int32_t>(first + 2) &&
+                  m.newer_of[first + 2] == static_cast<std::int32_t>(first));
+        MHF_CHECK(m.rejected == 0 && m.max_effect_turn < 4.0f);
+        // Only another one left: not blended into it.
+        Matcher other;
+        const Matching &gone = other.match(sheets({{0, 0, 0}, {900, 0, 0}}), sheets({{10, 0, 120}, {900, 0, 0}}), {});
+        MHF_CHECK(gone.newer_of[first] == Matching::kFollowCamera && gone.newer_of[first + 1] == static_cast<std::int32_t>(first + 1));
+    }
+
+    // A big monster leaps out of the view, and two thirds of the draws go with it: no cut while the world stands where the camera's
+    // motion puts it, nor when it comes back. Another place is one, though all that is drawn of it at first (the hunter) was there.
+    {
+        const auto with_monster = [&](const Matrix &cam) {
+            auto out = frame(scene, cam, {0, 1, 2, 3, 4, 5, 6, 7});
+            for (std::uint32_t k = 0; k < 40u; ++k) {
+                DrawSummary piece = draw(0x08D00000u + k * 0x100u, cam, at(static_cast<float>(k), 0, -500.0f));
+                piece.skinned = true;
+                out.push_back(piece);
+            }
+            mark_eligible(out, 0x88000u);
+            return out;
+        };
+        const auto alone = [&](const Matrix &cam) { return frame(scene, cam, {0, 1, 2, 3, 4, 5, 6, 7}); };
+        Matcher matcher;
+        const Matching &left = matcher.match(with_monster(camera(0, 0, 0)), alone(camera(2.0f, 0, -10.0f)), {});
+        MHF_CHECK(left.cut == nullptr && left.matched == 20u);
+        MHF_CHECK(matcher.match(alone(camera(0, 0, 0)), with_monster(camera(0, 0, 0)), {}).cut == nullptr);
+        Matcher turned;
+        MHF_CHECK(turned.match(with_monster(camera(0, 0, 0)), alone(camera(50.0f, 0, 0)), {}).cut != nullptr);
+        auto hunter = with_monster(camera(0, 0, 0));
+        hunter.erase(hunter.begin(), hunter.begin() + 20);
+        hunter.resize(12);
+        Matcher elsewhere;
+        MHF_CHECK(elsewhere.match(with_monster(camera(0, 0, 0)), hunter, {}).cut != nullptr);
+    }
+
+    // Twice as much is drawn all at once while everything from before is still there, though hardly any of it stands still: no
+    // cut. The other way round, with few draws, or with the camera elsewhere it is one.
+    {
+        const auto pieces = [&](std::uint32_t count, const Matrix &cam) {
+            std::vector<DrawSummary> out;
+            for (std::uint32_t k = 0; k < count; ++k) {
+                DrawSummary piece = draw(0x08D00000u + k * 0x100u, cam, at(static_cast<float>(k), 0, -500.0f));
+                piece.skinned = true;
+                out.push_back(piece);
+            }
+            mark_eligible(out, 0x88000u);
+            return out;
+        };
+        const Matrix rest = camera(0, 0, 0);
+        const auto cut = [&](std::uint32_t before, std::uint32_t now, const Matrix &cam) {
+            Matcher matcher;
+            return matcher.match(pieces(before, rest), pieces(now, cam), {}).cut != nullptr;
+        };
+        MHF_CHECK(!cut(100, 220, rest));
+        MHF_CHECK(cut(220, 100, rest));
+        MHF_CHECK(!cut(433, 211, rest));
+        MHF_CHECK(cut(433, 211, camera(5.0f, 0, 0)));
+        MHF_CHECK(cut(20, 60, rest));
+        MHF_CHECK(cut(100, 220, camera(50.0f, 0, 0)));
+    }
+
     return mhf::test::finish("frame_matching");
 }

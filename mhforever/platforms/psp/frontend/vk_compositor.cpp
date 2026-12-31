@@ -295,6 +295,7 @@ bool Compositor::compose() {
         ready(picture.image);
         PictureLayer &layer = layers[count++];
         layer.set = descriptor(picture.view);
+        layer.own_glow = picture.glow;
         layer.area = {{inner.x, inner.y}, {static_cast<std::uint32_t>(inner.width), static_cast<std::uint32_t>(inner.height)}};
         layer.aspect = static_cast<float>(inner.width) / static_cast<float>(inner.height); // fills it: the view letterboxed
     };

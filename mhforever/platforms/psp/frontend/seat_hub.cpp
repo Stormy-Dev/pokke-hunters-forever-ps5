@@ -365,6 +365,17 @@ void SeatHub::step(host::Host &host) {
                 host.set_seat_padmap(k, *s.padmap);
                 s.padmap.reset();
             }
+            if (s.rumble) {
+                // Player 1 without a controller of their own yet: seat 0's would be another's.
+                if (seat_map_.pad(k) != 0) host.rumble(k, s.rumble->low, s.rumble->high, s.rumble->ms);
+                s.rumble.reset();
+            }
+            // Told again to a controller that takes the seat over.
+            if (const std::uint64_t pad = seat_map_.pad(k); pad != 0 && (s.light != s.light_shown || (pad != s.light_pad && s.light >= 0))) {
+                host.light(k, s.light);
+                s.light_shown = s.light;
+                s.light_pad = pad;
+            }
             // An input bound to an action that just went down: the session says first whether it belongs to the action,
             // so the game does not see it as a button for a step.
             if (k != 0 || !action_pressed) s.input = host.seat_input(k);
@@ -496,6 +507,16 @@ void SeatIO::set_keymap(const host::KeyBindings &bindings) {
 void SeatIO::set_padmap(const host::PadBindings &bindings) {
     std::lock_guard lock(hub_.mutex_);
     hub_.seats_[static_cast<std::size_t>(seat_)].padmap = bindings;
+}
+
+void SeatIO::rumble(float low, float high, int ms) {
+    std::lock_guard lock(hub_.mutex_);
+    hub_.seats_[static_cast<std::size_t>(seat_)].rumble = SeatHub::Seat::Rumble{low, high, ms};
+}
+
+void SeatIO::light(int rgb) {
+    std::lock_guard lock(hub_.mutex_);
+    hub_.seats_[static_cast<std::size_t>(seat_)].light = rgb;
 }
 
 std::vector<host::KeyEvent> SeatIO::take_key_events() {

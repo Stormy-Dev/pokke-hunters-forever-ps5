@@ -9,8 +9,8 @@
 //             [--damage-numbers] [--damage-only-mine] [--damage-style 0|1] [--damage-size N] [--damage-duration MS] [--damage-spread N]
 //             [--sharpness-gauge] [--monster-health [--monster-health-numbers]] [--extract-wiki <file>]
 //             [--smithy-browse [--smithy-layout]]
-//             [--analog-camera [--analog-camera-turn-speed 50-200] [--analog-camera-tilt-speed 0-200]]
-//             [--mouse-camera [--mouse-camera-speed 25-300]]
+//             [--analog-camera [--analog-camera-turn-speed 50-200] [--analog-camera-tilt-speed 0-200]
+//             [--analog-aim-speed 20-200]] [--mouse-camera [--mouse-camera-speed 25-300]]
 //             [--gathering-indicators] [--auto-gathering-tools] [--hold-to-gather]
 //             [--horn-songs [--horn-songs-place next-to-sheet|top-middle|under-names|bottom-left|custom:X,Y]]
 //             [--projected-shadows [--no-whole-map-shadows] [--shadow-quality 0-2] [--shadow-darkness 0-100] [--no-ambient-occlusion]] [--fire original|enhanced]
@@ -31,6 +31,7 @@
 // (launcher/native/install/); developer builds can also point --exe at a file that matches region.toml's dev_executable.
 
 #include "../../shared/enhancements.hpp"
+#include "../../shared/hall_chat.hpp"
 #include "../../shared/sharpness_gauge.hpp"
 #include "fight_bot.hpp"
 #include "game_menu.hpp"
@@ -45,6 +46,7 @@
 #include "key_quests.hpp"
 #include "quest_return.hpp"
 #include "wiki_extract.hpp"
+#include "test_action.hpp"
 #include "texture_images.hpp"
 #include "texture_making.hpp"
 #include "texture_pack.hpp"
@@ -93,8 +95,11 @@
 #include "logic_rate.hpp"
 #include "look_bot.hpp"
 #include "action_state.hpp"
+#include "../../shared/hunter_state.hpp"
 #include "achievement_notices.hpp"
+#include "light_logic.hpp"
 #include "loadouts.hpp"
+#include "rumble_logic.hpp"
 #include "weapon_tree.hpp"
 #include "wide_backdrops.hpp"
 #include "wide_place.hpp"
@@ -159,6 +164,8 @@ struct Switches {
     std::atomic<bool> sharpness_gauge{false};  // --sharpness-gauge
     std::atomic<bool> monster_health{false};   // --monster-health
     std::atomic<bool> monster_health_numbers{false}; // --monster-health-numbers
+    std::atomic<int> rumble{0};                // --rumble
+    std::atomic<int> light_bar{0};             // --light-bar
     std::atomic<int> village_draw_distance{100};     // --village-draw-distance, in percent of the PSP's
 };
 
@@ -487,32 +494,8 @@ constexpr std::uint32_t kPeerCount = 0xEE3, kPeerEntries = 0x57C, kPeerEntrySize
 constexpr std::uint32_t kLobbySlotMacs = 0x50;       // lobby object: the MAC of each player slot, 8 bytes apart
 constexpr std::uint8_t kMessageEquipment = 'E', kMessageVersion = 1;
 constexpr std::size_t kEquipmentMessageSize = 8 + kEquipmentEntries * kEquipmentEntrySize;
-// The hunter's name, for the ad hoc server when the player gave no nickname ("" when none is loaded or it is not mapped):
-// GameSys + 0x4A0, 8 UTF-16 characters.
-std::string hunter_name(Runtime &rt) {
-    std::string name;
-    if constexpr (static_cast<bool>(region::mh_game_sys_ptr)) {
-        auto &m = rt.memory();
-        const std::uint32_t at = m.load32(*region::mh_game_sys_ptr) + 0x4A0;
-        if (!m.contains(at, 16)) return name;
-        for (std::uint32_t i = 0; i < 8; ++i) {
-            const std::uint32_t c = m.load16(at + i * 2);
-            if (c == 0) break;
-            if (c < 0x20 || (c >= 0xD800 && c < 0xE000)) return {}; // not a name
-            if (c < 0x80) {
-                name.push_back(static_cast<char>(c));
-            } else if (c < 0x800) {
-                name.push_back(static_cast<char>(0xC0 | (c >> 6)));
-                name.push_back(static_cast<char>(0x80 | (c & 0x3F)));
-            } else {
-                name.push_back(static_cast<char>(0xE0 | (c >> 12)));
-                name.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
-                name.push_back(static_cast<char>(0x80 | (c & 0x3F)));
-            }
-        }
-    }
-    return name;
-}
+// The hunter's name, for the ad hoc server when the player gave no nickname ("" when none is loaded or it is not mapped).
+std::string hunter_name(Runtime &rt) { return mhf::shared::hunter_name(rt, region::mh_game_sys_ptr.value_or(0), 0x4A0); }
 
 constexpr bool kHallAppearanceMapped = region::mh_game_sys_ptr && region::mh_peer_table_ptr &&
                                        region::mh_lobby_player_queue_ptr && region::mh_lobby_player_leave &&
@@ -1352,23 +1335,24 @@ struct AnalogCamera {
     std::optional<std::uint32_t> tilt_preset_block; // where the curve's preset is written
     float fov_level0 = kFovLevel0;        // the field of view the game last set at level 0, and at levels 1-4
     float fov_other = kFovOther;
-    float aim_turn_rest = 0.0f, aim_raise_rest = 0.0f; // mouse_aim's steps too small for a frame, carried over
+    std::atomic<float> aim_speed{1.0f};   // --analog-aim-speed: a full push moves the aim this many times as fast as the d-pad
+    float aim_turn_rest = 0.0f, aim_raise_rest = 0.0f; // move_aim's steps too small for a frame, carried over
 };
 
 // The camera has copied this frame's buttons from the pad (into s0, its button copy): a0 is 1 when it took them all.
 // Otherwise a menu or a scene has the pad (the camera keeps only L, or nothing), and the stick leaves the camera alone
 // too. The right stick presses the d-pad as well (bowgun aiming reads it), but the camera takes only the d-pad's own
 // presses: a quick push would step its tilt level.
-// Mouse aiming (--mouse-camera, while aiming a bowgun or a bow). Aiming does not move the camera: the d-pad turns the
-// hunter's aim (the camera follows it) by 576 a frame and raises or lowers it by 5 a frame, from -100 to 100 (measured
-// 2026-11-11, EU). While the hunter aims, the camera does not take the whole pad (a0 is 0 in the camera's hook) and
-// the hunter's aim state is 5 (as it starts) or 10; then the mouse turns and raises the aim itself, a frame's
-// motion of kMousePixelsPerPush counting as a frame of the d-pad.
+// Aiming a bowgun or a bow does not move the camera: the d-pad turns the hunter's aim (the camera follows it) by 576 a
+// frame and raises or lowers it by 5 a frame, from -100 to 100 (measured 2026-11-11, EU). While the hunter aims, the
+// camera does not take the whole pad (a0 is 0 in the camera's hook): the mouse and the stick then move the aim (upstream,
+// 2026-12-30, EU), a frame's motion of kMousePixelsPerPush or a full push counting as a frame of the d-pad. A menu takes
+// the pad from the camera too, so a bow counts only while none is open.
 constexpr std::uint32_t kGameSysPlayerSlot = 0x28;      // u8 in GameSys: the player slot this machine plays
 constexpr std::uint32_t kPlayerManagerPlayers = 0x0C;   // Player*[6] in the PlayerManager, by player slot
 constexpr std::uint32_t kPlayerAimYaw = 0x1F4;          // u16 in the Player: where the hunter faces and aims
 constexpr std::uint32_t kPlayerAimYawCopy = 0x320;      // u16: its copy, kept equal while aiming
-constexpr std::uint32_t kPlayerAimState = 0x11B0;       // u8: 5 as the aim starts, 10 while it holds
+constexpr std::uint32_t kPlayerAimScope = 0x564;        // u8: not 0 while a bowgun aims
 constexpr std::uint32_t kPlayerAimHeight = 0x67E;       // s8: the aim's height, -100 (down) to 100 (up)
 constexpr float kAimTurnPerPush = 576.0f, kAimRaisePerPush = 5.0f;
 constexpr int kAimHeightMost = 100;
@@ -1381,10 +1365,119 @@ std::uint32_t local_player(const psprecomp::GuestMemory &memory) {
         const std::uint32_t slot = memory.load8(sys + kGameSysPlayerSlot);
         if (slot >= 6) return 0;
         const std::uint32_t player = memory.load32(manager + kPlayerManagerPlayers + slot * 4);
-        return memory.contains(player, kPlayerAimState + 1) ? player : 0;
+        return memory.contains(player, 0x11B1) ? player : 0;
     } else {
         (void)memory;
         return 0;
+    }
+}
+
+// Debugging (MHF_ARENA=<times>): the first large monster shows each of its attacks and walks (groups 3 and 1) that many times. Only
+// those it has begun by itself: when it begins one it has shown often enough, it does the one shown least instead. With
+// MHF_RUN_NOTE each action is measured ([arena] lines, test_action.hpp).
+void show_monster_moves(Runtime &rt, unsigned times) {
+    if constexpr (region::mh_large_monsters.has_value()) {
+        static thread_local std::map<std::uint32_t, unsigned> &shown = *new std::map<std::uint32_t, unsigned>; // by monster, step and group
+        static thread_local std::uint32_t last = 0;
+        auto &m = rt.memory();
+        const std::uint32_t e = m.contains(*region::mh_large_monsters, 4) ? m.load32(*region::mh_large_monsters) : 0;
+        if (e == 0 || !m.contains(e, 0x420)) {
+            last = 0;
+            mhf::psp::test_action = 0;
+            return;
+        }
+        const std::uint32_t kind = std::uint32_t{m.load8(e + 0x1E8)} << 16;
+        std::uint32_t action = kind | m.load16(e + 0x298);
+        const std::uint32_t group = action & 255u;
+        if (action != last && (group == 1 || group == 3)) {
+            unsigned &own = shown[action]; // (a new one is 0)
+            if (own >= times) {
+                auto least = shown.end();
+                for (auto it = shown.lower_bound(kind); it != shown.end() && (it->first & 0xFF0000u) == kind; ++it)
+                    if ((it->first & 255u) == group && (least == shown.end() || it->second < least->second)) least = it;
+                if (least != shown.end() && least->second < own) {
+                    action = least->first;
+                    m.store8(e + 0x298, static_cast<std::uint8_t>(action));
+                    m.store8(e + 0x299, static_cast<std::uint8_t>(action >> 8));
+                    for (std::uint32_t at = 0x1D5; at <= 0x1D7; ++at) m.store8(e + at, std::uint8_t{0});
+                }
+            }
+            if (++shown[action] == 1) {
+                std::fprintf(stderr, "[arena] %.2f s monster %u: action %u/%u is new, %zu seen\n", static_cast<double>(rt.now_us()) / 1e6,
+                             kind >> 16, action & 255u, action >> 8 & 255u, shown.size());
+            }
+        }
+        last = action;
+        mhf::psp::test_action = action;
+    }
+}
+
+// Debugging (MHF_MONSTER_MOVE=<group>/<step>): the first large monster does this one move again and again, instead of each attack
+// (group 3) or walk (group 1) it begins, so that two versions can be compared leap for leap. A step begins as the game begins
+// one: the two bytes written and the stages after +0x1D5 cleared (fight_bot.hpp).
+void repeat_monster_move(Runtime &rt) {
+    if constexpr (region::mh_large_monsters.has_value()) {
+        static const std::uint32_t wanted = [] {
+            unsigned group = 0, step = 0;
+            const char *e = std::getenv("MHF_MONSTER_MOVE");
+            return e != nullptr && std::sscanf(e, "%u/%u", &group, &step) == 2 && group < 256 && step < 256 ? group | step << 8 : 0u;
+        }();
+        static const unsigned arena = std::getenv("MHF_ARENA") != nullptr ? static_cast<unsigned>(std::atoi(std::getenv("MHF_ARENA"))) : 0u;
+        if (arena != 0) return show_monster_moves(rt, arena);
+        if (wanted == 0) return;
+        static thread_local std::uint32_t last = 0;
+        auto &m = rt.memory();
+        const std::uint32_t e = m.contains(*region::mh_large_monsters, 4) ? m.load32(*region::mh_large_monsters) : 0;
+        if (e == 0 || !m.contains(e, 0x420)) return;
+        const std::uint32_t action = m.load16(e + 0x298);
+        if (action != last && action != wanted && ((action & 255u) == 1 || (action & 255u) == 3)) {
+            m.store8(e + 0x298, static_cast<std::uint8_t>(wanted));
+            m.store8(e + 0x299, static_cast<std::uint8_t>(wanted >> 8));
+            for (std::uint32_t at = 0x1D5; at <= 0x1D7; ++at) m.store8(e + at, std::uint8_t{0});
+            std::fprintf(stderr, "[move] %.2f s action %u/%u made %u/%u\n", static_cast<double>(rt.now_us()) / 1e6, action & 255u, action >> 8, wanted & 255u, wanted >> 8);
+        }
+        last = m.load16(e + 0x298);
+    }
+}
+
+// Debugging (MHF_RUMBLE_LOG=1): each action a large monster begins, and what the hunter does then.
+void trace_monster_actions(Runtime &rt, std::uint32_t hunter) {
+    if constexpr (region::mh_large_monsters.has_value()) {
+        static thread_local std::array<std::uint32_t, 3> last{};
+        const auto &m = rt.memory();
+        for (std::uint32_t i = 0; i < last.size(); ++i) {
+            const std::uint32_t at = *region::mh_large_monsters + i * 4;
+            const std::uint32_t e = m.contains(at, 4) ? m.load32(at) : 0;
+            if (e == 0 || !m.contains(e, 0x420)) continue;
+            const std::uint32_t action = m.load16(e + 0x298);
+            if (action == last[i]) continue;
+            last[i] = action;
+            std::fprintf(stderr, "[rumble] %.2f s monster %u kind %u action %u/%u, hunter %u/%u\n", static_cast<double>(rt.now_us()) / 1e6, i,
+                         m.load8(e + 0x1E8), action & 255u, action >> 8, m.load8(hunter + 0x298), m.load8(hunter + 0x299));
+        }
+    }
+}
+
+// Debugging (MHF_RUMBLE_LOG=1): each of the hunter's actions that is a monster's doing (group 2), how long it lasts, and
+// what the monsters do as it begins: which steps are a roar, wind or a tremor.
+void trace_hunter_action(Runtime &rt, std::uint32_t hunter) {
+    if constexpr (region::mh_large_monsters.has_value()) {
+        static thread_local std::uint32_t last = 0;
+        static thread_local double since = 0.0;
+        const auto &m = rt.memory();
+        const std::uint32_t action = m.load16(hunter + 0x298);
+        if (action == last) return;
+        const double now = static_cast<double>(rt.now_us()) / 1e6;
+        if ((last & 255u) == 2) std::fprintf(stderr, "[rumble] %.2f s held 2/%u for %.2f s\n", now, last >> 8, now - since);
+        last = action, since = now;
+        if ((action & 255u) != 2) return;
+        std::fprintf(stderr, "[rumble] %.2f s hold 2/%u begins, health %d;", now, action >> 8, static_cast<std::int16_t>(m.load16(hunter + 0x2E4)));
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            const std::uint32_t at = *region::mh_large_monsters + i * 4;
+            const std::uint32_t e = m.contains(at, 4) ? m.load32(at) : 0;
+            if (e != 0 && m.contains(e, 0x420)) std::fprintf(stderr, " kind %u %u/%u", m.load8(e + 0x1E8), m.load8(e + 0x298), m.load8(e + 0x299));
+        }
+        std::fprintf(stderr, "\n");
     }
 }
 
@@ -1685,6 +1778,19 @@ void autotest_frame(Runtime &rt) {
         // Which task overlay runs (an address in its code: the image starts with a header).
         const mhf::psp::Program *task = rt.active_overlay_at(*region::mh_wiki_lobby_overlay_address + 0x1000);
         const std::string_view task_name = task != nullptr ? std::string_view(task->name) : std::string_view();
+        // MHF_BARE=1: the test hunter goes to the quest without armour (only the weapon, and that without decorations), so
+        // without the skills against roars, wind and tremors.
+        static const bool bare = std::getenv("MHF_BARE") != nullptr;
+        if (const std::uint32_t game = m.load32(*region::mh_game_sys); bare && !task_name.empty() && task_name != "mhfu_ovl_game_task" && game != 0 &&
+                                                                       m.contains(game + kGameSysEquipment, kEquipmentEntries * kEquipmentEntrySize)) {
+            bool told = true; // nothing to take off
+            for (std::uint32_t i = 1; i < kEquipmentEntries; ++i) told = told && m.load16(game + kGameSysEquipment + i * kEquipmentEntrySize + 2) == 0;
+            for (std::uint32_t i = 0; i < kEquipmentEntries; ++i) {
+                const std::uint32_t entry = game + kGameSysEquipment + i * kEquipmentEntrySize;
+                if (!told) std::fprintf(stderr, "[auto] bare: entry %u kind %u piece %u id %u %08X %08X\n", i, m.load8(entry), m.load8(entry + 1), m.load16(entry + 2), m.load32(entry + 4), m.load32(entry + 8));
+                for (std::uint32_t b = i == 0 ? 6 : 2; b < kEquipmentEntrySize; ++b) m.store8(entry + b, 0);
+            }
+        }
         static thread_local bool driving = false; // the stick and buttons are this function's
         const auto release = [&] {
             if (driving) g_auto_lx = g_auto_ly = 0, g_auto_buttons = 0;
@@ -2018,7 +2124,9 @@ void autotest_frame(Runtime &rt) {
             if (monster == m.load32(table)) mhf::mhfu::giant_bones(m, table, monster, bones, bone_count);
             // The bot walks: a put only for a long way that lasts (a quick monster, Kirin, keeps jumping 1500 away and
             // back; a throw sends the hunter far too), or when stuck. MHF_FAIR: never.
-            const double far = bone_count > 0 ? 3500.0 : 2500.0;
+            // MHF_ARENA: kept in sight of the monster.
+            static const bool arena = std::getenv("MHF_ARENA") != nullptr;
+            const double far = bone_count > 0 ? 3500.0 : arena ? 1200.0 : 2500.0;
             if (dist <= far) near_since = game_seconds;
             const bool far_away = game_seconds - near_since > 3.0 && game_seconds - teleported_at > 3.0;
             if (!fair && (far_away || stuck)) {
@@ -2603,33 +2711,42 @@ void trace_hunter(Runtime &rt) {
                  f(0x200), f(0x204), f(0x208), f(0x90), f(0x94), f(0xD4), f(0x9C));
 }
 
-void mouse_aim(Runtime &rt, AnalogCamera &cam, float dx, float dy) {
+// The stick's push for the aim along an axis, -1 to 1. Squared, so that a light push makes a fine correction.
+float aim_push(float axis) {
+    const float push = stick_push(axis);
+    return std::copysign(push * push, axis);
+}
+
+// Moves the aim by a push along each axis (right and down positive, 1 as a frame of the d-pad). False when the hunter is
+// not aiming.
+bool move_aim(Runtime &rt, AnalogCamera &cam, bool bow, float x, float y) {
     auto &memory = rt.memory();
     const std::uint32_t player = local_player(memory);
-    const std::uint32_t state = player != 0 ? memory.load8(player + kPlayerAimState) : 0u;
-    if (state != 5u && state != 10u) { // 5 as the aim starts, 10 while it holds
+    const bool aiming = player != 0u && (memory.load8(player + kPlayerAimScope) != 0u ||
+                                         (bow && (mhf::psp::controller_state(rt).buttons & mhf::psp::buttons::kRTrigger) != 0u));
+    if (!aiming) {
         cam.aim_turn_rest = cam.aim_raise_rest = 0.0f;
-        return;
+        return false;
     }
-    const float speed = cam.mouse_speed.load() / kMousePixelsPerPush;
     // Left turns the aim up the angle, as the d-pad's Left; a turn and a raise too small for a whole step carry over.
-    const float turn = std::clamp(-dx * speed, -kMouseMostPush, kMouseMostPush) * kAimTurnPerPush + cam.aim_turn_rest;
+    const float turn = -x * kAimTurnPerPush + cam.aim_turn_rest;
     // Keep a stationary axis still: rounding its carried half-step again would reverse the last step.
-    const long whole_turn = dx == 0.0f ? 0L : std::lround(turn);
+    const long whole_turn = x == 0.0f ? 0L : std::lround(turn);
     cam.aim_turn_rest = turn - static_cast<float>(whole_turn);
     if (whole_turn != 0) {
         const auto yaw = static_cast<std::uint16_t>(memory.load16(player + kPlayerAimYaw) + static_cast<std::uint16_t>(whole_turn));
         memory.store16(player + kPlayerAimYaw, yaw);
         memory.store16(player + kPlayerAimYawCopy, yaw);
     }
-    const float raise = std::clamp(-dy * speed, -kMouseMostPush, kMouseMostPush) * kAimRaisePerPush + cam.aim_raise_rest;
-    const long whole_raise = dy == 0.0f ? 0L : std::lround(raise);
+    const float raise = -y * kAimRaisePerPush + cam.aim_raise_rest;
+    const long whole_raise = y == 0.0f ? 0L : std::lround(raise);
     cam.aim_raise_rest = raise - static_cast<float>(whole_raise);
     if (whole_raise != 0) {
         const int height = std::clamp(static_cast<int>(static_cast<std::int8_t>(memory.load8(player + kPlayerAimHeight))) +
                                           static_cast<int>(whole_raise), -kAimHeightMost, kAimHeightMost);
         memory.store8(player + kPlayerAimHeight, static_cast<std::uint8_t>(static_cast<std::int8_t>(height)));
     }
+    return true;
 }
 
 // --widescreen. The game's 3D camera keeps its aspect ratio (width over height) at camera + 8, which the projection reads
@@ -2879,6 +2996,10 @@ void director_view(Runtime &rt, std::uint32_t camera) {
     float fx = hx, fy = hy + kLift, fz = hz, range = dc.dist * 0.7f, yaw = yaw_now;
     static const float orbit = env_float("MHF_DIRECTOR_ORBIT", 0.0f) * 0.017453293f;
     const std::uint32_t monster = orbit != 0.0f ? 0u : director_monster(m, zone, hx, hz);
+    if (monster != 0 && m.load8(monster + 0x298) == 6) { // its entrance (Akantor, Ukanlos) has the game's own camera: the two would take turns
+        dc.placed = false;
+        return;
+    }
     float apart = 0.0f;
     if (monster != 0) {
         const float mx = f32(monster + kObjectPosition), my = f32(monster + kObjectPosition + 4);
@@ -3033,8 +3154,23 @@ void on_camera_buttons_copied(Runtime &rt, Context &ctx) {
     cam.mouse_dx = mouse ? static_cast<float>(dx) : 0.0f;
     cam.mouse_dy = mouse ? static_cast<float>(dy) : 0.0f;
     if (!mouse) cam.turn_rest = 0.0f;
-    // The camera does not have the pad: the hunter may be aiming, and then the mouse moves the aim.
-    if (cam.on.load() && cam.mouse.load() && ctx.gpr[kRegA0] != 1u) mouse_aim(rt, cam, static_cast<float>(dx), static_cast<float>(dy));
+    // The camera does not have the pad: the hunter may be aiming, and then the mouse and the stick move the aim. The stick
+    // is not the d-pad for the game meanwhile, which would move the aim as well, at full speed.
+    bool stick_aims = false;
+    if (cam.on.load() && ctx.gpr[kRegA0] != 1u) {
+#if defined(MHF_HAS_FRONTEND)
+        const mhf::host::ActionState state = mhf::mhfu::action_state(rt);
+        const bool bow = state.now == mhf::host::when::kDrawn && state.weapon == mhf::shared::kBowClass;
+#else
+        const bool bow = false;
+#endif
+        const float speed = cam.mouse.load() ? cam.mouse_speed.load() / kMousePixelsPerPush : 0.0f, stick = cam.aim_speed.load();
+        const auto push = [&](double motion, float axis) {
+            return std::clamp(static_cast<float>(motion) * speed, -kMouseMostPush, kMouseMostPush) + aim_push(axis) * stick;
+        };
+        stick_aims = move_aim(rt, cam, bow, push(dx, pad.right_stick_x), push(dy, pad.right_stick_y));
+    }
+    mhf::psp::set_stick_presses_dpad(rt, !stick_aims);
     if (!cam.has_pad) return;
     constexpr std::uint32_t kDpad =
         mhf::psp::buttons::kUp | mhf::psp::buttons::kDown | mhf::psp::buttons::kLeft | mhf::psp::buttons::kRight;
@@ -3467,6 +3603,9 @@ struct GameSetup {
     bool key_quests = false; // --key-quests: a label on the key quests at the quest counters
     bool fast_transitions = false; // --fast-transitions: no waiting between frames on the black and loading screens
     bool hall_chat = false; // --hall-chat: the players of a hall write to each other (T key), over the ad hoc server
+    bool hdr = false;                  // --hdr <0|1>: HDR10 where the display and its driver offer it (Vulkan)
+    int rumble = 0;                    // --rumble <1-3>: the controller vibrates with the hunt, soft to strong (rumble_logic.hpp)
+    int light_bar = 0;                 // --light-bar <1-2>, embers or jade: the controller's light shows the hunter's health (light_logic.hpp)
     bool smooth_music_changes = false; // --smooth-music-changes: no standing still while the old music plays out
     bool loadouts = false; // --loadouts: item sets and equipment set pages from an item box's menu (loadouts.hpp)
     // --weapon-tree, --weapon-tree-all: the smithy's Create and Improve Weapon open a weapon tree (weapon_tree.hpp)
@@ -3484,6 +3623,7 @@ struct GameSetup {
     bool smithy_layout = false; // --smithy-layout: with Info open, Info on the left and the list with materials on the right
     bool analog_camera = false; // --analog-camera: the right stick turns and tilts the camera by how far it is pushed
     float turn_speed = 1.0f, tilt_speed = 1.0f; // --analog-camera-turn-speed, --analog-camera-tilt-speed (AnalogCamera)
+    float aim_speed = 1.0f;                     // --analog-aim-speed
     bool mouse_camera = false; // --mouse-camera: the mouse turns and tilts the camera too
     float mouse_speed = 1.0f;  // --mouse-camera-speed
     bool log_overlays = true;  // --quiet-overlays: off
@@ -3606,6 +3746,8 @@ GameSetup parse_args(int argc, char **argv) {
             s.turn_speed = static_cast<float>(std::clamp(std::stoi(argv[++i]), 50, 200)) / 100.0f; // in percent
         else if (a == "--analog-camera-tilt-speed" && i + 1 < argc)
             s.tilt_speed = static_cast<float>(std::clamp(std::stoi(argv[++i]), 0, 200)) / 100.0f; // in percent; 0: the D-pad only
+        else if (a == "--analog-aim-speed" && i + 1 < argc)
+            s.aim_speed = static_cast<float>(std::clamp(std::stoi(argv[++i]), 20, 200)) / 100.0f; // in percent
         else if (a == "--mouse-camera") s.mouse_camera = true; // enhancement, off by default; works with --analog-camera
         else if (a == "--mouse-camera-speed" && i + 1 < argc)
             s.mouse_speed = static_cast<float>(std::clamp(std::stoi(argv[++i]), 25, 300)) / 100.0f; // in percent
@@ -3617,6 +3759,9 @@ GameSetup parse_args(int argc, char **argv) {
         else if (a == "--sharpness-gauge") s.sharpness_gauge = true; // enhancement, off by default
         else if (a == "--monster-health") s.monster_health = true; // enhancement, off by default
         else if (a == "--monster-health-numbers") s.monster_health_numbers = true;
+        else if (a == "--hdr" && i + 1 < argc) s.hdr = std::string_view(argv[++i]) != "0"; // enhancement, off by default
+        else if (a == "--rumble" && i + 1 < argc) s.rumble = std::clamp(std::stoi(argv[++i]), 0, 3); // enhancement, off by default
+        else if (a == "--light-bar" && i + 1 < argc) s.light_bar = std::clamp(std::stoi(argv[++i]), 0, 2); // enhancement, off by default
         else if (a == "--horn-songs-place" && i + 1 < argc) s.horn_songs_place = argv[++i];
         else if (a == "--music-volume" && i + 1 < argc) options.music_volume = std::clamp(std::stoi(argv[++i]), 0, 100);
         else if (a == "--sfx-volume" && i + 1 < argc) options.sfx_volume = std::clamp(std::stoi(argv[++i]), 0, 100);
@@ -3916,6 +4061,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
     AnalogCamera &camera = runtime.state<AnalogCamera>();
     camera.turn_speed = setup.turn_speed;
     camera.tilt_speed = setup.tilt_speed;
+    camera.aim_speed = setup.aim_speed;
     camera.mouse = setup.mouse_camera;
     camera.mouse_speed = setup.mouse_speed;
     TrueWeaponValues &weapon_values = runtime.state<TrueWeaponValues>();
@@ -4201,6 +4347,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
     mhf::psp::Frontend &frontend = shared.frontend->player(player);
     bool shown = shared.split_open;
     if (!shown) {
+        frontend.set_hdr(setup.hdr);
         if (!frontend.set_renderer(setup.renderer)) {
             std::fprintf(stderr, "[mhfu] --renderer %s: not a renderer (gl, vulkan)\n", setup.renderer.c_str());
             return 2;
@@ -4277,7 +4424,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
         if (damage.mapped()) {
             for (auto &option : damage.options()) frontend.add_enhancement("Hunting", std::move(option));
         }
-        extra = [&frontend, &switches, &gather, &damage, rt = &runtime, songs = mhf::mhfu::HornSongs{}, read_at = std::uint64_t{0}, guide_reads = std::uint32_t{0},
+        extra = [&frontend, &switches, &gather, &damage, rt = &runtime, songs = mhf::mhfu::HornSongs{}, rumble = mhf::mhfu::RumbleLogic{}, light = mhf::mhfu::LightLogic{}, alone = shared.players == 1, read_at = std::uint64_t{0}, guide_reads = std::uint32_t{0},
                  monsters = std::make_shared<mhf::mhfu::MonsterHealthReader>(std::move(monster_names)),
                  previous = std::move(extra)]() mutable {
             const std::uint64_t now = rt->now_us();
@@ -4294,6 +4441,41 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
                 damage.set_hints(std::move(text), std::move(sprites));
             }
             if (refresh || damage.due(now)) damage.refresh(frontend, *rt, now);
+            const std::uint32_t hunter = damage.feel && damage.visible(*rt) && !frontend.game_input_blocked() ? local_player(rt->memory()) : 0;
+            if (hunter == 0) {
+                rumble.reset();
+            } else {
+                const auto &m = rt->memory();
+                const auto s16 = [&](std::uint32_t at) { return static_cast<int>(static_cast<std::int16_t>(m.load16(hunter + at))); };
+                const mhf::mhfu::RumbleView view{s16(kObjectHealth), s16(kObjectHealthMost), m.load8(hunter + 0x298), m.load8(hunter + 0x299),
+                                                   static_cast<double>(now) / 1e6};
+                static const bool log = std::getenv("MHF_RUMBLE_LOG") != nullptr;
+                if (log) trace_monster_actions(*rt, hunter), trace_hunter_action(*rt, hunter);
+                repeat_monster_move(*rt);
+                // The test bot's fights are not to shake a controller lying about.
+                static const bool bot = std::getenv("MHF_FIGHT") != nullptr && !log;
+                if (const auto pulse = rumble.next(view, bot ? 0.0f : mhf::mhfu::rumble_strength(switches.rumble))) {
+                    if (log) std::fprintf(stderr, "%s [rumble] %.2f %.2f %d ms: health %d/%d, action %u/%u\n", switches.log_tag.c_str(),
+                                          pulse->low, pulse->high, pulse->ms, view.health, view.health_most, view.group, view.step);
+                    frontend.rumble(pulse->low, pulse->high, pulse->ms);
+                }
+            }
+            {
+                using mhf::mhfu::LightPlace;
+                mhf::mhfu::LightView view;
+                if (switches.light_bar != 0 && damage.in_quest(*rt)) {
+                    const auto &m = rt->memory();
+                    const std::uint32_t own = local_player(m);
+                    view.place = own != 0 ? LightPlace::Quest : LightPlace::Paused;
+                    if (own != 0) view.health = static_cast<std::int16_t>(m.load16(own + kObjectHealth)), view.health_most = static_cast<std::int16_t>(m.load16(own + kObjectHealthMost));
+                }
+                if (const auto colour = light.next(view, static_cast<mhf::mhfu::LightStyle>(switches.light_bar.load()), alone, static_cast<double>(now) / 1e6)) {
+                    static const bool log = std::getenv("MHF_LIGHT_LOG") != nullptr;
+                    if (log) std::fprintf(stderr, "%s [light] %.2f s %06X health %d/%d\n", switches.log_tag.c_str(), static_cast<double>(now) / 1e6,
+                                          static_cast<unsigned>(*colour) & 0xFFFFFFu, view.health, view.health_most);
+                    frontend.light(*colour);
+                }
+            }
             if (previous) previous();
         };
         if (region::mh_gathering_probe && region::mh_gathering_interact) {
@@ -4307,6 +4489,19 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
         }
         if (region::mh_gathering_probe && region::mh_gathering_interact && region::mh_pad_pressed) {
             mhf::shared::offer_hold_to_gather(frontend, gather.hold_to_gather);
+        }
+        if (damage.mapped()) {
+            switches.rumble = setup.rumble;
+            damage.feel = setup.rumble > 0;
+            frontend.add_enhancement("Hunting", {"rumble", "Vibration",
+                                      "The controller vibrates when a hard hit lands on you or throws you off your feet.", false,
+                                      setup.rumble, 0, 3, 1, "",
+                                      [&switches, &damage](int v) { switches.rumble = v, damage.feel = v > 0; },
+                                      {{0, "Off"}, {1, "Soft"}, {2, "Normal"}, {3, "Strong"}}});
+            switches.light_bar = setup.light_bar;
+            frontend.add_enhancement("Hunting", {"lightBar", "Light bar", "In a quest the controller's light shows your health: a camp fire that burns down, or green to red.", false,
+                                      setup.light_bar, 0, 2, 1, "", [&switches](int v) { switches.light_bar = v; },
+                                      {{0, "Off"}, {1, "Embers"}, {2, "Green to red"}}});
         }
         // Read at the start only: the switch is kept for the next one (without a launcher, as on the PS5, the only place to set it).
         frontend.add_enhancement("Faster start", {"skipIntro", "Skip intro", "Starts at the title screen, without the logos and the opening movie. From the next start.",
@@ -4373,11 +4568,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
                                       [rt = &runtime](int v) { mhf::mhfu::set_key_quests(*rt, v != 0); }});
         }
         if (!options.adhoc_server.empty()) {
-            frontend.offer_hall_chat(setup.hall_chat);
-            frontend.add_enhancement("Village and hall", {"hallChat", "Hall chat",
-                                      "Write to the hunters of your online hall with the T key, or from the Online tab. Their messages show in the corner.",
-                                      false, setup.hall_chat ? 1 : 0, 0, 1, 1, "",
-                                      [&frontend](int v) { frontend.offer_hall_chat(v != 0); }});
+            mhf::shared::offer_hall_chat(frontend, setup.hall_chat);
         }
         frontend.add_enhancement("Faster start", {"fastSupplyBox", "Fast supply box",
                                   "Shortens the delay between items taken from the supply box.",
@@ -4389,7 +4580,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
                                   [&switches](int v) { switches.village_draw_distance = v; }});
         {
             frontend.add_game_option({"analogCamera", "Analog camera",
-                                      "The right stick turns and tilts the camera in proportion to how far it is pushed.",
+                                      "The right stick moves the camera and the aim of ranged weapons in proportion to how far it is pushed.",
                                       false, camera.on ? 1 : 0, 0, 1, 1, "",
                                       [&camera](int v) { camera.on = v != 0; }});
             frontend.add_game_option({"analogCameraTurnSpeed", "Camera turn speed", "100% matches the D-pad.", true,
@@ -4399,6 +4590,9 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
                                       "Tilt speed at full stick deflection. 0% leaves the tilt to the D-pad.",
                                       true, percent(camera.tilt_speed), 0, 200, 10, "analogCamera",
                                       [&camera](int v) { camera.tilt_speed = static_cast<float>(v) / 100.0f; }});
+            frontend.add_game_option({"analogAimSpeed", "Aim speed", "Aiming speed at full stick deflection. 100% matches the D-pad.",
+                                      true, percent(camera.aim_speed), 20, 200, 10, "analogCamera",
+                                      [&camera](int v) { camera.aim_speed = static_cast<float>(v) / 100.0f; }});
 #if defined(__ANDROID__) // a finger's drag arrives as the mouse's motion (platforms/android/touch_pad.cpp)
             constexpr const char *kDragCamera = "Touch camera", *kDragSpeed = "Touch sensitivity";
             constexpr const char *kDragCameraDetail = "Dragging on the right side controls the camera and bow and bowgun aiming.";
@@ -4453,6 +4647,7 @@ int run_game(const GameSetup &setup) {
     if (setup.players > 1) {
         mhf::psp::Frontend &frontend = *shared.frontend;
         const std::string title = window_title(setup.options.disc_image);
+        frontend.set_hdr(setup.hdr);
         const bool opened =
             frontend.set_renderer(setup.renderer) &&
             (setup.drop_in ? frontend.open_drop_in(setup.players, title.c_str(), false, 2, setup.render_scale, setup.fullscreen,

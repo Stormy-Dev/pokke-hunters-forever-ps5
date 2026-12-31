@@ -51,7 +51,7 @@ void main() {
     float shade = mix(own.r, sum.x, clamp(sum.y * 4.0, 0.0, 1.0));
     // Before the effects' mask: the occlusion is the ground's as the shadow is, and hung as a dark streak in the dust before it.
     if (s.ints.w != 0) shade *= open_to_the_sky(ip * s.ints.x, here);
-    vec4 m = s.ints.z != 0 && shade < 1.0 ? texelFetch(u_mask, ip * s.ints.x, 0) : vec4(0.0);
+    vec4 m = s.ints.z != 0 && shade < 1.0 ? texelFetch(u_mask, ip * s.ints.x / s.ints.z, 0) : vec4(0.0);
     if (m.r + m.g > 0.0) {
         float behind = here - abs(eye_z(m.a)), covered = m.r * clamp((behind - 20.0) / 30.0, 0.0, 1.0);
         if (behind > -2.0) covered = 1.0 - (1.0 - covered) * (1.0 - m.g);

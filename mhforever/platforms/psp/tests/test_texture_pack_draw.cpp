@@ -23,8 +23,11 @@
 #include "fire.hpp"
 #include "host/sdl_host.hpp"
 #include "vk_backend.hpp"
+#include "vk_compositor.hpp"
+#include "vk_view.hpp"
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -134,36 +137,44 @@ public:
     }
     // The first of 4 x 4 pictures of `texture` on an upright sheet in 3D, 500 from the eye, from 100,100 to 200,200 on the
     // screen, added as light.
-    void fire_sheet(const Texture &texture) {
+    // `layer`: the game's; `mode`: how it is blended.
+    void fire_sheet(const Texture &texture, std::uint32_t layer = DrawInfo::kNoLayer, std::uint32_t mode = 0x0A2u, float x = 100.0f) {
         state(texture);
         const std::uint32_t words[] = {
             0x12u << 24u,                // not through mode
             (0x21u << 24u) | 1u,         // blended:
-            (0xDFu << 24u) | 0x0A2u,     // source alpha, and all of what is there
+            (0xDFu << 24u) | mode,       // source alpha, and all of what is there
             (0xE1u << 24u) | 0xFFFFFFu,
             (0xC9u << 24u) | 0x100u,     // times the colour, with its alpha
             0x0Cu << 24u,
         };
         run(words, sizeof words);
         DrawInfo info;
+        info.layer = layer;
         info.world = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -500};
         info.view = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
         info.projection[0] = 1.5f, info.projection[5] = 2.6f, info.projection[10] = -1.02f, info.projection[11] = -1.0f, info.projection[14] = -40.0f;
         info.viewport = {240.0f, -136.0f, -32000.0f, 2048.0f, 2048.0f, 32000.0f, 2048.0f - 240.0f, 2048.0f - 136.0f};
         backend_.draw_started(info);
-        const auto corner = [](float x, float y, float u, float v) {
+        const auto corner = [this](float x, float y, float u, float v) {
             Vertex c = vertex(x, y, u, v);
-            c.z = 1920.0f;
+            c.z = z;
             c.w = 1.0f / 500.0f;
             return c;
         };
-        const Vertex a = corner(100, 100, 0, 0), b = corner(200, 100, 0.25f, 0), c = corner(100, 200, 0, 0.25f), d = corner(200, 200, 0.25f, 0.25f);
+        const Vertex a = corner(x, 100, 0, 0), b = corner(x + 100, 100, 0.25f, 0), c = corner(x, 200, 0, 0.25f), d = corner(x + 100, 200, 0.25f, 0.25f);
         backend_.triangle(ge_, a, b, c);
         backend_.triangle(ge_, b, d, c);
         const std::uint32_t after[] = {0x21u << 24u, 0x0Cu << 24u}; // not blended
         backend_.flush();
         run(after, sizeof after);
     }
+    // The 3D from here on is tested against the depth (nearer or as near passes), and written into it if `write`; or neither.
+    void depth(bool test, bool write) {
+        const std::uint32_t words[] = {(0x23u << 24u) | (test ? 1u : 0u), (0xDEu << 24u) | 7u, (0xE7u << 24u) | (write ? 0u : 1u), 0x0Cu << 24u};
+        run(words, sizeof words);
+    }
+    float z = 1920.0f; // the next sheet's depth
     [[nodiscard]] std::uint32_t vram(std::uint32_t x, std::uint32_t y) const {
         std::uint32_t c = 0;
         std::memcpy(&c, memory_.raw_pointer(psprecomp::GuestMemory::kVramPhysicalBase + (y * 512u + x) * 4u, 4), 4);
@@ -442,6 +453,215 @@ void exercise_fire(const MakeBackend &make_backend, const fs::path &scratch) {
     fire::stand_in = {};
 }
 
+// For an HDR display (Context::hdr) a picture says in its alpha what glows in it (1 less it): the flame's hot parts, not what the
+// game's 2D covers of them, in the flip's own picture and in those in between. The colours are what they are without HDR.
+void exercise_glow(mhf::psp::vk::Context &context) {
+    using namespace mhf::psp;
+    constexpr std::uint32_t kFire = 0x08204000u, kDark = 0x08205000u;
+    psprecomp::GuestMemory memory(32u * 1024u * 1024u);
+    fill(memory, kFire, 32u * 32u / 8u, 0x11111111u);
+    fill(memory, kDark, 16u * 16u, kBlue);
+    std::uint32_t palette[16];
+    for (std::uint32_t &c : palette) c = kGrey;
+    std::memcpy(memory.raw_pointer(kClut, sizeof palette), palette, sizeof palette);
+    fire::stand_in = {fire::picture_hash(std::vector<std::uint32_t>(32u * 32u, kGrey)), fire::Kind::Flames};
+    const bool had = context.hdr;
+#if defined(_WIN32)
+    _putenv_s("MHF_VK_DUMP_EVEN", "1");
+#else
+    setenv("MHF_VK_DUMP_EVEN", "1", 1); // the pictures in between at the same moments every time
+#endif
+    for (const int fps : {30, 60}) {
+        std::vector<std::uint32_t> pictures[2];
+        for (const bool hdr : {false, true}) {
+            context.hdr = hdr;
+            auto view = vk::ViewTarget::create(context, 480, 272);
+            LiveSettings live;
+            live.fire = true;
+            auto backend = make_vulkan_backend(context, view.get(), 1, memory, TextureFilter::Auto, nullptr, &live, fps);
+            MHF_CHECK(view != nullptr && backend != nullptr);
+            if (!view || !backend) break;
+            Scene scene(memory, *backend);
+            const Texture blue{kDark, 3, 4, 4, 16}, burning{kFire, 4, 5, 5, 32};
+            // The flame from 100 to 200 each way, and the 2D over its left half.
+            const auto flip = [&](bool burns) {
+                scene.clear();
+                if (burns) scene.fire_sheet(burning);
+                scene.state(blue);
+                scene.sprite(60, 60, 150, 240, 16, 16);
+                backend->flush();
+                backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+            };
+            std::uint32_t w = 0, h = 0;
+            const auto glowing = [&](const std::vector<std::uint32_t> &picture, std::uint32_t from, std::uint32_t to) {
+                int n = 0;
+                for (std::uint32_t y = 0; y < 272; ++y) {
+                    for (std::uint32_t x = from; x < to; ++x) n += (picture[y * 480u + x] >> 24u) < 250u ? 1 : 0;
+                }
+                return n;
+            };
+            for (int i = 0; i < 6; ++i) flip(true);
+            std::vector<std::uint32_t> &own = pictures[hdr ? 1 : 0];
+            if (fps == 30) {
+                MHF_CHECK(view->read(own, w, h) && w == 480u && h == 272u);
+            } else { // each picture of the flip: the one in between and its own
+                int made = 0;
+                while (made < 10 && backend->next_wakeup()) {
+                    backend->tick();
+                    ++made;
+                    MHF_CHECK(view->read(own, w, h) && w == 480u && h == 272u);
+                    if (own.size() == 480u * 272u && hdr) MHF_CHECK(glowing(own, 0, 150) == 0 && glowing(own, 150, 480) > 100);
+                }
+                std::printf("%d pictures of a flip at %d fps\n", made, fps);
+                MHF_CHECK(made == 2);
+            }
+            if (own.size() != 480u * 272u) break;
+            std::printf("%d fps, HDR %s: %d pixels glow, %d under the 2D\n", fps, hdr ? "on" : "off", glowing(own, 150, 480), glowing(own, 0, 150));
+            MHF_CHECK(glowing(own, 0, 150) == 0);
+            MHF_CHECK(hdr ? glowing(own, 150, 480) > 100 : glowing(own, 150, 480) == 0);
+            // Split screen: the compositor hands on what glows, once, and nothing for a picture that came from memory, whose alpha
+            // says nothing.
+            if (hdr && fps == 30) {
+                auto other = vk::ViewTarget::create(context, 480, 272), both = vk::ViewTarget::create(context, 480, 544);
+                const std::vector<std::uint32_t> still(480u * 272u, 0x40102030u);
+                MHF_CHECK(other != nullptr && both != nullptr && other->show(still.data(), 480, 272, 480));
+                vk::Compositor::Options options;
+                options.border = 0;
+                auto compositor = vk::Compositor::create(context, *both, {view.get(), other.get()}, options);
+                MHF_CHECK(compositor != nullptr && compositor->compose());
+                compositor.reset();
+                std::vector<std::uint32_t> window;
+                MHF_CHECK(both->read(window, w, h) && w == 480u && h == 544u);
+                if (window.size() == 480u * 544u) {
+                    MHF_CHECK(std::equal(own.begin(), own.end(), window.begin()));
+                    MHF_CHECK(std::all_of(window.begin() + 480 * 272, window.end(), [](std::uint32_t c) { return c == 0xFF102030u; }));
+                }
+            }
+            for (int i = 0; i < 3; ++i) flip(false);
+            std::vector<std::uint32_t> out;
+            while (backend->next_wakeup()) backend->tick();
+            MHF_CHECK(view->read(out, w, h) && glowing(out, 0, 480) == 0); // the fire went out
+        }
+        int differ = 0;
+        for (std::size_t i = 0; i < pictures[0].size() && i < pictures[1].size(); ++i) {
+            differ += ((pictures[0][i] ^ pictures[1][i]) & 0xFFFFFFu) != 0 ? 1 : 0;
+        }
+        MHF_CHECK(differ == 0);
+    }
+    context.hdr = had;
+#if defined(_WIN32)
+    _putenv_s("MHF_VK_DUMP_EVEN", "");
+#else
+    unsetenv("MHF_VK_DUMP_EVEN");
+#endif
+    fire::stand_in = {};
+}
+
+// The light the game's effects add glows too (hdr_effects.hpp): not what the 2D covers of it, not what is blended by its alpha, not the
+// map's own light, there since the zone's first pictures. The same in the pictures in between, and the colours as without HDR.
+void exercise_effects(mhf::psp::vk::Context &context) {
+    using namespace mhf::psp;
+    constexpr std::uint32_t kLight = 0x08204000u, kDark = 0x08205000u, kWater = 0x08206000u, kFaint = 0x08207000u;
+    psprecomp::GuestMemory memory(32u * 1024u * 1024u);
+    fill(memory, kLight, 16u * 16u, 0xFFE0F0FFu);
+    fill(memory, kDark, 16u * 16u, kBlue);
+    fill(memory, kWater, 16u * 16u, 0xFFFFF0E0u);
+    fill(memory, kFaint, 16u * 16u, 0xFF101010u);
+    const bool had = context.hdr;
+#if defined(_WIN32)
+    _putenv_s("MHF_VK_DUMP_EVEN", "1");
+#else
+    setenv("MHF_VK_DUMP_EVEN", "1", 1);
+#endif
+    for (const int fps : {30, 60}) {
+        std::vector<std::uint32_t> pictures[2];
+        for (const bool hdr : {false, true}) {
+            context.hdr = hdr;
+            auto view = vk::ViewTarget::create(context, 480, 272);
+            LiveSettings live;
+            auto backend = make_vulkan_backend(context, view.get(), 1, memory, TextureFilter::Auto, nullptr, &live, fps);
+            MHF_CHECK(view != nullptr && backend != nullptr);
+            if (!view || !backend) break;
+            Scene scene(memory, *backend);
+            const Texture blue{kDark, 3, 4, 4, 16}, light{kLight, 3, 4, 4, 16}, water{kWater, 3, 4, 4, 16}, faint{kFaint, 3, 4, 4, 16};
+            enum class What { Nothing, Light, Blended, Faint, Hidden };
+            // The map's water from 250 to 350, the effect from 100 to 200, and the 2D over the effect's left half.
+            const auto flip = [&](What what) {
+                scene.clear();
+                scene.fire_sheet(water, 6, 0x0A2u, 250.0f);
+                if (what == What::Light) scene.fire_sheet(light, 7);
+                if (what == What::Blended) scene.fire_sheet(light, 7, 0x032u);
+                if (what == What::Faint) scene.fire_sheet(faint, 7);
+                if (what == What::Hidden) { // behind a wall in front of all of it but the right 20 (the sheet covers it as an opaque one would)
+                    scene.depth(true, true);
+                    scene.z = 9000.0f;
+                    scene.fire_sheet(blue, 3, 0x0A2u, 80.0f);
+                    scene.depth(true, false);
+                    scene.z = 1920.0f;
+                    scene.fire_sheet(light, 7);
+                    scene.depth(false, false);
+                }
+                scene.state(blue);
+                scene.sprite(60, 60, 150, 240, 16, 16);
+                backend->flush();
+                backend->present(psprecomp::GuestMemory::kVramPhysicalBase, 512, 3);
+            };
+            const auto glowing = [](const std::vector<std::uint32_t> &picture, std::uint32_t from, std::uint32_t to) {
+                int n = 0;
+                for (std::uint32_t y = 0; y < 272; ++y) {
+                    for (std::uint32_t x = from; x < to; ++x) n += (picture[y * 480u + x] >> 24u) < 250u ? 1 : 0;
+                }
+                return n;
+            };
+            std::uint32_t w = 0, h = 0;
+            // Every picture of the last flip: the one in between, where there is one, and its own.
+            const auto each = [&](const std::function<void(const std::vector<std::uint32_t> &)> &look) {
+                std::vector<std::uint32_t> picture;
+                int made = 0;
+                const auto one = [&] {
+                    MHF_CHECK(view->read(picture, w, h) && picture.size() == 480u * 272u);
+                    if (picture.size() == 480u * 272u) look(picture);
+                };
+                if (fps == 30) return one();
+                for (; made < 10 && backend->next_wakeup(); ++made) {
+                    backend->tick();
+                    one();
+                }
+                MHF_CHECK(made == 2);
+            };
+            for (int i = 0; i < 25; ++i) flip(What::Nothing);
+            for (int i = 0; i < 4; ++i) flip(What::Light);
+            each([&](const std::vector<std::uint32_t> &p) {
+                std::printf("%d fps, HDR %s: effect %d, under the 2D %d, water %d; alpha %u\n", fps, hdr ? "on" : "off", glowing(p, 150, 240),
+                            glowing(p, 0, 150), glowing(p, 240, 480), p[150u * 480u + 175u] >> 24u);
+                MHF_CHECK(glowing(p, 0, 150) == 0 && glowing(p, 240, 480) == 0);
+                MHF_CHECK(hdr ? glowing(p, 150, 240) > 4500 : glowing(p, 150, 240) == 0);
+                // As far as an effect may (600 of 800 nits: two thirds of the way from white).
+                if (hdr) MHF_CHECK((p[150u * 480u + 175u] >> 24u) >= 83u && (p[150u * 480u + 175u] >> 24u) <= 88u);
+                pictures[hdr ? 1 : 0].insert(pictures[hdr ? 1 : 0].end(), p.begin(), p.end());
+            });
+            for (int i = 0; i < 3; ++i) flip(What::Hidden);
+            each([&](const std::vector<std::uint32_t> &p) {
+                MHF_CHECK(glowing(p, 0, 179) == 0);
+                MHF_CHECK(hdr ? glowing(p, 181, 240) > 1700 : glowing(p, 181, 240) == 0);
+            });
+            for (const What what : {What::Blended, What::Faint, What::Nothing}) {
+                for (int i = 0; i < 3; ++i) flip(what);
+                each([&](const std::vector<std::uint32_t> &p) { MHF_CHECK(glowing(p, 0, 480) == 0); });
+            }
+        }
+        int differ = pictures[0].size() == pictures[1].size() && !pictures[0].empty() ? 0 : 1;
+        for (std::size_t i = 0; i < pictures[0].size() && i < pictures[1].size(); ++i) differ += ((pictures[0][i] ^ pictures[1][i]) & 0xFFFFFFu) != 0 ? 1 : 0;
+        MHF_CHECK(differ == 0);
+    }
+    context.hdr = had;
+#if defined(_WIN32)
+    _putenv_s("MHF_VK_DUMP_EVEN", "");
+#else
+    unsetenv("MHF_VK_DUMP_EVEN");
+#endif
+}
+
 #endif
 
 fs::path scratch_folder() {
@@ -523,6 +743,8 @@ int main() {
         return mhf::psp::make_vulkan_backend(*context, nullptr, 1, memory, mhf::psp::TextureFilter::Auto, nullptr, &live);
     };
     exercise_fire(make, scratch);
+    exercise_glow(*context);
+    exercise_effects(*context);
     const int result = exercise(make, scratch);
     std::error_code ec;
     fs::remove_all(scratch, ec);

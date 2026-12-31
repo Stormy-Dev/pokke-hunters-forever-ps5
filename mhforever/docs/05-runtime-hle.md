@@ -407,7 +407,8 @@ one ubershader (texture functions, fog, alpha test, depth range) and fixed-funct
   units of ten metres, so its host says so (`Frontend::set_world_scale`) and every draw is measured in centimetres first. Each in-between picture moves each draw's triangles with its transforms blended to that moment and clips and
   places them as the GE does, so the ground cannot tear; animated (skinned) models blend each point between its two
   flips, in the model or, when the model's own transform turned more than 90 degrees in one flip, in the world (a hunter
-  who stops and runs back is turned about in one frame while the animation starts facing the other way). 3D batches with sprites or lines, and every batch with `MHF_INTERP_V1=1`, use the first design: they are placed again from the world
+  who stops and runs back is turned about in one frame while the animation starts facing the other way). Instances of one mesh (a herd)
+  are checked first, each animal as a whole: judged strip by strip, the fast pieces were left out and the animal came apart. 3D batches with sprites or lines, and every batch with `MHF_INTERP_V1=1`, use the first design: they are placed again from the world
   position of every vertex (the GE keeps it, `Vertex::world`) through a camera interpolated between the previous flip's
   view/projection and this one's; vertices that were drawn in the previous flip too (same guest address and same
   drawing command, so a repeated model is told apart) are first moved back toward where they were, so objects that move
@@ -552,6 +553,17 @@ until it has been played enough. What it does:
   loading screen, a flash. When a flip is only cleared to black and the one before showed something and was not being faded out
   (`HudLayout::cut_to_black`), the last picture stays for that flip; the next is shown whatever it is. `MHF_BRIDGE_BLACK=0`
   shows the flash.
+- *Effects between two flips* (2026-12-30, frame interpolation): a flat effect of a shared mesh (dust, a bolt) that moved more than 60
+  units is taken for another one, unless that is at most 0.4 of its size or it goes on as it moved and grew in the flip before
+  (`CutThresholds::flat_effect_share`, `flat_effect_steady`); it is looked for where it would be by now, standing
+  as it did (the sheets of one cloud share a place, each turned its own way; over 60 degrees is another one). A big monster that leaves the
+  view, and most of the draws with it, is no cut while the world stands still but for the camera (`min_still_pairs`). In the Vulkan
+  renderer, what is drawn in one of the two flips only fades in, or out where it was (`Replay::soften_changes`): small draws of the
+  game's effects' layers, by their alpha, or by their colours where light is added, at most 1024 triangles a flip fading out, drawn with
+  a batch of the same state (none: it vanishes at the flip). Not a refused pair, one drawn anew in the other's place, or a faint one:
+  those would pulse. The shadows' mask is drawn again for each in-between picture whose effects move or fade. `MHF_SOFT_PAIRS=0` fades
+  nothing; `MHF_EFFECT_LOG=1` writes a line for each flip with such effects (`[effects]`) and why a flip was not blended. Checked by
+  `psp_frame_matching` and `psp_interpolation_replay`.
 - *SMAA and the menu's blur* (2026-12-12): as with OpenGL. SMAA 1x (the same `third_party/smaa/SMAA.hlsl` and preset,
   compiled for Vulkan by `vk_shaders/smaa_*` through `vk_shaders/smaa.glsl`) runs once a flip on the 3D drawn into a
   screen-sized target, when the 2D over it begins: the visible 480x272 at the internal resolution is copied out, its
@@ -600,8 +612,9 @@ until it has been played enough. What it does:
   shadow (the mask) and, with Vulkan, in-between pictures at 60 fps.
 - *Small maps for the characters near the camera* (2026-12-28; Vulkan only): the big map covers 32000 units, 3.9 to 15.6 a
   texel, and is drawn at each flip; the player's own has 1.56 and follows the in-between pictures. Next to it, in one atlas of
-  2048 x 2048, lie one large field (a monster: 1.56 or 3.1 units a texel) and eight small ones (villagers, cats, other
-  hunters: 1.56), four small ones with three or four views. `shadow::FigureFields` (`frontend/shadow_figures.hpp`)
+  2048 x 2048, lie one large field (a monster: 1.56 to 6.3 units a texel, by its size) and eight small ones (villagers, cats, other
+  hunters: 1.56), four small ones with three or four views, and a second large
+  one, for another monster, in the place of the last four small ones. `shadow::FigureFields` (`frontend/shadow_figures.hpp`)
   gives them to the characters that are biggest in the picture and lets them keep them until another is 1.3 times as big; one
   that changes maps does so softly. A character with a field is left out of the big map, and where several shadows meet
   the darkest counts, so none is twice as dark. The player's own map is only for its hunter (`shadow::HunterFinder`): with a
@@ -610,9 +623,9 @@ until it has been played enough. What it does:
   have it: it flickered. OpenGL asks for no fields and draws as before.
   `MHF_SHADOW_FIGURES=0` turns them off, `=ab` in turns of three seconds (with `MHF_VK_GPU_TIME=1 MHF_VK_GPU_STEPS=1` the
   GPU's steps of each turn are logged as `[lab] variant 1` with them, `0` without), `=large` the
-  same with the monster's field alone, `MHF_SHADOW_FIGURES_LOG=1` tells who has which, and whenever the biggest monster's
-  shadow goes to another map, with the number of such changes within half a second. `psp_shadow_figures`, `psp_shadows_vk` (`check_figures`,
-  `check_monster`).
+  same with the monster's field alone, `MHF_SHADOW_FIGURES_LOG=1` tells who has which, and whenever a monster's
+  shadow goes to another map or its field grows, with the number of such changes within half a second. `psp_shadow_figures`, `psp_shadows_vk` (`check_figures`,
+  `check_monster`, `check_two_monsters`).
 - *Fires* (enhancement, off by default; `--fire enhanced`, *Fire* in the Video tab; Freedom Unite): the light of a fire, whose
   strength the game rolls anew for each of its 30 pictures a second (64 to 127), is led softly, each fire with a rhythm of
   its own, and its flame is worked out in a shader in place of the 16 pictures of 16x16 pixels, with a glow and a little
@@ -625,6 +638,17 @@ until it has been played enough. What it does:
   `MHF_FIRE=original|light|flames|full` chooses a level, `MHF_FIRE_TURNS=<seconds>` shows them in turn (with
   `MHF_VK_GPU_STEPS=1` the step `fire` is their time, told as `[lab] variant 0` to `3` with turns under 4 seconds; the shadows'
   `ab` waits meanwhile). Tests: `psp_fire`, and with a texture pack `psp_texture_pack_vk`.
+- *HDR10* (enhancement, off by default; `--hdr 1`; Freedom Unite): on a display that offers an HDR10 swapchain
+  (`VK_EXT_swapchain_colorspace`, 10 bits, BT.2020, PQ) the picture is put together as ever, at the window's size, and one last pass
+  converts it (`vk::HdrPass`, `hdr_out.frag`; the same in C++ in `hdr_color.hpp`): white at 203 nits, the rest by a 2.2 power
+  curve, as an SDR display shows it. The enhanced fires' flames go above white, up to 800 nits, and so does the light the game's
+  effects add to the scene (a monster's fire, explosions, lightning, sparks), by how bright it is, up to 600 (`hdr_effects.hpp`: not the
+  2D, not the map's own light, not what is blended by its alpha): the renderer keeps how much each part
+  of a picture glows beside it (`Target::glow`), takes away what the game draws over it (the display, text), and hands it on in the
+  alpha, which the overlays and the split screen's compositor take their share of in the same way. In-between pictures have a glow of
+  their own; the menu's blurred background has none. Captures are the picture before the conversion. Without such a display, or with the
+  option off, nothing of this is made and the picture is what it was. `MHF_HDR_WHITE`, `MHF_HDR_FIRE` and `MHF_HDR_EFFECTS=<nits>` change the
+  brightnesses (the last at 0: effects stay as they are); every 1200 pictures `[vulkan] HDR effects` tells how many draws glow. Tests: `psp_hdr_vk`, `psp_vk_present`, and the glow in `psp_texture_pack_vk`.
 - *The hunting horn's songs* (2026-12-13): as with OpenGL. The renderer tells the frontend at every flip whether it
   drew the quest HUD (`LiveSettings::quest_hud`, from `HudLayout::finish_flip`), and the frontend's card (with the
   sharpness gauge and the gathering hints, which wait for the HUD too) comes as the system dialogs do, in the overlay
@@ -641,6 +665,8 @@ until it has been played enough. What it does:
   script, and with the same glslang version it also compiles them again and compares the SPIR-V word for word.
 - Tests (label `vulkan`; lavapipe in CI, skipped without Vulkan): `psp_vk_present` shows a picture through the swapchain
   of a hidden window and reads it back pixel for pixel, also letterboxed after the window is resized;
+  `psp_widescreen_vk` draws made-up 3D and 2D in a window of 2:1 and checks the targets and the window, with widescreen on
+  and off and the HUD at half size (`psp_hud_layout` checks the placement itself, without a GPU);
   `homebrew_getest_vulkan` runs the GE test through the Vulkan renderer (`MHF_VK_READBACK=1`), and
   `homebrew_getest_vulkan_screen` without the read back, as a game runs (its pixels from the screen copy and block
   transfers);

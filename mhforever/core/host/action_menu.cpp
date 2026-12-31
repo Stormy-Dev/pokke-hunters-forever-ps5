@@ -278,7 +278,7 @@ Row ActionMenu::action_row(std::size_t index, const Simple &simple) const {
 
 void ActionMenu::add_buttons(Page &page, const Simple &simple) const {
     page.actions = false;
-    const bool n3ds = game_ == "mh4u", ps2 = game_ == "mhdos";
+    const bool n3ds = game_ == "mh4u" || game_ == "mh3u", ps2 = game_ == "mhdos";
     const auto setting = [&](std::string label, std::string detail, Control control = Control::None, int id = 0) -> Row & {
         Row row;
         row.label = std::move(label);
@@ -366,9 +366,10 @@ void ActionMenu::add_camera(Page &page, const Simple &simple) const {
         std::string label, detail;
     };
     const Words words[] = {
-        {"analogCamera", "Analog camera", "The right stick turns and tilts the camera in proportion to how far it is pushed."},
+        {"analogCamera", "Analog camera", "The right stick moves the camera and the aim of ranged weapons in proportion to how far it is pushed."},
         {"analogCameraTurnSpeed", "Analog camera turn speed", "Turn speed at full stick deflection. 100% matches the D-pad."},
         {"analogCameraTiltSpeed", "Analog camera tilt speed", "Tilt speed at full stick deflection."},
+        {"analogAimSpeed", "Analog aim speed", "Aiming speed at full stick deflection. 100% matches the D-pad."},
         {"mouseCamera", kAndroid ? "Touch camera" : "Mouse camera",
          kAndroid ? "Drag on the right side of the screen to turn the camera and to aim ranged weapons."
                   : "The mouse controls the camera and the aim of ranged weapons. Press Esc to release the mouse."},
@@ -574,7 +575,7 @@ void ActionMenu::handle(const overlay::Menu::Event &e, const std::vector<Camera>
     case kOriginal: replace_all({}, "Only the simple buttons are in use.", camera); return;
     case kKeyboard:
         replace_all(keyboard_layout(), "Keyboard and mouse layout in use. The mouse turns the camera.", camera);
-        camera_ = CameraChoice{true, true};
+        camera_ = CameraChoice{undo_camera_.analog, true}; // the controller's stays as it is
         return;
     case kCopyTo: {
         std::vector<int> to;

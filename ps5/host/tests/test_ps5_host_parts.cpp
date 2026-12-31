@@ -285,6 +285,10 @@ struct FakeDevice final : PadDevice {
         return 1;
     }
     void close(std::int32_t) override { ++closes; }
+    std::vector<std::array<int, 3>> ran; // handle, heavy, light
+    void motors(std::int32_t handle, std::uint8_t heavy, std::uint8_t light) override { ran.push_back({handle, heavy, light}); }
+    std::vector<std::pair<int, int>> lit; // handle, colour
+    void light(std::int32_t handle, int rgb) override { lit.emplace_back(handle, rgb); }
 };
 
 void test_pad_seats() {
@@ -302,6 +306,26 @@ void test_pad_seats() {
     EXPECT(seats.info(0).profile == "user-7" && seats.initial_id() == PadSeats::id_of(7));
     EXPECT(seats.sample(PadSeats::id_of(9)).buttons == pad_bits::kCircle);
     EXPECT(seats.initial().buttons == pad_bits::kCross);
+
+    // The motors: one user's controller only, stopped by the poll after the time, a new pulse in place of the old.
+    seats.rumble(PadSeats::id_of(9), 1.0f, 0.0f, 100, t + 20ms);
+    EXPECT(dev.ran.size() == 1 && (dev.ran[0] == std::array<int, 3>{109, 255, 0}));
+    seats.rumble(PadSeats::id_of(9), 0.0f, 2.0f, 100, t + 80ms); // never more than the most
+    seats.poll(t + 150ms);
+    EXPECT(dev.ran.size() == 2 && (dev.ran[1] == std::array<int, 3>{109, 0, 255}));
+    seats.poll(t + 190ms);
+    seats.poll(t + 200ms);
+    EXPECT(dev.ran.size() == 3 && (dev.ran[2] == std::array<int, 3>{109, 0, 0}));
+    seats.rumble(PadSeats::id_of(42), 1.0f, 1.0f, 100, t + 200ms); // nobody's
+    EXPECT(dev.ran.size() == 3);
+
+    // The light: one user's controller only, told once.
+    seats.light(PadSeats::id_of(9), 0x2FBF71);
+    seats.light(PadSeats::id_of(9), 0x2FBF71);
+    seats.light(PadSeats::id_of(42), 0x2FBF71);
+    EXPECT((dev.lit == std::vector<std::pair<int, int>>{{109, 0x2FBF71}}));
+    seats.light(PadSeats::id_of(9), -1);
+    EXPECT(dev.lit.size() == 2 && (dev.lit[1] == std::pair<int, int>{109, -1}));
 
     // A third user logs in: found at the next scan (2 s), not before.
     dev.logged[2] = 11;

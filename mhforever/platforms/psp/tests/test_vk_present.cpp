@@ -83,7 +83,11 @@ int main() {
         return kSkipCode;
     }
     MHF_CHECK(context->properties.apiVersion >= VK_API_VERSION_1_1);
-    {
+    // Then as for an HDR display (Context::hdr), of which a capture shows nothing: the picture before its conversion.
+    for (const bool hdr : {false, true}) {
+        context->hdr = hdr;
+        SDL_SetWindowSize(static_cast<SDL_Window *>(host.window_handle()), 960, 544);
+        SDL_SyncWindow(static_cast<SDL_Window *>(host.window_handle()));
         auto presenter = mhf::psp::vk::Presenter::create(*context, [&host](int &w, int &h) { host.window_pixel_size(w, h); });
         MHF_CHECK(presenter != nullptr);
         if (presenter) {

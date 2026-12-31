@@ -18,7 +18,8 @@ provides their own copy.
 `games/mhf2`: EU, US) is playable since 0.15.0, with widescreen and frame interpolation (`18-mhf2-module.md`). Portable
 3rd (PSP, `games/mhp3`: Japan and Asia and the HD Ver., also with the English patch) is playable (`20-mhp3-module.md`). Dos (PS2,
 `games/mhdos`: Japan, also with the English patch) is playable on Windows, Linux and Android (`22-mhdos.md`). 4 Ultimate
-(3DS, `games/mh4u`: EU, US, and 4G in Japan) is playable on Windows and Linux, offline (`15-mh4u-plan.md`).
+(3DS, `games/mh4u`: EU, US, and 4G in Japan) and 3 Ultimate (3DS, `games/mh3u`: EU and US) are playable, offline
+(`15-mh4u-plan.md`, `24-mh3u.md`).
 
 **Where it runs:** Windows and Linux (Steam Deck included), and Android since 0.16.0, with the PSP games
 and Dos (`19-android.md`).
@@ -55,7 +56,7 @@ is used as a **knowledge source** (names, structures), not as the base of the po
 
 ## 5. Phased vision (summary; details in `10-roadmap.md`)
 
-Phases 0 to 7 are done for Freedom Unite (as of 0.24.1, 2026-12-27); the roadmap keeps what is still open in each.
+Phases 0 to 7 are done for Freedom Unite (as of 0.26.1, 2026-12-30); the roadmap keeps what is still open in each.
 
 0. Foundations: repo, CI, legal, name, test homebrew. Done.
 1. Minimal PSP runtime on our own homebrew (window, controller, audio, GE→OpenGL 3.3; Vulkan optional later). Done.

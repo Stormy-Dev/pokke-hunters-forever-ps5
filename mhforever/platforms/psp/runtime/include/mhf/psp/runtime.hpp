@@ -32,6 +32,10 @@ namespace mhf::net {
 class LocalNetwork; // core/net/local_network.hpp
 } // namespace mhf::net
 
+namespace mhf::mhfu {
+struct ModOptions;
+}
+
 namespace mhf::psp {
 
 // Error codes returned to the guest (subset of SceKernelErrorCode).
@@ -204,6 +208,9 @@ public:
     [[nodiscard]] const Program *program_at(std::uint32_t address) const noexcept;
     // Mods that change the game's code (src/code_mods.hpp): null without any.
     [[nodiscard]] CodeMods *code_mods() const noexcept { return code_mods_.get(); }
+    // The options of those mods (tools/mod_options.hpp), and a change to one by the player: on the game's thread.
+    [[nodiscard]] const std::vector<mhf::mhfu::ModOptions> &mod_options() const noexcept;
+    void set_mod_option(std::size_t mod, std::size_t option, int value);
     // Whether an overlay whose name ends like this is in memory ("_ovl_game_task").
     [[nodiscard]] bool overlay_active(std::string_view name_end) const noexcept;
 
@@ -271,9 +278,15 @@ public:
     void run_vblank_handlers();
     bool wake_vblank_waiters();
     [[nodiscard]] std::uint64_t now_us() const;
-    // Makes the PSP's clock lose `us` microseconds of real time, so that a pause of the host (a menu over the paused
-    // game) is not seen by the program as a long stall.
-    void skip_time(std::uint64_t us);
+    // Holds the PSP's clock while the host pauses the game (a menu over it), so that the program does not see the pause as
+    // a long stall. From the game's thread.
+    void hold_time(bool hold);
+    // Called now and then on the game's thread while the host pauses the game, which presents no frames then:
+    // RetroAchievements keeps its session alive there. Set before run().
+    void set_pause_hook(std::function<void()> hook) { pause_hook_ = std::move(hook); }
+    void run_pause_hook() {
+        if (pause_hook_) pause_hook_();
+    }
     // Vblanks `rate` (1-8) times as often as the PSP's 59.94 Hz, for a game's logic paced by them (Kernel::set_vblank_rate).
     void set_vblank_rate(unsigned rate);
     [[nodiscard]] unsigned vblank_rate() const;
@@ -298,6 +311,9 @@ public:
     [[nodiscard]] std::string adhoc_room();
     // The game is in a hall of the ad hoc network now.
     [[nodiscard]] bool adhoc_in_hall();
+    // The game has its ad hoc network up (in a hall, on its way to one, or with a socket open), or a change of server
+    // waits for the game to run: pausing it now would be noticed by others, or by the player.
+    [[nodiscard]] bool adhoc_in_use();
     // The hall the game is in: whether it is in one, the room it belongs to ("" the public halls) and the names of the
     // other players there, as the server reports them.
     struct AdhocHall {
@@ -405,6 +421,7 @@ private:
     std::atomic<bool> ticker_stop_{false};
     std::atomic<std::uint64_t> frames_{0};
     std::function<void()> frame_hook_;
+    std::function<void()> pause_hook_;
     std::atomic<std::uint64_t> imports_{0};
     std::atomic<const char *> last_import_{nullptr};
     HotCalls hot_calls_;

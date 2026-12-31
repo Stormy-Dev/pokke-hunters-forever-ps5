@@ -12,6 +12,7 @@
 #include "host/padmap.hpp"
 #include "host/host.hpp"
 #include "overlay/menu.hpp"
+#include "mod_options.hpp"
 #include "session_io.hpp"
 #if defined(MHF_HAS_VULKAN)
 #include "vk_backend.hpp"
@@ -715,6 +716,8 @@ enum MenuId {
 constexpr int kGuideBase = 5000; // the Guide section's page buttons: kGuideBase + an index into Session::guide
 constexpr int kGameOptionBase = 3000; // the game's options: kGameOptionBase + an index into Session::game_options
 constexpr int kFoldBase = 3900;       // the titles that fold the enhancements away, by section
+constexpr int kModFoldBase = 3950;    // and those of the mods, by mod
+constexpr std::size_t kMostGameOptions = 900;
 constexpr int kFriendBase = 4000; // the Online tab's friend rows: kFriendBase + an index into Session::friends
 
 // The ad hoc servers the Online section offers: the launcher's list (launcher/ui/src/servers.ts, keep the two alike).
@@ -1032,8 +1035,7 @@ overlay::MenuTab menu_guide(const Session &impl) {
     return tab;
 }
 
-// Whether a game option's row shows: while its switch is on, and that switch's own (the mouse's sensitivity needs the mouse
-// camera, which needs the analog camera).
+// Whether a game option's row shows: while its switch is on, and that switch's own.
 bool option_shown(const Session &impl, const Frontend::GameOption &option) {
     for (std::string above = option.shown_with; !above.empty();) {
         const auto with = std::ranges::find(impl.game_options, above, &Frontend::GameOption::setting);
@@ -1057,12 +1059,13 @@ overlay::MenuItem option_row(const Session &impl, std::size_t index) {
         row.max = o.max;
         row.step = o.step;
         row.unit = o.unit;
+        row.decimals = o.decimals;
     }
     return row;
 }
 
 // The camera's options are on the Controls page, as in the launcher.
-constexpr std::string_view kCameraOptions[] = {"analogCamera", "analogCameraTurnSpeed", "analogCameraTiltSpeed", "mouseCamera", "mouseCameraSpeed"};
+constexpr std::string_view kCameraOptions[] = {"analogCamera", "analogCameraTurnSpeed", "analogCameraTiltSpeed", "analogAimSpeed", "mouseCamera", "mouseCameraSpeed"};
 bool camera_option(const Frontend::GameOption &option) { return std::ranges::find(kCameraOptions, option.setting) != std::end(kCameraOptions); }
 
 std::vector<host::ActionMenu::Camera> camera_options(const Session &impl) {
@@ -1104,7 +1107,7 @@ std::vector<overlay::MenuItem> enhancement_rows(const Session &impl) {
     std::vector<overlay::MenuItem> rows;
     std::vector<std::string_view> sections;
     for (const Frontend::GameOption &o : impl.game_options) {
-        if (!camera_option(o) && std::ranges::find(sections, o.section) == sections.end()) sections.push_back(o.section);
+        if (!camera_option(o) && o.mod.empty() && std::ranges::find(sections, o.section) == sections.end()) sections.push_back(o.section);
     }
     constexpr std::string_view kSongsSection = "Hunting";
     if (impl.song_spot && std::ranges::find(sections, kSongsSection) == sections.end()) sections.push_back(kSongsSection);
@@ -1116,7 +1119,7 @@ std::vector<overlay::MenuItem> enhancement_rows(const Session &impl) {
         int on = 0, of = 0;
         for (std::size_t i = 0; i < impl.game_options.size(); ++i) {
             const Frontend::GameOption &o = impl.game_options[i];
-            if (camera_option(o) || o.section != sections[n]) continue;
+            if (camera_option(o) || !o.mod.empty() || o.section != sections[n]) continue;
             if (o.shown_with.empty()) {
                 ++of;
                 on += o.value != 0 ? 1 : 0;
@@ -1133,6 +1136,59 @@ std::vector<overlay::MenuItem> enhancement_rows(const Session &impl) {
         if (!sections[n].empty()) rows[title].detail = on == 0 ? "All off" : std::to_string(on) + " of " + std::to_string(of) + " on";
     }
     return rows;
+}
+
+// The options of the mods that are on, under each one's name, which folds them away when there are more.
+std::vector<overlay::MenuItem> mod_rows(const Session &impl) {
+    std::vector<overlay::MenuItem> rows;
+    std::set<std::string_view> mods;
+    for (const Frontend::GameOption &o : impl.game_options) {
+        if (!o.mod.empty()) mods.insert(o.mod);
+    }
+    std::string_view mod;
+    int n = 0;
+    for (std::size_t i = 0; i < impl.game_options.size(); ++i) {
+        const Frontend::GameOption &o = impl.game_options[i];
+        if (o.mod.empty()) continue;
+        if (o.mod != mod) {
+            mod = o.mod;
+            rows.push_back(menu_item(overlay::MenuItem::Kind::Heading, mods.size() > 1 ? kModFoldBase + std::min(n++, 49) : 0, o.section));
+        }
+        if (option_shown(impl, o)) rows.push_back(option_row(impl, i));
+    }
+    return rows;
+}
+
+// The mods' options, which the runtime knows once the game runs.
+void add_mod_options(Session &impl, Runtime &rt) {
+    if (std::exchange(impl.mod_options_added, true)) return;
+    const auto &mods = rt.mod_options();
+    for (std::size_t m = 0; m < mods.size(); ++m) {
+        const std::string prefix = "mod/" + mods[m].mod + "/";
+        for (std::size_t i = 0; i < mods[m].options.size(); ++i) {
+            if (impl.game_options.size() >= kMostGameOptions) return;
+            const mhf::mhfu::ModOption &of = mods[m].options[i];
+            Frontend::GameOption o;
+            o.setting = prefix + of.name;
+            o.label = of.label;
+            o.detail = of.detail;
+            if (!of.live) o.detail += (o.detail.empty() ? "" : " ") + std::string("Changes the next time the game starts.");
+            o.slider = of.type == mhf::mhfu::ModOption::Type::Number;
+            o.value = of.value;
+            o.min = of.min;
+            o.max = of.max;
+            o.step = of.step;
+            o.unit = of.unit;
+            o.decimals = of.decimals;
+            if (!of.shown_with.empty()) o.shown_with = prefix + of.shown_with;
+            for (std::size_t c = 0; c < of.choices.size(); ++c) o.choices.push_back({static_cast<int>(c), of.choices[c]});
+            o.section = mods[m].name;
+            o.mod = mods[m].mod;
+            o.mod_option = of.name;
+            o.changed = [&rt, m, i](int value) { rt.set_mod_option(m, i, value); };
+            impl.game_options.push_back(std::move(o));
+        }
+    }
 }
 
 // A section as the launcher's game settings show it.
@@ -1253,7 +1309,8 @@ overlay::MenuView menu_main(const Session &impl, std::vector<overlay::MenuTab> *
 #else
     constexpr const char *kAlsoResumes = "Esc also resumes.";
 #endif
-    resume.detail = impl.online ? "The game keeps running while this menu is open." : kAlsoResumes;
+    resume.detail = impl.online && impl.net_up ? "You are online: the game keeps running while this menu is open."
+                                              : std::string("The game is paused. ") + kAlsoResumes;
     overlay::MenuItem quit = menu_item(Kind::Button, kQuit, "Quit the game");
 #if defined(__PROSPERO__)
     quit.detail = "The game ends. Unsaved progress will be lost.";
@@ -1459,6 +1516,7 @@ overlay::MenuView menu_main(const Session &impl, std::vector<overlay::MenuTab> *
     if (!impl.guide.empty()) v.tabs.push_back(menu_guide(impl));
     add("Video", video);
     if (!enhancements.empty()) add("Enhancements", enhancements);
+    if (const auto rows = mod_rows(impl); !rows.empty()) add("Mods", rows);
     if (!pack.empty()) add("Texture pack", pack);
     v.tabs.push_back(controls);
     if (rows_out != nullptr) {
@@ -1554,6 +1612,13 @@ void save_controls(const Session &impl) {
             if (impl.live.ambient_occlusion_available) out << "option.ambientOcclusion=" << (impl.live.ambient_occlusion ? "true" : "false") << "\n";
         }
         for (const Frontend::GameOption &o : impl.game_options) {
+            if (!o.mod.empty()) { // only what changed here: the launcher may have others by now
+                if (!o.touched) continue;
+                mhf::mhfu::ModOption as;
+                as.decimals = o.decimals;
+                out << "mod-option." << o.mod_option << "=" << mhf::mhfu::value_text(as, o.value) << "\t" << o.mod << "\n";
+                continue;
+            }
             out << "option." << o.setting << "=";
             if (o.slider || !o.choices.empty()) out << o.value << "\n";
             else out << (o.value != 0 ? "true" : "false") << "\n";
@@ -1988,6 +2053,7 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
             o.value = !o.choices.empty() ? o.choice_value(e.value)
                       : o.slider         ? std::clamp(e.value, o.min, o.max)
                                          : (e.value != 0 ? 1 : 0);
+            o.touched = true;
             if (o.changed) o.changed(o.value);
             save_controls(impl); // the launcher keeps it for the next time
             refresh_menu(impl); // rows shown with a switch come and go, and a page shows its rows as they were when it was made
@@ -2189,10 +2255,10 @@ void menu_pad_keys(MenuPad &state, const host::GamepadState &g, std::uint64_t no
     state.next = g.right_shoulder;
 }
 
-// The in-game menu does not pause the game: it runs behind the menu, without input, so that the other players of an
-// ad hoc session keep hearing from this one (a paused PSP drops out of the quest), and the clock never jumps. `open_menu`
-// puts it up, `step_menu` runs on every poll of the emulation thread until the player goes back to the game or quits,
-// and `close_menu` takes it down. The menu is drawn as an overlay over the running game.
+// The in-game menu pauses the game, except online: there it runs on behind the menu, without input, so that the other
+// players of an ad hoc session keep hearing from this one (a paused PSP drops out of the quest). `open_menu` puts it up,
+// `step_menu` runs on every poll of the emulation thread, or from `pause_behind_menu`, until the player goes back to the
+// game or quits, and `close_menu` takes it down. The menu is drawn as an overlay over the game.
 void open_menu(Session &impl, Runtime &rt) {
     if (!impl.capture_settings.empty()) {
         impl.capture_copy_note.clear();
@@ -2212,6 +2278,7 @@ void open_menu(Session &impl, Runtime &rt) {
     }
     impl.action_menu.open(impl.actions.look());
     impl.online = !rt.options().adhoc_server.empty();
+    impl.net_up = impl.online && rt.adhoc_in_use();
     impl.split_network = rt.options().adhoc_local != nullptr;
     if (!impl.room_known) impl.server = rt.adhoc_server(); // else the player's choice, which may apply next start
     impl.code_keyboard = false;
@@ -2230,6 +2297,7 @@ void open_menu(Session &impl, Runtime &rt) {
     impl.guide_page = Session::kGuideHeld; // the guide opens on what the player holds
     if (!impl.menu_layouter) impl.menu_layouter = std::make_unique<overlay::MenuRenderer>(impl.font_directory);
     impl.menu.measure_with(impl.menu_layouter.get());
+    add_mod_options(impl, rt);
     impl.menu.set(menu_main(impl));
     impl.menu_open = true;
     {
@@ -2806,6 +2874,65 @@ private:
     std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
 };
 
+// Widescreen: the shape the game draws its 3D at, the window's or in split screen the player's view's (from the
+// PSP's 480:272 up to 32:9). Only the GPU renderers stretch the picture; a view narrower than 480:272 keeps the
+// game as it is.
+void follow_window(Session &impl) {
+    float aspect = 0.0f, view = 0.0f;
+    int pixel_w = 0, pixel_h = 0;
+    impl.io.view_pixel_size(pixel_w, pixel_h);
+    if (impl.live.widescreen.load(std::memory_order_relaxed) && impl.gpu_state == 1 && pixel_w > 0 &&
+        pixel_h > 0) {
+        const float window = static_cast<float>(pixel_w) / static_cast<float>(pixel_h);
+        const float place = impl.live.widest.load(std::memory_order_relaxed);
+        const float widest = place > 0.0f ? std::clamp(place, 480.0f / 272.0f, 32.0f / 9.0f) : 32.0f / 9.0f;
+        if (window > 480.0f / 272.0f * 1.01f) {
+            aspect = std::min(window, widest);
+            view = std::min(window, 32.0f / 9.0f);
+        }
+    }
+    impl.live.view_aspect.store(view, std::memory_order_relaxed);
+    impl.live.wide_aspect.store(aspect, std::memory_order_relaxed);
+}
+
+// The software path's picture, with what lies over it.
+void show_software(Session &impl, Runtime &rt) {
+    copy_frame(rt, impl.frame);
+    if (impl.menu_open) {
+        blend_over(impl.frame, impl.soft_menu);
+    } else if (impl.dialog_visible) {
+        std::lock_guard lock(impl.soft_mutex);
+        blend_over(impl.frame, impl.soft_overlay);
+    }
+    impl.io.present(impl.frame.data(), 480, 272, 480);
+}
+
+// The in-game menu pauses the game unless its ad hoc network is up: the other players of a hall or a quest have to keep
+// hearing from this one, or it drops out.
+bool menu_pauses(const Session &impl, Runtime &rt) { return impl.pauses && impl.menu_open && (!impl.online || !rt.adhoc_in_use()); }
+
+// Keeps the game's thread, and the PSP's clock with it, until the player goes back to the game or quits. The menu works
+// as over the running game, on the last picture.
+void pause_behind_menu(Session &impl, Runtime &rt, MenuScript &script) {
+    rt.hold_time(true);
+    while (menu_pauses(impl, rt)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(impl.gpu_state == 2 ? 16 : 4));
+        if (!impl.io.poll()) {
+            rt.exit_program_from_host(0);
+            break;
+        }
+        follow_window(impl);
+        poll_textures(impl);
+        if (script.on()) script.poll(impl, rt);
+        (void)play_actions(impl, rt); // what is pressed here is not a fresh press for the game later
+        step_menu(impl, rt);
+        rt.run_pause_hook();
+        if (impl.gpu_state == 2) show_software(impl, rt);
+    }
+    rt.hold_time(false);
+    impl.audio_primed = false; // the device ran dry
+}
+
 } // namespace
 
 void Session::attach(Runtime &rt, std::function<void()> extra) {
@@ -2864,26 +2991,7 @@ void Session::attach(Runtime &rt, std::function<void()> extra) {
                 console->exit_program_from_host(0);
                 return;
             }
-            // Widescreen: the shape the game draws its 3D at, the window's or in split screen the player's view's (from the
-            // PSP's 480:272 up to 32:9). Only the GPU renderers stretch the picture; a view narrower than 480:272 keeps the
-            // game as it is.
-            {
-                float aspect = 0.0f, view = 0.0f;
-                int pixel_w = 0, pixel_h = 0;
-                impl->io.view_pixel_size(pixel_w, pixel_h);
-                if (impl->live.widescreen.load(std::memory_order_relaxed) && impl->gpu_state == 1 && pixel_w > 0 &&
-                    pixel_h > 0) {
-                    const float window = static_cast<float>(pixel_w) / static_cast<float>(pixel_h);
-                    const float place = impl->live.widest.load(std::memory_order_relaxed);
-                    const float widest = place > 0.0f ? std::clamp(place, 480.0f / 272.0f, 32.0f / 9.0f) : 32.0f / 9.0f;
-                    if (window > 480.0f / 272.0f * 1.01f) {
-                        aspect = std::min(window, widest);
-                        view = std::min(window, 32.0f / 9.0f);
-                    }
-                }
-                impl->live.view_aspect.store(view, std::memory_order_relaxed);
-                impl->live.wide_aspect.store(aspect, std::memory_order_relaxed);
-            }
+            follow_window(*impl);
             poll_textures(*impl);
             if (menu_script->on()) menu_script->poll(*impl, *console);
             const host::ActionOutput acted = play_actions(*impl, *console);
@@ -2903,30 +3011,33 @@ void Session::attach(Runtime &rt, std::function<void()> extra) {
             impl->io.mouse_motion(idle.mouse_x, idle.mouse_y);
             impl->chat_came = receive_chat(*impl, *console);
             if (impl->menu_open) {
-                set_controller_state(*console, idle); // the menu has the input, the game runs on without it
+                set_controller_state(*console, idle); // the menu has the input
                 step_menu(*impl, *console);
+                if (menu_pauses(*impl, *console)) pause_behind_menu(*impl, *console, *menu_script);
                 if (!impl->menu_open && impl->song_placing_requested) start_song_placing(*impl);
             } else if (impl->song_placing) {
                 set_controller_state(*console, idle); // moving the songs has the input, as the menu does
                 step_song_placing(*impl);
                 show_songs(*impl, *console);
             } else {
-                ControllerState state = map_input(pad);
+                host::GamepadState held = pad;
+                if (acted.right_x != 0.0f) held.right_x = acted.right_x;
+                if (acted.right_y != 0.0f) held.right_y = acted.right_y;
+                ControllerState state = map_input(held);
                 state.buttons |= acted.buttons;
                 state.dpad_buttons |= acted.buttons & (buttons::kUp | buttons::kDown | buttons::kLeft | buttons::kRight);
                 if (acted.stick_x != 0) state.lx = acted.stick_x < 0 ? 1 : 255;
                 if (acted.stick_y != 0) state.ly = acted.stick_y < 0 ? 1 : 255;
-                if (acted.right_x != 0.0f) state.right_stick_x = acted.right_x;
-                if (acted.right_y != 0.0f) state.right_stick_y = acted.right_y;
                 if (impl->chat_requested) open_chat(*impl, *console, kTouchKeyboard || impl->menu_pad_used);
                 impl->chat_requested = false;
                 if (impl->chat.writing()) { // writing has the input, the game runs on without it
                     step_chat(*impl, *console, state);
                     if (!impl->chat.writing()) impl->chat_held = ~0u;
                     state = idle;
+                } else {
+                    impl->chat_held &= state.buttons;
+                    state.buttons &= ~impl->chat_held;
                 }
-                impl->chat_held &= state.buttons;
-                state.buttons &= ~impl->chat_held;
                 // A held Circle that closed the menu belongs to the menu until released.
                 if (impl->game_hint_input_latched) state.buttons &= ~buttons::kCircle;
                 impl->io.mouse_motion(state.mouse_x, state.mouse_y);
@@ -2950,14 +3061,7 @@ void Session::attach(Runtime &rt, std::function<void()> extra) {
             const std::uint64_t vblank = now / kVblankPeriodUs;
             if (vblank != impl->last_vblank && impl->gpu_state == 2) {
                 impl->last_vblank = vblank;
-                copy_frame(*console, impl->frame);
-                if (impl->menu_open) {
-                    blend_over(impl->frame, impl->soft_menu);
-                } else if (impl->dialog_visible) {
-                    std::lock_guard lock(impl->soft_mutex);
-                    blend_over(impl->frame, impl->soft_overlay);
-                }
-                impl->io.present(impl->frame.data(), 480, 272, 480);
+                show_software(*impl, *console);
             }
             // Audio: hand the device the output for the real time elapsed since the last poll.
             const std::uint64_t elapsed = now - impl->last_audio_us;

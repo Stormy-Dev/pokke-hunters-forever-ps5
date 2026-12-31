@@ -14,6 +14,7 @@ using mhf::psp::shadow::field_rect;
 using mhf::psp::shadow::kAtlasSize;
 using mhf::psp::shadow::kFields;
 using mhf::psp::shadow::kFirstSmall;
+using mhf::psp::shadow::overlap;
 
 // A villager `away` in front of the camera, `x` to the side.
 Figure villager(std::uint64_t key, float x, float away) {
@@ -39,7 +40,7 @@ bool small(const Figure &f) { return f.field >= kFirstSmall; }
 bool apart(const std::vector<Figure> &figures) {
     for (std::size_t i = 0; i < figures.size(); ++i) {
         for (std::size_t j = 0; j < i; ++j) {
-            if (figures[i].field >= 0 && figures[i].field == figures[j].field) return false;
+            if (figures[i].field >= 0 && figures[j].field >= 0 && overlap(figures[i].field, figures[j].field)) return false;
         }
     }
     return true;
@@ -52,10 +53,8 @@ int main() {
     for (int i = 0; i < kFields; ++i) {
         const auto a = field_rect(i);
         MHF_CHECK(a.x >= 0 && a.y >= 0 && a.x + a.size <= kAtlasSize && a.y + a.size <= kAtlasSize);
-        for (int j = 0; j < i; ++j) {
-            const auto b = field_rect(j);
-            MHF_CHECK(a.x + a.size <= b.x || b.x + b.size <= a.x || a.y + a.size <= b.y || b.y + b.size <= a.y);
-        }
+        // But for the second large one, which takes the place of the last four small ones.
+        for (int j = 0; j < i; ++j) MHF_CHECK(overlap(i, j) == (j == 2 && i >= kFirstSmall + mhf::psp::shadow::kSmallBeside));
     }
 
     { // New in the picture: a field at once, sharp at once. The hunter has the player's map.
@@ -159,12 +158,21 @@ int main() {
             fields.update(g, 8, 1);
             MHF_CHECK(g[0].field == 1 && g[0].half == 800.0f && !g[0].both);
         }
-        // Too big for it: in both for one flip, then in one that it fits.
+        // Too big for it: the field takes in more at once, without the big map.
         std::vector<Figure> g{monster(1, 2000, 900)};
         fields.update(g, 8, 1);
-        MHF_CHECK(g[0].field == 1 && g[0].both);
-        fields.update(g, 8, 1);
         MHF_CHECK(g[0].field == 1 && !g[0].both && g[0].half == 1600.0f);
+        // Wings spread and folded, over and over: the field grows once and stays, and it is never in the big map.
+        int sizes = 0;
+        float last = 1600.0f;
+        for (int i = 0; i < 40; ++i) {
+            std::vector<Figure> k{monster(1, 2000, i % 8 < 4 ? 1000.0f : 1700.0f)};
+            fields.update(k, 8, 1);
+            MHF_CHECK(k[0].field == 1 && !k[0].both && k[0].radius <= 0.9f * k[0].half);
+            sizes += k[0].half != last ? 1 : 0;
+            last = k[0].half;
+        }
+        MHF_CHECK(sizes == 1 && last == 2400.0f);
         std::vector<Figure> h{monster(3, 6000, 4000)};
         fields.update(h, 8, 1);
         MHF_CHECK(h[0].field < 0);
@@ -182,6 +190,30 @@ int main() {
         int left = 0;
         for (const Figure &x : f) left += x.field >= 0 ? 1 : 0;
         MHF_CHECK(left == 4 && apart(f));
+    }
+    { // Two monsters: a large field each, next to four small ones. The small ones in the way go by the big map, in both for a flip.
+        FigureFields fields;
+        std::vector<Figure> f;
+        for (int i = 0; i < 8; ++i) f.push_back(villager(static_cast<std::uint64_t>(i), 200.0f * static_cast<float>(i), 800));
+        f.push_back(monster(20, 2000, 900));
+        fields.update(f, 8, 2);
+        for (const Figure &x : f) MHF_CHECK(x.field > 0);
+        f.push_back(monster(21, 2500, 900));
+        for (int flip = 0; flip < 30; ++flip) {
+            std::vector<int> before;
+            for (const Figure &x : f) before.push_back(x.both ? -1 : x.field);
+            fields.update(f, 8, 2);
+            MHF_CHECK(apart(f) && f[8].field == 1 && !f[8].both);
+            for (std::size_t i = 0; i < f.size(); ++i) MHF_CHECK(f[i].field == before[i] || f[i].both || before[i] < 0);
+            int in_use = 0, little = 0;
+            for (const Figure &x : f) in_use += x.field > 0 ? 1 : 0, little += small(x) && !x.both ? 1 : 0;
+            MHF_CHECK(in_use <= mhf::psp::shadow::kMostFigures);
+            if (flip > 1) MHF_CHECK(f[9].field == 2 && !f[9].both && little == 4);
+        }
+        f.pop_back(); // one is dead and gone: its place is for small ones again
+        for (int flip = 0; flip < 30; ++flip) fields.update(f, 8, 2);
+        for (const Figure &x : f) MHF_CHECK(x.field > 0 && !x.both);
+        MHF_CHECK(apart(f));
     }
     { // The hunter another one now: its own map to a field, sharp all the way.
         FigureFields fields;
@@ -208,13 +240,19 @@ int main() {
     }
     { // The counter of the maps a monster's shadow goes through.
         using mhf::psp::shadow::ShadowChanges;
+        using Place = ShadowChanges::Place;
         ShadowChanges changes;
+        Place was;
         int soon = 0;
-        MHF_CHECK(changes.flip(10, ShadowChanges::kBig, soon) && soon == 1);
-        MHF_CHECK(!changes.flip(11, ShadowChanges::kBig, soon));
-        MHF_CHECK(changes.flip(12, ShadowChanges::kHunters, soon) && soon == 2);
-        MHF_CHECK(changes.flip(14, ShadowChanges::kBig, soon) && soon == 3);
-        MHF_CHECK(changes.flip(60, ShadowChanges::kNone, soon) && soon == 1);
+        const Place big{ShadowChanges::kBig, 0.0f}, hunters{ShadowChanges::kHunters, 0.0f}, field{ShadowChanges::kField, 1600.0f}, larger{ShadowChanges::kField, 2400.0f};
+        MHF_CHECK(!changes.flip(10, 1, 600.0f, big, was, soon));
+        MHF_CHECK(!changes.flip(11, 1, 1300.0f, big, was, soon) && !changes.flip(12, 1, 400.0f, big, was, soon)); // its pose changes nothing
+        MHF_CHECK(changes.flip(13, 1, 400.0f, hunters, was, soon) && soon == 1 && was == big);
+        MHF_CHECK(!changes.flip(13, 2, 1500.0f, field, was, soon)); // another one, counted by itself
+        MHF_CHECK(changes.flip(14, 1, 600.0f, big, was, soon) && soon == 2);
+        MHF_CHECK(!changes.flip(20, 1, 600.0f, big, was, soon));    // it was away for five flips
+        MHF_CHECK(changes.flip(40, 2, 1500.0f, larger, was, soon) && soon == 1 && was == field);
+        MHF_CHECK(!changes.flip(41, 3, 170.0f, field, was, soon) && !changes.flip(42, 3, 170.0f, big, was, soon)); // a villager
     }
     return mhf::test::finish("the characters' small maps");
 }

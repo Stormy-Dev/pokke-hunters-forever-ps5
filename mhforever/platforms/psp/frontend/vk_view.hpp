@@ -51,6 +51,7 @@ public:
         PictureSlots::Clock::time_point published{};
         VkImage image{};
         VkImageView view{}; // in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        bool glow{}; // for an HDR display: its alpha says what glows (PictureLayer::own_glow)
     };
     // Holds the latest picture: it is not drawn into again before release(slot), which may only be called once the GPU
     // is done with everything submitted that reads it.
@@ -70,7 +71,7 @@ public:
     bool show(const std::uint32_t *pixels, int width, int height, int stride);
 
     // ---- tests and debugging: the latest picture copied out as RGBA8 (R in the low byte). Waits for the GPU. False when
-    // nothing was published yet.
+    // nothing was published yet. For an HDR display the alpha is 1 less what glows (Picture::glow).
     bool read(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
     // How many ViewTargets exist now, in the whole program (a layout change must not leave any behind).
     [[nodiscard]] static int live();
@@ -84,6 +85,7 @@ private:
         VkDeviceMemory memory{};
         VkImageView view{};
         VkFramebuffer framebuffer{};
+        bool glow{}; // written before it is published
     };
     Context &c_;
     const Api &api_;

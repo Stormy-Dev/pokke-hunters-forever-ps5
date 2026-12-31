@@ -269,7 +269,7 @@ void MsgDialogShutdownStart(Runtime &rt, Context &ctx) {
 constexpr std::uint32_t kOskFieldCount = 0x30, kOskFields = 0x34, kOskFieldSize = 0x34;
 constexpr std::uint32_t kFieldDesc = 28, kFieldInText = 32, kFieldCapacity = 36, kFieldOutText = 40, kFieldResult = 44,
                         kFieldLimit = 48;
-constexpr std::uint32_t kOskUnchanged = 0, kOskCancelled = 1, kOskChanged = 2;
+constexpr std::uint32_t kOskCancelled = 1, kOskChanged = 2; // 0: no answer yet
 
 const std::vector<std::string> kGrid = {
     "1234567890", "ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ-_.!", "abcdefghij", "klmnopqrst", "uvwxyz'&?#", "\x01\x02\x04\x03",
@@ -279,6 +279,7 @@ struct OskState {
     std::uint32_t field = 0, count = 0;
     std::u16string initial; // the field's text when it opened
     std::string text;       // ASCII
+    std::string shown;      // `text` as it stood when the field opened
     std::size_t max = 0;
     std::string desc;
     int row = 1, col = 0;
@@ -333,6 +334,7 @@ void osk_open_field(Runtime &rt, std::uint32_t index) {
     for (const char16_t c : kb.initial) kb.text.push_back(c >= 0x20 && c < 0x7F ? static_cast<char>(c) : '?');
     if (kb.text.empty()) kb.text = rt.options().osk_default_text;
     if (kb.text.size() > kb.max) kb.text.resize(kb.max);
+    kb.shown = kb.text;
     kb.desc = read_utf16(rt, mem.load32(f + kFieldDesc), 64);
     kb.row = 1;
     kb.col = 0;
@@ -358,8 +360,11 @@ void osk_finish_field(Runtime &rt, bool cancelled) {
     if (cancelled) {
         osk_store(rt, kb.initial, kOskCancelled);
     } else {
-        std::u16string out(kb.text.begin(), kb.text.end());
-        osk_store(rt, out, out == kb.initial ? kOskUnchanged : kOskChanged);
+        // A text left as it was keeps its own characters: the grid can only show ASCII. Confirming always answers "changed":
+        // 0, "unchanged", is what a field holds before the player answers, and Portable 3rd takes it for that. It waited for
+        // ever when a palico was hired with the name it had.
+        const std::u16string out = !kb.initial.empty() && kb.text == kb.shown ? kb.initial : std::u16string(kb.text.begin(), kb.text.end());
+        osk_store(rt, out, kOskChanged);
         std::fprintf(stderr, "[hle] on-screen keyboard -> \"%s\"\n", kb.text.c_str());
     }
     osk_open_field(rt, kb.field + 1);

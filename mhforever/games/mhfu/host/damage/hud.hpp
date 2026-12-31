@@ -3,8 +3,15 @@
 
 #include "poison.hpp"
 #include "numbers.hpp"
+#include "../rumble_logic.hpp"
 #include "mhf/psp/runtime.hpp"
 #include "damage_display/options.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 namespace mhf::mhfu::damage {
 namespace map = psp::generated::mhfu_region_data;
@@ -16,16 +23,23 @@ class Hud : public Numbers {
     std::string hint_;
     std::vector<Sprite> icons_;
 
-    static bool visible(psp::Runtime &rt) {
+public:
+    static bool in_quest(psp::Runtime &rt) {
         const auto *active = rt.active_overlay_at(*map::mh_gathering_probe);
-        if (!active || !active->name || std::string_view(active->name) != "mhfu_ovl_game_task") return false;
+        return active && active->name && std::string_view(active->name) == "mhfu_ovl_game_task";
+    }
+    // In a quest, with none of the game's menus open over it.
+    static bool visible(psp::Runtime &rt) {
+        if (!in_quest(rt)) return false;
         const auto &m = rt.memory();
         const auto sys = m.load32(*map::mh_game_sys);
         const auto hud = m.load32(*map::mh_cockpit);
         return m.contains(sys, 0x11) && !m.load8(sys + 0x10) &&
                (!m.contains(hud, 0x605) || (!m.load8(hud + 0x604) && !m.load8(hud + 0x52F)));
     }
-public:
+    // The controller's vibration (rumble_logic.hpp) is on.
+    bool feel = false;
+
     static constexpr bool mapped() {
         return map::mh_damage_camera && map::mh_damage_hit_return && map::mh_gathering_probe &&
                map::mh_game_sys && map::mh_cockpit && map::mh_player_manager;
@@ -56,8 +70,12 @@ public:
         // The flag check has unrelated callers. Attribute only the combat call
         // while its corresponding overlay occupies the caller's address.
         const auto *sub = rt.active_overlay_at(hit_return() - 8u);
-        if (sub && sub->name && std::string_view(sub->name) == "mhfu_ovl_game_sub")
+        if (sub && sub->name && std::string_view(sub->name) == "mhfu_ovl_game_sub") {
             computed(rt.memory(), ctx, rt.now_us());
+        }
+    }
+    void written(psp::Runtime &rt, const psp::Context &ctx) {
+        if (enabled) capture(rt.memory(), ctx, rt.now_us());
     }
 
     void set_hints(std::string text, std::vector<Sprite> sprites) {
@@ -96,8 +114,7 @@ void register_hooks(psp::Runtime &rt) {
         runtime.state<Hud>().contact(runtime, ctx);
     });
     rt.register_hook("mh_damage_write", [](psp::Runtime &runtime, psp::Context &ctx) {
-        Hud &hud = runtime.state<Hud>();
-        if (hud.enabled) hud.capture(runtime.memory(), ctx, runtime.now_us());
+        runtime.state<Hud>().written(runtime, ctx);
     });
 }
 

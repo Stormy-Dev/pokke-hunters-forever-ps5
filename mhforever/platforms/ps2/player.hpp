@@ -5,6 +5,7 @@
 // is its own (games/mhdos/host/main.cpp).
 
 #include "host/actions.hpp"
+#include "runtime/ps2_changed_code.h"
 
 #include <cstdint>
 #include <functional>
@@ -31,6 +32,7 @@ struct Game {
     std::string name;
     std::vector<GameOption> options;
     std::function<void(PS2Runtime&)> prepare; // before the disc is loaded
+    Ps2Code code; // what its recompiled code was made from, for mods that change it (changed_code.hpp)
     // Widescreen: shows the 3D this many times wider than 4:3 (1: as the console does). Without it the setting is not there.
     std::function<void(float)> widen;
     // The advanced controls (host/actions.hpp): its name for the list of actions, what the hunter is doing (any time while
@@ -39,6 +41,10 @@ struct Game {
     std::string actions;
     std::function<host::ActionState(PS2Runtime&)> action_state;
     std::function<void(std::uint16_t)> hunter_buttons;
+    // Mouse look: whether the game wants the mouse now, and its motion since the window opened, added up (pointer units;
+    // right and down positive). Without them it has none. Android has no mouse: a drag there is the right stick.
+    std::function<bool()> wants_mouse;
+    std::function<void(double x, double y)> mouse_moved;
 };
 
 // The program's main(). `game` --iso <image> --saves <folder> [options], see player.cpp.

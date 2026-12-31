@@ -5,6 +5,8 @@
 #include "flat_map.hpp"
 #include "ge.hpp"
 #include "fps_counter.hpp"
+#include "hdr_color.hpp"
+#include "hdr_effects.hpp"
 #include "hd_text.hpp"
 #include "hud_layout.hpp"
 #include "entry_pool.hpp"
@@ -17,6 +19,7 @@
 #include "overlay/painter.hpp"
 #include "mhf/psp/host_threads.hpp"
 #include "smaa_shaders.hpp"
+#include "test_action.hpp"
 #include "texture_replacer.hpp"
 
 #include <algorithm>
@@ -147,7 +150,7 @@ struct ShadowUniforms {
     std::int32_t ints[4];
     std::uint32_t tiles[32];
     std::int32_t figures[4];
-    float figure[shadow::kFields - 1][4], figure_at[shadow::kFields - 1][4];
+    float figure[shadow::kMostFigures][4], figure_at[shadow::kMostFigures][4];
 };
 static_assert(sizeof(ShadowUniforms) == 752);
 
@@ -369,7 +372,8 @@ struct GpuTimes {
     Clock::time_point start = Clock::now();
 
     // A frame's two timestamps; `kind`: 0 a frame not shown, 1 a flip's picture, 2 an in-between picture.
-    void add(std::uint64_t begin, std::uint64_t end, int kind) {
+    // How long it took, in nanoseconds.
+    double add(std::uint64_t begin, std::uint64_t end, int kind) {
         std::uint64_t ticks = (end - begin) & mask;
         if (last_end != 0) {
             const std::uint64_t overlap = (last_end - begin) & mask;
@@ -386,6 +390,7 @@ struct GpuTimes {
             between_ns += ns;
             ++between;
         }
+        return ns;
     }
 
     void report() {
@@ -407,9 +412,9 @@ struct GpuTimes {
 
 // Debugging (MHF_VK_GPU_STEPS=1, with MHF_VK_GPU_TIME): what that time goes into. A timestamp after each step; what passed
 // since the one before is the step's. With other players on the same GPU their work in between counts too.
-enum GpuStep { kGpuUpload, kGpuDrawing, kGpuStart, kGpuMapCopy, kGpuSceneryMap, kGpuMap, kGpuSmallMaps, kGpuMask, kGpuFactor, kGpuFactorOlder, kGpuFactorPlayer, kGpuFacing, kGpuAo, kGpuAoBlur, kGpuSoft, kGpuApply, kGpuSmaaCopy, kGpuSmaaEdges, kGpuSmaaWeights, kGpuSmaa, kGpuFire, kGpuPresent, kGpuSteps };
+enum GpuStep { kGpuUpload, kGpuDrawing, kGpuStart, kGpuMapCopy, kGpuSceneryMap, kGpuMap, kGpuSmallMaps, kGpuMask, kGpuFactor, kGpuFactorOlder, kGpuFactorPlayer, kGpuFacing, kGpuAo, kGpuAoBlur, kGpuSoft, kGpuApply, kGpuSmaaCopy, kGpuSmaaEdges, kGpuSmaaWeights, kGpuSmaa, kGpuFire, kGpuGlow, kGpuPresent, kGpuSteps };
 struct GpuStepTimes {
-    static constexpr std::uint32_t kMarks = 64; // a frame's timestamps
+    static constexpr std::uint32_t kMarks = 256; // a frame's timestamps
     struct Frame {
         std::uint8_t step[kMarks]{};
         std::uint32_t count{};
@@ -425,7 +430,7 @@ struct GpuStepTimes {
         const auto now = Clock::now();
         const double seconds = std::chrono::duration<double>(now - start).count();
         if ((turn < 0 && seconds < 4.0) || pictures == 0) return;
-        static constexpr const char *kNames[kGpuSteps] = {"uploads", "drawing", "start", "map copy", "scenery map", "map", "small maps", "mask", "factor", "factor older", "factor player", "facing", "ao", "ao blur", "soft", "apply", "smaa copy", "smaa edges", "smaa weights", "smaa blend", "fire", "present"};
+        static constexpr const char *kNames[kGpuSteps] = {"uploads", "drawing", "start", "map copy", "scenery map", "map", "small maps", "mask", "factor", "factor older", "factor player", "facing", "ao", "ao blur", "soft", "apply", "smaa copy", "smaa edges", "smaa weights", "smaa blend", "fire", "glow", "present"};
         std::string line;
         char part[64];
         for (int i = 0; i < kGpuSteps; ++i) {
@@ -746,6 +751,12 @@ private:
         VkFramebuffer framebuffer{};
         VkFramebuffer color_only{}; // its colour alone (projected shadows multiply into it while reading its depth)
         std::uint64_t last_draw{}, last_use{}, copied{};
+        // For an HDR display: how much each part of the picture glows (r: 0 to 1), made with its first flame. `glowing` tells one
+        // picture's from another's; 0: nothing glows.
+        Image glow;
+        VkFramebuffer glow_fb{};
+        std::uint64_t glowing{};
+        bool glow_unmade{}; // it still holds an older picture's: cleared by the first pass into it
         [[nodiscard]] std::uint32_t bytes_per_pixel() const { return format == 3 ? 4u : 2u; }
         [[nodiscard]] std::uint32_t end() const { return address + stride * height * bytes_per_pixel(); }
     };
@@ -817,6 +828,7 @@ private:
         DepthLine depth_line{};
         bool soft{}; // drawn by draw_soft.frag (soften)
         fire::Shown fire{}; // the fire it is part of (fire.hpp)
+        bool glows{};       // light an HDR display shows brighter than white (hdr_effects.hpp)
     };
     // Frame interpolation: one batch of primitives as it was drawn, kept to draw it again between two flips.
     struct TapeEntry {
@@ -825,7 +837,10 @@ private:
         std::vector<Origin> origins;        // one per vertex (the first design)
         std::vector<RawTriangle> raw;       // the second design: the batch's 3D triangles before clipping
         bool raw_complete = true;           // every primitive of the batch is among them
+        shadow::MaskUse mask;               // how it went into the shadows' mask
     };
+    // An effect of the batch as interpolation::Replay fades it between two flips, and its state.
+    static void tell_fade(const TapeEntry &entry, interpolation::BatchView &view);
 
     bool create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, Buffer &out);
     void destroy_buffer(Buffer &b);
@@ -837,7 +852,8 @@ private:
 
     bool create_pipelines();
     VkPipeline pipeline_for(const PipelineKey &key);
-    // `mask`: 0 the draw as the GE has it; 1 or 2 its copy into the shadows' mask, by alpha into r or by light into g (mask_pipeline).
+    // `mask`: 0 the draw as the GE has it; 1 or 2 its copy into the shadows' mask, by alpha into r or by light into g (mask_pipeline);
+    // 3 what it hides of the glow behind it, 4 how much it glows itself (cover_glow).
     VkPipeline make_pipeline(const PipelineKey &key, int mask = 0);
     VkDescriptorSet descriptor_for(VkImageView view, VkSampler sampler);
 
@@ -885,6 +901,14 @@ private:
     bool make_color_pass();
     [[nodiscard]] bool gather_flame(const Setup &setup, float t, std::span<const GpuVertex> vertices);
     void draw_flames(Target &rt, const fire::View &view);
+    // The glow of what an HDR display shows brighter than white (Context::hdr), in a picture of its own beside the target's.
+    bool glow_setup();
+    bool glow_target(Target &rt);
+    void begin_glow(Target &rt, bool first);
+    void cover_later(const Setup &setup, Target &rt, const Slice &vertices, std::uint32_t count, VkDescriptorSet texture);
+    void cover_glow();
+    void tell_glow();
+    void drop_glow(Target &rt);
     void draw_candles(const Setup &setup, Target &rt, float t, std::span<const GpuVertex> vertices);
     void apply_state(const gpu::Ge &ge);
     void push(const gpu::Vertex &v, const gpu::Vertex *color_from);
@@ -937,7 +961,8 @@ private:
     void copy_to_ram(Target &from, std::uint32_t src, std::uint32_t sx, std::uint32_t sy, std::uint32_t dst,
                      std::uint32_t dst_stride, std::uint32_t dx, std::uint32_t dy, std::uint32_t width, std::uint32_t height);
     void copy_shown_to_vram(Target *shown);
-    void show(const Image *picture, float uv_max_x, float uv_max_y, float aspect);
+    // `glow`: how much each part of it glows (Target::glow).
+    void show(const Image *picture, float uv_max_x, float uv_max_y, float aspect, const Image *glow = nullptr);
     void dump(const Image &picture, std::uint32_t w, std::uint32_t h);
     void read_back();
     void finish_flip();
@@ -1001,7 +1026,12 @@ private:
     // `older`: an in-between picture's flip before (its map, and `older_eye_to_map`), mixed with `p`'s by `share` of p.
     void apply_shadow(Target &rt, const shadow::Pass &p, const float *eye_to_map, const float *proj = nullptr,
                       const shadow::Pass *older = nullptr, const float *older_eye_to_map = nullptr, float share = 1.0f);
-    void shadow_mask_effect(const Setup &setup, Target &rt, const Slice &vertices, std::uint32_t count, const shadow::MaskUse &use);
+    void shadow_mask_effect(const Setup &setup, Target &rt, const Slice &vertices, std::uint32_t count, const shadow::MaskUse &use,
+                            const Setup &shown, bool between = false); // `shown`: as the picture has it (soften)
+    void draw_masks();
+    bool begin_mask(Target &rt, std::uint64_t frame, bool between);
+    void drop_masks(const Target &rt);
+    bool between_mask_{}; // this in-between picture has begun a mask of its own, over its flip's
 
     vk::Context *c_;
     vk::PictureTarget *target_; // the window or a picture of its own (split screen); nullptr: nothing is shown (tests)
@@ -1018,7 +1048,7 @@ private:
     VkDescriptorSetLayout set_layout_{};
     VkPipelineLayout draw_layout_{};
     VkPipelineLayout draw_soft_layout_{}; // the same, with the depth as a second set
-    VkShaderModule draw_vs_{}, draw_fs_{}, draw_soft_fs_{};
+    VkShaderModule draw_vs_{}, draw_fs_{}, draw_soft_fs_{}, draw_mask_fs_{};
     std::unordered_map<std::uint64_t, VkPipeline> pipelines_;
     std::array<VkSampler, 8> samplers_{}; // linear 1, clamp s 2, clamp t 4
     std::unordered_map<std::uint32_t, VkSampler> mip_samplers_; // with mip levels (kSamplerMips), made when first used
@@ -1045,6 +1075,37 @@ private:
     int fps_drawn_{-1};
     float fps_scale_{};
     bool draw_fps(VkExtent2D window, vk::PictureTarget::Layer &layer);
+    // Debugging (MHF_RUN_NOTE=<line|line>): what a test run is about, small in the bottom left corner, for who watches it.
+    const char *const run_note_ = std::getenv("MHF_RUN_NOTE");
+    Image note_image_;
+    float note_scale_{};
+    bool draw_note(VkExtent2D window, vk::PictureTarget::Layer &layer);
+    // Above it, twice a second: the pictures a second, the fewest of the last ten seconds' halves, and of the last half second the longest
+    // time between two pictures, the GPU's longest for one (with MHF_VK_GPU_TIME) and the in-between pictures nothing moved in.
+    // Under it each picture's time as a bar: green on time at 120, yellow one refresh late, red later; the lines are 8.3 and 16.7 ms.
+    struct RunFigures {
+        std::optional<Clock::time_point> since, last;
+        int pictures = 0, value = -1;
+        double gap_ms = 0.0, gpu_ms = 0.0;
+        std::array<int, 20> halves{};
+        std::array<float, 240> times{}; // between one picture and the next, in ms: the graph, two seconds at 120
+        std::size_t timed = 0;
+        int unblended = 0; // in-between pictures of a flip that was not blended (a cut)
+        std::size_t count = 0;
+        std::string line, drawn;
+        // The same for the monster's action (test_action.hpp), logged as it ends: "[arena] monster 27 action 3/8: ...".
+        std::uint32_t action = 0;
+        Clock::time_point action_since{};
+        const Clock::time_point start = Clock::now();
+        int action_pictures = 0, action_late = 0, action_unblended = 0;
+        double action_gap_ms = 0.0, action_gpu_ms = 0.0;
+        void end_action(Clock::time_point now);
+        void shown(Clock::time_point now);
+    } run_figures_;
+    Image figures_image_;
+    float figures_scale_{};
+    std::vector<std::uint32_t> figures_pixels_;
+    bool draw_figures(VkExtent2D window, vk::PictureTarget::Layer &layer);
     bool upload_picture(Image &image, const std::uint32_t *pixels, std::uint32_t w, std::uint32_t h);
     bool hidden_{}; // the batch being drawn is a part of the display the player left out (HudLayout::set_display)
     // The sharpness gauge on the game's blade (sharpness_blade.hpp, LiveSettings::sharpness_left), as the OpenGL renderer
@@ -1227,6 +1288,7 @@ private:
         shadow::Pass shadow; // the shadows of its picture, for the in-between ones
         shadow::Pass shadow_before; // and of the flip before (its map still kept: shadow::kMaps), mixed with them
         std::uint64_t frame{};      // the frame it showed (its effects' shadow mask: shadow_masks_)
+        std::uint64_t glowing{};    // and its glow, while its target still holds it (Target::glowing)
         fire::View fire_view;       // how its fires came to the screen
     } flip_;
     interpolation::Pacing pacing_;
@@ -1320,6 +1382,7 @@ private:
     VkRenderPass shadow_map_pass_{};   // a map's kind and depth, loaded (cleared inside the pass when drawn anew)
     VkRenderPass shadow_color_pass_{}; // one colour image of kColorFormat, loaded: the factor, and the target applied to
     VkRenderPass shadow_mask_pass_{};  // the mask, with the target's depth (loaded, only tested)
+    VkRenderPass shadow_mask_small_{}, shadow_mask_small_first_{}; // the same two without a depth: with frame interpolation (mask_down)
     VkRenderPass shadow_mask_first_{}; // the same, the mask cleared: what stays empty is kept (and read) compressed, unlike drawn over
     VkDescriptorSetLayout shadow_uniform_layout_{};
     VkDescriptorPool shadow_uniform_pool_{};
@@ -1395,6 +1458,14 @@ private:
     VkFramebuffer shadow_mask_fbs_[2]{};
     VkImageView shadow_mask_depths_[2]{};  // the target depth each mask's framebuffer tests against
     std::uint64_t shadow_mask_frames_[2]{};
+    int shadow_mask_downs_[2]{1, 1}; // the picture's pixels per pixel of it, each way
+    // The factor's size: shadow_soft.frag reads the mask once for each pixel of that, so more of it was drawn for nothing. (Tested
+    // against the scene's depth, as without frame interpolation, it is as big as that.)
+    [[nodiscard]] int mask_down() const { return interpolate_ ? shadow_down() : 1; }
+    [[nodiscard]] int shadow_down() const;
+    // Then its pass has no depth of its own, and draw_mask.frag may read the scene's.
+    [[nodiscard]] bool mask_reads_depth() const { return interpolate_ && depth_sampled_; }
+    const bool soft_mask_ = std::getenv("MHF_SOFT_MASK") == nullptr || std::getenv("MHF_SOFT_MASK")[0] != '0'; // 0: ends where the ground cuts it
     std::uint64_t shadow_texture_hash_{}, tex_hash_{}; // the texture texture_for() gave; that of the draw being captured
     float shadow_texture_holes_{-1.0f}, tex_holes_{-1.0f};
     // The game's fires (LiveSettings::fire): what is drawn of them in this flip (fire::Level), what the current texture shows
@@ -1405,6 +1476,7 @@ private:
     fire::View draw_view_{};
     DepthLine draw_depth_{}, batch_depth_{}; // of the draw, and of the batch being gathered
     // Particles softened where they meet the scene (soften); MHF_SOFT_PARTICLES=0 leaves them as the game has them.
+    const bool soft_long_ = std::getenv("MHF_SOFT_LONG") == nullptr || std::getenv("MHF_SOFT_LONG")[0] != '0'; // 0: over 20 units on the ground too
     bool soft_particles_ = std::getenv("MHF_SOFT_PARTICLES") == nullptr || std::atoi(std::getenv("MHF_SOFT_PARTICLES")) != 0;
     bool open_soft_{}; // the open pass is the one into the colour alone
     fire::Fires fires_;
@@ -1423,6 +1495,39 @@ private:
     bool fire_tried_{}, fire_ready_{};
     VkPipelineLayout fire_layout_{};
     VkPipeline fire_flame_pipeline_{}, fire_light_pipeline_{};
+    // HDR (Context::hdr): the flames into the glow, and what is drawn over them out of it again.
+    VkRenderPass glow_pass_{}, glow_first_{}; // the latter for a picture's first
+    VkPipeline fire_glow_pipeline_{}, cover_pipeline_{}, light_pipeline_{};
+    VkShaderModule cover_fs_{};
+    std::uint64_t glows_{}; // Target::glowing's last
+    struct Cover { // a draw over a picture that glows, kept until the glow is needed or the commands end
+        Target *target{};
+        DrawConstants constants{};
+        VkRect2D scissor{};
+        VkDescriptorSet texture{};
+        Slice vertices;
+        std::uint32_t count{};
+        bool light{}; // it glows itself (Setup::glows)
+    };
+    std::vector<Cover> covers_;
+    struct MaskDraw { // an effect's draw into the shadows' mask, kept until the mask is read or the scene's depth changes
+        Target *target{};
+        std::uint64_t frame{};
+        bool between{};
+        VkPipeline pipeline{};
+        DrawConstants constants{};
+        VkRect2D scissor{};
+        float blend_constant[4]{};
+        VkDescriptorSet texture{};
+        Slice vertices;
+        std::uint32_t count{};
+    };
+    std::vector<MaskDraw> masks_, masks_drawn_; // (the second: the first's memory while they are drawn)
+    bool covers_read_depth_{}; // one of them is tested against the scene's depth as it is when they are drawn
+    hdr::Effects effects_;
+    float effects_share_{}; // how much an effect glows at most (hdr::effects_share); 0: none does
+    bool glow_tried_{}, glow_ready_{};
+    std::uint32_t lights_told_{}, covers_told_{}, glow_pictures_{};
     int shadow_texture_zone_{-1}, tex_zone_{-1};
     std::uint32_t draw_triangles_{};   // of the draw under way (Setup::largest_draw)
     // Whether each batch of the flip shown is an effect drawn without depth: worked out at its first in-between picture.
@@ -1671,6 +1776,7 @@ bool VulkanBackend::init() {
     const auto from = Clock::now();
     if (live_->shadow.load(std::memory_order_relaxed)) shadow_pipelines();
     if (live_->smaa.load(std::memory_order_relaxed)) smaa_setup();
+    if (c_->hdr) glow_setup();
     if (fire_level_ >= fire::kFlames) fire_setup();
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - from).count();
     if (ms >= 1.0) std::fprintf(stderr, "[vulkan] effects made in %.1f ms\n", ms);
@@ -1693,8 +1799,10 @@ VulkanBackend::~VulkanBackend() {
     for (auto &[address, rt] : targets_) {
         if (rt.framebuffer != VK_NULL_HANDLE) api_.vkDestroyFramebuffer(dev_, rt.framebuffer, nullptr);
         if (rt.color_only != VK_NULL_HANDLE) api_.vkDestroyFramebuffer(dev_, rt.color_only, nullptr);
+        if (rt.glow_fb != VK_NULL_HANDLE) api_.vkDestroyFramebuffer(dev_, rt.glow_fb, nullptr);
         destroy_image(rt.color);
         destroy_image(rt.depth);
+        destroy_image(rt.glow);
     }
     targets_.clear();
     for (Frame &f : frames_) {
@@ -1712,10 +1820,12 @@ VulkanBackend::~VulkanBackend() {
     for (auto &[flip, image] : retired_) destroy_image(image);
     if (scratch_.framebuffer != VK_NULL_HANDLE) api_.vkDestroyFramebuffer(dev_, scratch_.framebuffer, nullptr);
     if (scratch_.color_only != VK_NULL_HANDLE) api_.vkDestroyFramebuffer(dev_, scratch_.color_only, nullptr);
+    if (scratch_.glow_fb != VK_NULL_HANDLE) api_.vkDestroyFramebuffer(dev_, scratch_.glow_fb, nullptr);
+    destroy_image(scratch_.glow);
     destroy_image(scratch_.color);
     destroy_image(scratch_.depth);
     for (Image &slot : slots_) destroy_image(slot);
-    for (Image *i : {&fallback_texture_, &copy_image_, &upload_image_, &display_image_, &overlay_image_, &readback_image_, &fps_image_}) {
+    for (Image *i : {&fallback_texture_, &copy_image_, &upload_image_, &display_image_, &overlay_image_, &readback_image_, &fps_image_, &note_image_, &figures_image_}) {
         destroy_image(*i);
     }
     destroy_buffer(readback_buffer_);
@@ -1758,7 +1868,7 @@ VulkanBackend::~VulkanBackend() {
     for (ShadowUniformBuffer &u : shadow_uniforms_) destroy_buffer(u.buffer);
     for (VkPipeline p : {shadow_map_pipeline_, shadow_factor_pipeline_, shadow_facing_pipeline_, shadow_clear_pipeline_, shadow_soft_pipeline_, shadow_apply_pipeline_,
                          shadow_factor_mix_pipeline_, shadow_factor_min_pipeline_, ao_depth_pipeline_, ao_pipeline_, ao_blur_pipeline_,
-                         fire_flame_pipeline_, fire_light_pipeline_}) {
+                         fire_flame_pipeline_, fire_light_pipeline_, fire_glow_pipeline_, cover_pipeline_, light_pipeline_}) {
         if (p != VK_NULL_HANDLE) api_.vkDestroyPipeline(dev_, p, nullptr);
     }
     for (auto &[key, p] : shadow_mask_pipelines_) api_.vkDestroyPipeline(dev_, p, nullptr);
@@ -1766,7 +1876,7 @@ VulkanBackend::~VulkanBackend() {
     if (fire_layout_ != VK_NULL_HANDLE) api_.vkDestroyPipelineLayout(dev_, fire_layout_, nullptr);
     if (shadow_uniform_pool_ != VK_NULL_HANDLE) api_.vkDestroyDescriptorPool(dev_, shadow_uniform_pool_, nullptr);
     if (shadow_uniform_layout_ != VK_NULL_HANDLE) api_.vkDestroyDescriptorSetLayout(dev_, shadow_uniform_layout_, nullptr);
-    for (VkRenderPass pass : {shadow_map_pass_, shadow_color_pass_, shadow_mask_pass_, shadow_mask_first_, ao_depth_pass_}) {
+    for (VkRenderPass pass : {shadow_map_pass_, shadow_color_pass_, shadow_mask_pass_, shadow_mask_first_, shadow_mask_small_, shadow_mask_small_first_, ao_depth_pass_, glow_pass_, glow_first_}) {
         if (pass != VK_NULL_HANDLE) api_.vkDestroyRenderPass(dev_, pass, nullptr);
     }
     for (VkShaderModule m : post_modules_) api_.vkDestroyShaderModule(dev_, m, nullptr);
@@ -1781,7 +1891,7 @@ VulkanBackend::~VulkanBackend() {
         if (s != VK_NULL_HANDLE) api_.vkDestroySampler(dev_, s, nullptr);
     }
     for (auto &[bits, s] : mip_samplers_) api_.vkDestroySampler(dev_, s, nullptr);
-    for (VkShaderModule m : {draw_vs_, draw_fs_, draw_soft_fs_}) {
+    for (VkShaderModule m : {draw_vs_, draw_fs_, draw_soft_fs_, draw_mask_fs_}) {
         if (m != VK_NULL_HANDLE) api_.vkDestroyShaderModule(dev_, m, nullptr);
     }
     c_->save_pipeline_cache(true);
@@ -1802,7 +1912,8 @@ bool VulkanBackend::create_pipelines() {
     };
     if (!module(vk::kDrawVertSpirv, sizeof vk::kDrawVertSpirv, draw_vs_) ||
         !module(vk::kDrawFragSpirv, sizeof vk::kDrawFragSpirv, draw_fs_) ||
-        !module(vk::kDrawSoftFragSpirv, sizeof vk::kDrawSoftFragSpirv, draw_soft_fs_)) {
+        !module(vk::kDrawSoftFragSpirv, sizeof vk::kDrawSoftFragSpirv, draw_soft_fs_) ||
+        !module(vk::kDrawMaskFragSpirv, sizeof vk::kDrawMaskFragSpirv, draw_mask_fs_)) {
         return false;
     }
     VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -1855,6 +1966,9 @@ VkPipeline VulkanBackend::make_pipeline(const PipelineKey &key, int mask) {
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, draw_fs_, "main", nullptr};
     const bool soft = mask == 0 && (key.shader & kSoftShader) != 0;
     if (soft) stages[1].module = draw_soft_fs_;
+    if (mask >= 3) stages[1].module = cover_fs_;
+    const bool cut = (mask == 1 || mask == 2) && mask_reads_depth();
+    if (cut) stages[1].module = draw_mask_fs_;
     const std::int32_t state = mask != 0 ? 0 : key.shader & ~kSoftShader;
     const VkSpecializationMapEntry state_entry{0, 0, sizeof state};
     const VkSpecializationInfo made_for{1, &state_entry, sizeof state, &state};
@@ -1904,7 +2018,14 @@ VkPipeline VulkanBackend::make_pipeline(const PipelineKey &key, int mask) {
     blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
     blend.alphaBlendOp = VK_BLEND_OP_ADD;
     blend.colorWriteMask = key.write_mask;
-    if (mask != 0) {
+    if (mask >= 3) { // the shader tests the depth
+        depth.depthTestEnable = depth.depthWriteEnable = VK_FALSE;
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = mask == 4 ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO;
+        blend.dstColorBlendFactor = mask == 4 ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+        blend.colorBlendOp = VK_BLEND_OP_ADD;
+        blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+    } else if (mask != 0) {
         // The shadows' mask (shadow_mask_effect): how much is covered gathered as 1 - (1 - a)(1 - b), the nearest depth kept.
         depth.depthWriteEnable = VK_FALSE;
         blend.blendEnable = VK_TRUE;
@@ -1934,8 +2055,8 @@ VkPipeline VulkanBackend::make_pipeline(const PipelineKey &key, int mask) {
     info.pDepthStencilState = &depth;
     info.pColorBlendState = &blending;
     info.pDynamicState = &dynamic;
-    info.layout = soft ? draw_soft_layout_ : draw_layout_;
-    info.renderPass = mask != 0 ? shadow_mask_pass_ : soft ? shadow_color_pass_ : target_pass_;
+    info.layout = soft || cut || mask >= 3 ? draw_soft_layout_ : draw_layout_;
+    info.renderPass = mask >= 3 ? glow_pass_ : mask != 0 ? (interpolate_ ? shadow_mask_small_ : shadow_mask_pass_) : soft ? shadow_color_pass_ : target_pass_;
     VkPipeline p{};
     const gpu::LateFlips::Scope timed(gpu::LateFlips::kPipelines);
     if (!vk::check(api_.vkCreateGraphicsPipelines(dev_, c_->pipeline_cache, 1, &info, nullptr, &p), "vkCreateGraphicsPipelines")) {
@@ -2004,7 +2125,11 @@ bool VulkanBackend::begin_frame() {
         std::uint64_t ticks[2]{};
         if (api_.vkGetQueryPoolResults(dev_, timestamps_, first_query, 2, sizeof ticks, ticks, sizeof ticks[0],
                                        VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            if (gpu_times_.on) gpu_times_.add(ticks[0], ticks[1], f.timed - 1);
+            if (gpu_times_.on) {
+                const double took = gpu_times_.add(ticks[0], ticks[1], f.timed - 1);
+                run_figures_.gpu_ms = std::max(run_figures_.gpu_ms, took / 1e6);
+                run_figures_.action_gpu_ms = std::max(run_figures_.action_gpu_ms, took / 1e6);
+            }
             if (load_on_) {
                 const double begin = static_cast<double>(ticks[0] & gpu_times_.mask) * gpu_times_.ns_per_tick / 1e6;
                 const double took = static_cast<double>((ticks[1] - ticks[0]) & gpu_times_.mask) * gpu_times_.ns_per_tick / 1e6;
@@ -2069,6 +2194,8 @@ bool VulkanBackend::submit(bool wait, bool presenting, std::uint32_t image_index
     // picture); an in-between one in the middle of a list must leave it whole (see show), its dump too.
     if (!presenting && !showing_between_) draw_batch();
     end_pass();
+    draw_masks(); // their vertices go with these commands
+    cover_glow();
     Frame &f = frames_[static_cast<std::size_t>(current_frame_)];
     // The uploads recorded for this frame are done before anything of it reads them.
     barrier(f.upload);
@@ -2188,8 +2315,9 @@ float VulkanBackend::particle_size(const Setup &setup, std::span<const GpuVertex
 }
 
 // The ground cuts such a sheet off in a straight line. A batch that writes no depth is drawn by draw_soft.frag instead, which fades it out
-// before it gets there: over a little more than a particle's size, as the eye looks along the ground, but never over more than 20 units
-// of the world: a big cloud of smoke close to a monster would be all but gone, and only the fire in it left. False: as it is.
+// before it gets there: over a little more than a particle's size at most, as the eye looks along the ground, and over 20 units of the
+// world before what faces the eye (draw.glsl): a big cloud of smoke close to a monster would be all but gone, and only the fire in it
+// left. False: as it is.
 bool VulkanBackend::soften(Setup &setup, std::span<const GpuVertex> vertices) {
     setup.soft = false;
     if (!depth_sampled_ || setup.depth_line.scale == 0.0f || setup.target == nullptr || setup.pipeline.depth_write != 0) return false;
@@ -2197,7 +2325,7 @@ bool VulkanBackend::soften(Setup &setup, std::span<const GpuVertex> vertices) {
     if (!(size > 0.0f) || !make_color_pass() || color_framebuffer(*setup.target) == VK_NULL_HANDLE) return false;
     setup.constants.env[3] = setup.depth_line.scale;
     setup.constants.fog_color[3] = setup.depth_line.far_end;
-    setup.constants.alpha[3] = std::bit_cast<std::int32_t>(1.0f / std::min(1.25f * size, 20.0f));
+    setup.constants.alpha[3] = std::bit_cast<std::int32_t>(1.0f / std::min(1.25f * size, soft_long_ ? 1000.0f : 20.0f));
     return setup.soft = true;
 }
 
@@ -2287,6 +2415,10 @@ bool VulkanBackend::allocate_target(Target &rt, std::uint32_t height) {
 
 void VulkanBackend::destroy_target(Target &rt) {
     if (open_target_ == &rt) end_pass();
+    drop_glow(rt);
+    drop_masks(rt);
+    drop_framebuffer(rt.glow_fb);
+    discard_image(rt.glow);
     drop_framebuffer(rt.color_only);
     if (rt.framebuffer != VK_NULL_HANDLE) {
         const VkFramebuffer fb = rt.framebuffer;
@@ -2454,7 +2586,7 @@ VkImageView VulkanBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
         // does a pack's key (it can go by the rest of the palette's memory too).
         const std::uint64_t hash = (palette != 0 && !pack_on_) || !indexed ? ge.texel_checksum() : ge.texture_hash();
         // The projected shadows' lists go by the hash the OpenGL renderer keys its textures by.
-        if (live_->shadow.load(std::memory_order_relaxed) || !shows_display(hud_.display())) { // or the display's signs
+        if (live_->shadow.load(std::memory_order_relaxed) || effects_share_ > 0.0f || !shows_display(hud_.display())) { // or the display's signs, or what glows
             const std::uint64_t shadow_hash = (palette != 0 && !pack_on_) || !indexed ? ge.texture_hash() : hash;
             if (shadow_hash != t.shadow_hash) t.holes = -1.0f; // the content changed: counted again below
             t.shadow_hash = shadow_hash;
@@ -2942,6 +3074,7 @@ void VulkanBackend::apply_state(const gpu::Ge &ge) {
     const std::uint32_t sx2 = R(kScissor2) & 0x3FFu, sy2 = (R(kScissor2) >> 10u) & 0x3FFu;
     Target &rt = target_for(fb, stride == 0 ? 512u : stride, format, sy2 + 1u);
     current_ = &rt;
+    if (rt.last_draw != frame_) drop_glow(rt); // another picture
     rt.last_draw = frame_;
     through_ = (R(kVertexType) & (1u << 23u)) != 0;
     s.target = &rt;
@@ -3184,7 +3317,7 @@ bool VulkanBackend::fire_setup() {
     layout.pPushConstantRanges = &range;
     if (!vk::check(api_.vkCreatePipelineLayout(dev_, &layout, nullptr, &fire_layout_), "vkCreatePipelineLayout (fire)")) return false;
     const VkShaderModule vs = shader_module(vk::kFireVertSpirv, sizeof vk::kFireVertSpirv);
-    const auto made = [&](VkShaderModule fs, VkBlendFactor src, VkBlendFactor dst) {
+    const auto made = [&](VkShaderModule fs, VkBlendFactor src, VkBlendFactor dst, bool glow = false) {
         if (vs == VK_NULL_HANDLE || fs == VK_NULL_HANDLE) return VkPipeline{};
         VkPipelineShaderStageCreateInfo stages[2]{};
         stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
@@ -3214,6 +3347,7 @@ bool VulkanBackend::fire_setup() {
         blend.blendEnable = VK_TRUE;
         blend.srcColorBlendFactor = src;
         blend.dstColorBlendFactor = dst;
+        if (glow) blend.colorBlendOp = VK_BLEND_OP_MAX;
         blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
@@ -3235,7 +3369,7 @@ bool VulkanBackend::fire_setup() {
         info.pColorBlendState = &blending;
         info.pDynamicState = &dynamic;
         info.layout = fire_layout_;
-        info.renderPass = shadow_color_pass_;
+        info.renderPass = glow ? glow_pass_ : shadow_color_pass_;
         VkPipeline p{};
         if (!vk::check(api_.vkCreateGraphicsPipelines(dev_, c_->pipeline_cache, 1, &info, nullptr, &p), "vkCreateGraphicsPipelines (fire)")) return VkPipeline{};
         c_->pipeline_cache_changed();
@@ -3244,6 +3378,9 @@ bool VulkanBackend::fire_setup() {
     fire_flame_pipeline_ = made(shader_module(vk::kFireFlameFragSpirv, sizeof vk::kFireFlameFragSpirv), VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
     fire_light_pipeline_ = made(shader_module(vk::kFireLightFragSpirv, sizeof vk::kFireLightFragSpirv), VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE); // added as a share of what is there
     fire_ready_ = fire_flame_pipeline_ != VK_NULL_HANDLE && fire_light_pipeline_ != VK_NULL_HANDLE;
+    if (fire_ready_ && c_->hdr && glow_setup()) {
+        fire_glow_pipeline_ = made(shader_module(vk::kFireGlowFragSpirv, sizeof vk::kFireGlowFragSpirv), VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, true);
+    }
     std::fprintf(stderr, "[vulkan] fires: %s\n", fire_ready_ ? "flames and their light drawn anew" : "no pipelines, the game's own flames");
     return fire_ready_;
 }
@@ -3376,6 +3513,7 @@ void VulkanBackend::draw_flames(Target &rt, const fire::View &view) {
     api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fire_layout_, 0, 1, &depth, 0, nullptr);
     api_.vkCmdBindVertexBuffers(cmd, 0, 1, &slice.buffer, &slice.offset);
     const auto all = static_cast<std::uint32_t>(fire_vertices_.size());
+    bool flames_drawn = false;
     if (lights != 0) {
         api_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fire_light_pipeline_);
         api_.vkCmdDraw(cmd, lights, 1, 0, 0);
@@ -3383,10 +3521,197 @@ void VulkanBackend::draw_flames(Target &rt, const fire::View &view) {
     if (all != lights) {
         api_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fire_flame_pipeline_);
         api_.vkCmdDraw(cmd, all - lights, 1, lights, 0);
+        flames_drawn = true;
     }
     api_.vkCmdEndRenderPass(cmd);
     barrier(cmd);
     gpu_step(kGpuFire);
+    if (!flames_drawn || fire_glow_pipeline_ == VK_NULL_HANDLE) return;
+    cover_glow(); // what was drawn over the flames before these
+    if (!glow_target(rt)) return;
+    begin_glow(rt, rt.glowing == 0);
+    rt.glowing = ++glows_;
+    api_.vkCmdSetScissor(cmd, 0, 1, &shown);
+    api_.vkCmdPushConstants(cmd, fire_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof k, &k);
+    api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fire_layout_, 0, 1, &depth, 0, nullptr);
+    api_.vkCmdBindVertexBuffers(cmd, 0, 1, &slice.buffer, &slice.offset);
+    api_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fire_glow_pipeline_);
+    api_.vkCmdDraw(cmd, all - lights, 1, lights, 0);
+    api_.vkCmdEndRenderPass(cmd);
+    barrier(cmd);
+}
+
+// ---------------------------------------------------------------- what glows on an HDR display
+
+bool VulkanBackend::glow_setup() {
+    if (glow_tried_) return glow_ready_;
+    glow_tried_ = true;
+    if (!depth_sampled_) return false;
+    for (const bool first : {false, true}) {
+        VkAttachmentDescription attachment{};
+        attachment.format = VK_FORMAT_R8_UNORM;
+        attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+        attachment.loadOp = first ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachment.initialLayout = attachment.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+        const VkAttachmentReference color{0, VK_IMAGE_LAYOUT_GENERAL};
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &color;
+        auto pass = vk::make<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
+        pass.attachmentCount = 1;
+        pass.pAttachments = &attachment;
+        pass.subpassCount = 1;
+        pass.pSubpasses = &subpass;
+        if (!vk::check(api_.vkCreateRenderPass(dev_, &pass, nullptr, first ? &glow_first_ : &glow_pass_), "vkCreateRenderPass (glow)")) return false;
+    }
+    cover_fs_ = shader_module(vk::kDrawCoverFragSpirv, sizeof vk::kDrawCoverFragSpirv);
+    if (cover_fs_ == VK_NULL_HANDLE) return false;
+    cover_pipeline_ = make_pipeline(PipelineKey{}, 3);
+    light_pipeline_ = make_pipeline(PipelineKey{}, 4);
+    glow_ready_ = cover_pipeline_ != VK_NULL_HANDLE;
+    if (glow_ready_ && light_pipeline_ != VK_NULL_HANDLE) effects_share_ = hdr::effects_share(hdr::levels_from_environment());
+    return glow_ready_;
+}
+
+bool VulkanBackend::glow_target(Target &rt) {
+    if (rt.glow_fb != VK_NULL_HANDLE) return true;
+    if (rt.glow.image == VK_NULL_HANDLE) {
+        if (!create_image(rt.color.width, rt.color.height, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT, rt.glow)) {
+            memory_short_ = true;
+            return false;
+        }
+        VkCommandBuffer cmd = frames_[static_cast<std::size_t>(current_frame_)].main;
+        initialize_layout(cmd, rt.glow.image, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+    auto fb = vk::make<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
+    fb.renderPass = glow_pass_;
+    fb.attachmentCount = 1;
+    fb.pAttachments = &rt.glow.view;
+    fb.width = rt.glow.width;
+    fb.height = rt.glow.height;
+    fb.layers = 1;
+    if (!vk::check(api_.vkCreateFramebuffer(dev_, &fb, nullptr, &rt.glow_fb), "vkCreateFramebuffer (glow)")) rt.glow_fb = VK_NULL_HANDLE;
+    return rt.glow_fb != VK_NULL_HANDLE;
+}
+
+// `first`: nothing in it glows yet.
+void VulkanBackend::begin_glow(Target &rt, bool first) {
+    end_pass();
+    VkCommandBuffer cmd = frames_[static_cast<std::size_t>(current_frame_)].main;
+    if (first) barrier(cmd); // the last picture shown with it is done
+    const VkClearValue nothing{};
+    auto info = vk::make<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+    info.renderPass = first ? glow_first_ : glow_pass_;
+    info.framebuffer = rt.glow_fb;
+    info.renderArea = {{0, 0}, {rt.glow.width, rt.glow.height}};
+    info.clearValueCount = first ? 1u : 0u;
+    info.pClearValues = &nothing;
+    api_.vkCmdBeginRenderPass(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
+    const VkViewport viewport{0.0f, 0.0f, static_cast<float>(rt.glow.width), static_cast<float>(rt.glow.height), 0.0f, 1.0f};
+    api_.vkCmdSetViewport(cmd, 0, 1, &viewport);
+}
+
+// What was just drawn into `rt` hides what glows behind it: the display and text over a flame are not shown brighter with it.
+void VulkanBackend::cover_later(const Setup &setup, Target &rt, const Slice &vertices, std::uint32_t count, VkDescriptorSet texture) {
+    const PipelineKey &key = setup.pipeline;
+    if ((key.write_mask & 7u) == 0) return;
+    Cover c;
+    c.target = &rt;
+    c.constants = setup.constants;
+    c.constants.alpha[2] = 1; // by its alpha
+    if (key.blend == 0) {
+        c.constants.alpha[2] = 3; // all of it
+    } else if (key.dst == VK_BLEND_FACTOR_ONE) {
+        c.constants.alpha[2] = 2; // by the light it adds
+    } else if (key.dst == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR) {
+        c.constants.alpha[2] = 4; // by the game's fixed share
+        c.constants.alpha[3] = std::bit_cast<std::int32_t>(std::max({setup.blend_constant[0], setup.blend_constant[1], setup.blend_constant[2]}));
+    }
+    c.scissor = setup.scissor;
+    c.texture = texture;
+    c.vertices = vertices;
+    c.count = count;
+    std::int32_t &does = c.constants.alpha[2];
+    if (setup.glows && setup.widen == 1.0f) {
+        c.light = true;
+        does = 5 | static_cast<std::int32_t>(std::lround(effects_share_ * 255.0f)) << 17;
+    }
+    const float strength = key.src == VK_BLEND_FACTOR_CONSTANT_COLOR ? std::max({setup.blend_constant[0], setup.blend_constant[1], setup.blend_constant[2]}) : 1.0f;
+    const bool by_alpha = !c.light || (key.src != VK_BLEND_FACTOR_ONE && key.src != VK_BLEND_FACTOR_CONSTANT_COLOR);
+    does |= by_alpha ? 1 << 16 : static_cast<std::int32_t>(std::lround(strength * 255.0f)) << 8;
+    const bool tested = !setup.clear && key.depth_test != 0;
+    does |= static_cast<std::int32_t>(tested ? key.depth_compare & 7u : 1u) << 4 | (setup.soft ? 128 : 0);
+    if (tested || setup.soft) covers_read_depth_ = true;
+    if (c.light) {
+        ++lights_told_;
+    } else {
+        ++covers_told_;
+    }
+    covers_.push_back(c);
+}
+
+// How many draws glow, now and then where any did.
+void VulkanBackend::tell_glow() {
+    if (++glow_pictures_ < 1200u) return;
+    if (lights_told_ != 0) {
+        std::fprintf(stderr, "[vulkan] HDR effects: %.2f draws per picture glow, %.2f drawn over them\n", lights_told_ / static_cast<double>(glow_pictures_),
+                     covers_told_ / static_cast<double>(glow_pictures_));
+    }
+    lights_told_ = covers_told_ = glow_pictures_ = 0;
+}
+
+void VulkanBackend::cover_glow() {
+    if (covers_.empty()) return;
+    std::vector<Cover> covers;
+    covers.swap(covers_);
+    covers_read_depth_ = false;
+    if (failed_) return;
+    VkCommandBuffer cmd = frames_[static_cast<std::size_t>(current_frame_)].main;
+    end_pass();
+    gpu_step(kGpuDrawing);
+    Target *open = nullptr;
+    VkPipeline bound{};
+    for (const Cover &c : covers) {
+        if (c.target != open) {
+            if (open != nullptr) {
+                api_.vkCmdEndRenderPass(cmd);
+                barrier(cmd);
+            }
+            open = c.target;
+            const VkDescriptorSet depth = descriptor_for(open->depth.view, samplers_[2 | 4]);
+            begin_glow(*open, std::exchange(open->glow_unmade, false));
+            api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_soft_layout_, 1, 1, &depth, 0, nullptr);
+            bound = {};
+        }
+        if (const VkPipeline pipeline = c.light ? light_pipeline_ : cover_pipeline_; pipeline != bound) {
+            api_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            bound = pipeline;
+        }
+        VkRect2D scissor = c.scissor;
+        scissor.extent.width = std::min(scissor.extent.width, open->glow.width - std::min(open->glow.width, static_cast<std::uint32_t>(scissor.offset.x)));
+        scissor.extent.height = std::min(scissor.extent.height, open->glow.height - std::min(open->glow.height, static_cast<std::uint32_t>(scissor.offset.y)));
+        api_.vkCmdSetScissor(cmd, 0, 1, &scissor);
+        api_.vkCmdPushConstants(cmd, draw_soft_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DrawConstants), &c.constants);
+        api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_soft_layout_, 0, 1, &c.texture, 0, nullptr);
+        const VkDeviceSize remainder = c.vertices.offset % sizeof(GpuVertex);
+        api_.vkCmdBindVertexBuffers(cmd, 0, 1, &c.vertices.buffer, &remainder);
+        api_.vkCmdDraw(cmd, c.count, 1, static_cast<std::uint32_t>(c.vertices.offset / sizeof(GpuVertex)), 0);
+    }
+    api_.vkCmdEndRenderPass(cmd);
+    barrier(cmd);
+    gpu_step(kGpuGlow);
+}
+
+void VulkanBackend::drop_glow(Target &rt) {
+    if (rt.glowing == 0) return;
+    rt.glowing = 0;
+    rt.glow_unmade = false;
+    std::erase_if(covers_, [&](const Cover &c) { return c.target == &rt; });
 }
 
 // A fire's light at the moment `t` between two flips (1: at the flip), in the vertices about to be drawn: led softly, where the
@@ -3410,6 +3735,14 @@ void VulkanBackend::draw_batch() {
     setup_.layer = batch_layer_;
     setup_.depth_line = batch_depth_;
     setup_.moving = shadow_->moving(batch_layer_, setup_.tex_hash, setup_.through, frame_);
+    setup_.glows = false;
+    if (effects_share_ > 0.0f) {
+        const PipelineKey &key = setup_.pipeline;
+        const bool adds = key.blend != 0 && key.op == 0 && key.dst == VK_BLEND_FACTOR_ONE &&
+                          (key.src == VK_BLEND_FACTOR_SRC_ALPHA || key.src == VK_BLEND_FACTOR_ONE || key.src == VK_BLEND_FACTOR_CONSTANT_COLOR);
+        setup_.glows = effects_.glows({setup_.through, setup_.clear, setup_.skinned, setup_.textured, adds, setup_.haze || setup_.listed,
+                                       setup_.moving, setup_.tex_hash, setup_.layer}, frame_);
+    }
     const Setup *setup = &setup_; // the batch's state: setup_, or placed_ when it was placed
     // The sharpness gauge's blade: where the game put it, before it is placed.
     std::optional<HudLayout::Box> blade;
@@ -3442,6 +3775,7 @@ void VulkanBackend::draw_batch() {
         e.origins.swap(batch_origins_);
         e.raw.swap(raw_batch_);
         e.raw_complete = raw_complete_;
+        e.mask = {};
         tape_.push_back(std::move(e));
         batch_.clear();
         drawn = &tape_.back().vertices;
@@ -3496,7 +3830,8 @@ void VulkanBackend::draw_batch() {
         draw_vertices(*shown_with, *setup_.target, slice, static_cast<std::uint32_t>(vertices.size()));
         if (const shadow::MaskUse use = shadows ? shadow_->after(shadow_batch, shadow_vertices, haze, effect, frame_) : shadow::MaskUse{};
             use.wanted) {
-            shadow_mask_effect(*drawn_with, *setup_.target, slice, static_cast<std::uint32_t>(vertices.size()), use);
+            if (drawn != &batch_) tape_.back().mask = use;
+            shadow_mask_effect(*drawn_with, *setup_.target, slice, static_cast<std::uint32_t>(vertices.size()), use, *shown_with);
         }
     }
     batch_.clear();
@@ -3662,6 +3997,10 @@ const VulkanBackend::Setup &VulkanBackend::place_batch() {
 // draw of the pass is recorded; the vertices are drawn from the start of their buffer (firstVertex), so that the draws
 // of one arena chunk share a single vertex buffer binding.
 void VulkanBackend::draw_vertices(const Setup &setup, Target &rt, const Slice &vertices, std::uint32_t count) {
+    // The effects before this one are tested against the depth as it was when they were drawn.
+    if (!masks_.empty() && (setup.clear || setup.pipeline.depth_write != 0)) draw_masks();
+    // 2D that keeps a depth of its own, or the depth cleared for it: what glows is tested against the scene's before that.
+    if (covers_read_depth_ && (setup.through || setup.clear) && setup.pipeline.depth_write != 0) cover_glow();
     PipelineKey key = setup.pipeline;
     key.shader = shader_state(setup.constants, draw_level_);
     if (setup.soft) key.shader |= kSoftShader;
@@ -3674,6 +4013,13 @@ void VulkanBackend::draw_vertices(const Setup &setup, Target &rt, const Slice &v
     if (vertices.data == nullptr || pipeline == VK_NULL_HANDLE || set == VK_NULL_HANDLE) return;
     const VkDescriptorSet depth = setup.soft ? descriptor_for(rt.depth.view, samplers_[2 | 4]) : VkDescriptorSet{};
     if (setup.soft && depth == VK_NULL_HANDLE) return;
+    if (setup.glows && rt.glowing == 0) {
+        if (rt.glow_fb == VK_NULL_HANDLE) end_pass(); // the image is made with a command of its own
+        if (glow_target(rt)) {
+            rt.glowing = ++glows_;
+            rt.glow_unmade = true;
+        }
+    }
     begin_pass(rt, setup.soft);
     VkCommandBuffer cmd = frames_[static_cast<std::size_t>(current_frame_)].main;
     Bound &b = bound_;
@@ -3718,6 +4064,7 @@ void VulkanBackend::draw_vertices(const Setup &setup, Target &rt, const Slice &v
     }
     b.valid = true;
     api_.vkCmdDraw(cmd, count, 1, static_cast<std::uint32_t>(vertices.offset / sizeof(GpuVertex)), 0);
+    if (rt.glowing != 0) cover_later(setup, rt, vertices, count, set);
     ++draws_this_frame_;
 }
 
@@ -3791,6 +4138,7 @@ void VulkanBackend::upload_rect(Target &rt, std::uint32_t x, std::uint32_t y, st
     w = std::min(w, rt.width > x ? rt.width - x : 0u);
     h = std::min(h, rt.height > y ? rt.height - y : 0u);
     if (w == 0 || h == 0) return;
+    drop_glow(rt);
     const std::uint32_t bpp = rt.bytes_per_pixel();
     const Slice staging = allocate(static_cast<VkDeviceSize>(w) * h * 4u, 16);
     if (staging.data == nullptr) return;
@@ -3909,6 +4257,7 @@ void VulkanBackend::block_transfer(std::uint32_t src, std::uint32_t, std::uint32
         from = find_target(from_address, true); // target_for may have made room by dropping targets
         if (from == nullptr) return;
         to.last_draw = frame_;
+        drop_glow(to);
         touched_.insert(to.address);
         end_pass();
         VkImage source = from->color.image;
@@ -4059,16 +4408,17 @@ void VulkanBackend::present(std::uint32_t address, std::uint32_t stride, std::ui
     }
     // Widescreen: a picture with 3D in it is stretched to the view's shape; the rest keeps the PSP's.
     picture_aspect_ = hud_.picture_aspect(drawn != nullptr);
+    const Image *glow = drawn != nullptr && drawn->glowing != 0 ? &drawn->glow : nullptr;
     if (interpolate_) {
         if (drawn == nullptr) ++pacing_totals_[PacingEvent::NoRenderTarget];
         // Before the shadows' maps change, one flip without in-between pictures: they would be drawn during the next one, whose
         // new maps have nothing of theirs.
         const bool alone = drawn == nullptr || shadow_quality_due_;
-        if (alone || !present_interpolated(*drawn, uv_max)) show(picture, uv_max[0], uv_max[1], picture_aspect_);
+        if (alone || !present_interpolated(*drawn, uv_max)) show(picture, uv_max[0], uv_max[1], picture_aspect_, glow);
         if (alone) previous_valid_ = false;
     } else {
         ++pacing_totals_[PacingEvent::Disabled];
-        show(picture, uv_max[0], uv_max[1], picture_aspect_);
+        show(picture, uv_max[0], uv_max[1], picture_aspect_, glow);
     }
     finish_flip();
     apply_live_fps(); // after the flip: the next one is the first recorded for the new rate
@@ -4152,6 +4502,7 @@ void VulkanBackend::burst(const Image &picture, std::uint32_t width, std::uint32
         }
         if (burst_round_ == 0) initialize_layout(frames_[static_cast<std::size_t>(current_frame_)].main, burst_small_.image, VK_IMAGE_ASPECT_COLOR_BIT);
     }
+    if (burst_taken_.empty()) std::fprintf(stderr, "[burst] begins at picture %llu\n", static_cast<unsigned long long>(shown_)); // for the logs that go by it
     if (burst_taken_.size() < count) {
         // MHF_VK_BURST_EVERY=<n>: every nth picture, for a walk instead of a moment.
         static const std::uint64_t every = std::getenv("MHF_VK_BURST_EVERY") ? std::max(1ull, std::strtoull(std::getenv("MHF_VK_BURST_EVERY"), nullptr, 10)) : 1u;
@@ -4372,12 +4723,153 @@ bool VulkanBackend::draw_fps(VkExtent2D window, vk::PictureTarget::Layer &layer)
     return true;
 }
 
-void VulkanBackend::show(const Image *picture, float uv_max_x, float uv_max_y, float aspect) {
+bool VulkanBackend::draw_note(VkExtent2D window, vk::PictureTarget::Layer &layer) {
+    constexpr float kSize = 6.0f, kLine = 7.5f, kMargin = 4.0f, kOutline = 0.5f, kMost = 230.0f; // of the PSP's 480 x 272
+    const float scale = std::min(static_cast<float>(window.width) / 480.0f, static_cast<float>(window.height) / 272.0f);
+    if (*run_note_ == 0 || scale <= 0.0f) return false;
+    if (scale != note_scale_ || note_image_.image == VK_NULL_HANDLE) {
+        if (!fps_painter_) fps_painter_ = std::make_unique<overlay::Painter>(live_->font_folder);
+        std::vector<std::string> lines(1);
+        for (const char *c = run_note_; *c != 0; ++c) {
+            if (*c != '|') lines.back() += *c;
+            else if (lines.size() < 5) lines.emplace_back();
+            else break;
+        }
+        const int w = static_cast<int>(std::ceil(kMost * scale)), h = static_cast<int>(std::ceil((kLine * static_cast<float>(lines.size()) + kMargin) * scale));
+        overlay::Painter &p = *fps_painter_;
+        std::vector<std::uint32_t> pixels;
+        p.begin(pixels, w, h, scale);
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            const float y = kSize + kLine * static_cast<float>(i);
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                    if (dx != 0 || dy != 0)
+                        p.text(kMargin + static_cast<float>(dx) * kOutline, y + static_cast<float>(dy) * kOutline, lines[i], kSize, overlay::kBlack, 0.7f, true);
+            p.text(kMargin, y, lines[i], kSize, overlay::kWhite, i == 0 ? 1.0f : 0.85f, true);
+        }
+        p.end();
+        if (!upload_picture(note_image_, pixels.data(), static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h))) return false;
+        note_scale_ = scale;
+    }
+    const std::uint32_t w = std::min(note_image_.width, window.width), h = std::min(note_image_.height, window.height);
+    layer.set = descriptor_for(note_image_.view, samplers_[1 | 2 | 4]);
+    layer.aspect = static_cast<float>(w) / static_cast<float>(h);
+    layer.alpha = 0.85f;
+    layer.area = {{0, static_cast<std::int32_t>(window.height - h)}, {w, h}};
+    return true;
+}
+
+void VulkanBackend::RunFigures::end_action(Clock::time_point now) {
+    const double seconds = std::chrono::duration<double>(now - action_since).count();
+    if (action != 0 && action_pictures > 0 && seconds > 0.0) {
+        std::fprintf(stderr, "[arena] at %.1f s monster %u action %u/%u: %.2f s, %.1f pictures/s, %d late, longest %.1f ms, gpu %.1f ms, %d unblended\n",
+                     std::chrono::duration<double>(action_since - start).count(), action >> 16u, action & 255u, action >> 8u & 255u, seconds, action_pictures / seconds, action_late, action_gap_ms,
+                     action_gpu_ms, action_unblended);
+    }
+    action = test_action.load(std::memory_order_relaxed);
+    action_since = now;
+    action_pictures = action_late = action_unblended = 0;
+    action_gap_ms = action_gpu_ms = 0.0;
+}
+
+void VulkanBackend::RunFigures::shown(Clock::time_point now) {
+    if (since && now - *last > std::chrono::seconds{1}) action = 0; // loading: not the action's
+    if (action != test_action.load(std::memory_order_relaxed)) end_action(now);
+    if (!since || now - *last > std::chrono::seconds{1}) { // the first, or the game was loading
+        since = last = now;
+        pictures = 0;
+        gap_ms = 0.0;
+        return;
+    }
+    ++pictures;
+    const double gap = std::chrono::duration<double, std::milli>(now - *last).count();
+    gap_ms = std::max(gap_ms, gap);
+    times[timed++ % times.size()] = static_cast<float>(gap);
+    ++action_pictures;
+    if (gap > 12.5) ++action_late;
+    action_gap_ms = std::max(action_gap_ms, gap);
+    last = now;
+    const double seconds = std::chrono::duration<double>(now - *since).count();
+    if (seconds < 0.5) return;
+    value = static_cast<int>(std::lround(pictures / seconds));
+    halves[count++ % halves.size()] = value;
+    const int fewest = *std::min_element(halves.begin(), halves.begin() + static_cast<std::ptrdiff_t>(std::min(count, halves.size())));
+    char text[160];
+    std::snprintf(text, sizeof text, "%d FPS   min 10 s: %d   Lücke %.1f ms   GPU %.1f ms   ungeglättet %d", value, fewest, gap_ms, gpu_ms, unblended);
+    line = text;
+    if (action != 0) {
+        // MHF_MONSTER_NAMES=<number=name;number=name>, "_" for a space: the name instead of the number.
+        static const std::string names = [] {
+            const char *e = std::getenv("MHF_MONSTER_NAMES");
+            std::string all = ";" + std::string(e != nullptr ? e : "") + ";";
+            std::ranges::replace(all, '_', ' ');
+            return all;
+        }();
+        std::string name = "Monster " + std::to_string(action >> 16u);
+        const std::string key = ";" + std::to_string(action >> 16u) + "=";
+        if (const std::size_t at = names.find(key); at != std::string::npos)
+            name = names.substr(at + key.size(), names.find(';', at + key.size()) - at - key.size());
+        std::snprintf(text, sizeof text, "   %.60s  %u/%u", name.c_str(), action & 255u, action >> 8u & 255u);
+        line += text;
+    }
+    since = now;
+    pictures = 0;
+    gap_ms = gpu_ms = 0.0;
+    unblended = 0;
+}
+
+bool VulkanBackend::draw_figures(VkExtent2D window, vk::PictureTarget::Layer &layer) {
+    constexpr float kSize = 6.0f, kLine = 8.5f, kMargin = 4.0f, kOutline = 0.5f, kMost = 260.0f, kGraph = 20.0f; // as draw_note's
+    const float scale = std::min(static_cast<float>(window.width) / 480.0f, static_cast<float>(window.height) / 272.0f);
+    if (run_figures_.line.empty() || scale <= 0.0f || note_image_.image == VK_NULL_HANDLE) return false;
+    if (scale != figures_scale_ || run_figures_.line != run_figures_.drawn || figures_image_.image == VK_NULL_HANDLE) {
+        if (!fps_painter_) fps_painter_ = std::make_unique<overlay::Painter>(live_->font_folder);
+        const int w = static_cast<int>(std::ceil(kMost * scale)), h = static_cast<int>(std::ceil((kLine + kGraph) * scale));
+        overlay::Painter &p = *fps_painter_;
+        p.begin(figures_pixels_, w, h, scale);
+        for (const float d : {-kOutline, kOutline}) p.text(kMargin + d, kSize + d, run_figures_.line, kSize, overlay::kBlack, 0.8f, true);
+        p.text(kMargin, kSize, run_figures_.line, kSize, overlay::kWhite, 1.0f, true);
+        p.end();
+        const int top = static_cast<int>(kLine * scale), tall = h - top - 1, left = static_cast<int>(kMargin * scale);
+        const int bar = std::max(1, static_cast<int>(0.75f * scale / 2.0f));
+        constexpr float kFull = 33.4f; // ms, the graph's height
+        const auto fill = [&](int x0, int y0, int x1, int y1, std::uint32_t color) {
+            for (int y = std::max(y0, 0); y < std::min(y1, h); ++y)
+                for (int x = std::max(x0, 0); x < std::min(x1, w); ++x) figures_pixels_[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)] = color;
+        };
+        const int right = left + bar * static_cast<int>(run_figures_.times.size());
+        fill(left, top, right, h, 0x90000000u);
+        for (std::size_t i = 0; i < run_figures_.times.size(); ++i) { // the oldest at the left
+            const float ms = run_figures_.times[(run_figures_.timed + i) % run_figures_.times.size()];
+            const int high = static_cast<int>(std::min(ms / kFull, 1.0f) * static_cast<float>(tall)), x = left + bar * static_cast<int>(i);
+            fill(x, h - high, x + bar, h, ms < 12.5f ? 0xFF50D050u : ms < 20.9f ? 0xFF30D0FFu : 0xFF4040FFu);
+        }
+        for (const float ms : {8.33f, 16.67f}) {
+            const int y = h - static_cast<int>(ms / kFull * static_cast<float>(tall));
+            fill(left, y, right, y + 1, 0xFFFFFFFFu);
+        }
+        if (!upload_picture(figures_image_, figures_pixels_.data(), static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h))) return false;
+        run_figures_.drawn = run_figures_.line;
+        figures_scale_ = scale;
+    }
+    const std::uint32_t above = std::min(note_image_.height, window.height);
+    const std::uint32_t w = std::min(figures_image_.width, window.width), h = std::min(figures_image_.height, window.height - above);
+    if (h == 0) return false;
+    layer.set = descriptor_for(figures_image_.view, samplers_[1 | 2 | 4]);
+    layer.aspect = static_cast<float>(w) / static_cast<float>(h);
+    layer.alpha = 1.0f;
+    layer.area = {{0, static_cast<std::int32_t>(window.height - above - h)}, {w, h}};
+    return true;
+}
+
+void VulkanBackend::show(const Image *picture, float uv_max_x, float uv_max_y, float aspect, const Image *glow) {
     // In-between pictures are shown from tick(), between two display lists or between two drawing commands of one:
     // what the game drew may still be in an open render pass, which must end before the picture is copied or the
     // window's pass begins. The batch being gathered stays open (present() draws it first): cut in two, it would no
     // longer pair with the same batch of the other flip.
     end_pass();
+    draw_masks();
+    cover_glow();
     gpu_step(kGpuDrawing);
     last_show_ = Clock::now(); // also when nothing can be shown: the menu is tried again a refresh later
     last_picture_ = {picture != nullptr ? picture->view : VkImageView{}, {uv_max_x, uv_max_y}, aspect};
@@ -4388,6 +4880,7 @@ void VulkanBackend::show(const Image *picture, float uv_max_x, float uv_max_y, f
              static_cast<std::uint32_t>(std::lround(uv_max_y * static_cast<float>(picture->height))));
     }
     ++shown_;
+    if (effects_share_ > 0.0f) tell_glow();
     step_times_.report();
     if (gpu_times_.on) gpu_times_.report();
     if (gpu_steps_.on) gpu_steps_.report();
@@ -4436,7 +4929,7 @@ void VulkanBackend::show(const Image *picture, float uv_max_x, float uv_max_y, f
         std::lock_guard lock(overlay_->mutex);
         menu = overlay_->continuous;
     }
-    vk::PictureTarget::Layer layers[4];
+    vk::PictureTarget::Layer layers[6];
     std::size_t count = 0;
     if (picture != nullptr) {
         const VkExtent2D window = target_->extent();
@@ -4457,6 +4950,7 @@ void VulkanBackend::show(const Image *picture, float uv_max_x, float uv_max_y, f
             layer.uv_max[0] = uv_max_x;
             layer.uv_max[1] = uv_max_y;
             layer.aspect = aspect;
+            if (glow != nullptr) layer.glow = descriptor_for(glow->view, samplers_[1 | 2 | 4]);
         }
     }
     if (overlay_visible_) {
@@ -4472,6 +4966,8 @@ void VulkanBackend::show(const Image *picture, float uv_max_x, float uv_max_y, f
     }
     if (!live_->fps_counter.load(std::memory_order_relaxed)) fps_.reset();
     else if (!menu && shows_display(live_->screen_display->load(std::memory_order_relaxed)) && draw_fps(target_->extent(), layers[count])) ++count;
+    if (run_note_ != nullptr && !menu && draw_note(target_->extent(), layers[count])) ++count;
+    if (run_note_ != nullptr && !menu && draw_figures(target_->extent(), layers[count])) ++count;
     const auto submitted = Clock::now();
     target_->record(f.main, index, layers, count);
     submit(false, true, index);
@@ -4480,6 +4976,7 @@ void VulkanBackend::show(const Image *picture, float uv_max_x, float uv_max_y, f
     // to the window; "swap" is the submit and the present, which never wait for the display here.
     last_show_ = Clock::now();
     if (!failed_ && !redraw_only_ && live_->fps_counter.load(std::memory_order_relaxed)) fps_.shown(last_show_);
+    if (run_note_ != nullptr && !failed_ && !redraw_only_) run_figures_.shown(last_show_);
     if (live_->frame_pacing.active() && !redraw_only_) {
         const auto shown = last_show_;
         if (!failed_) {
@@ -4575,7 +5072,9 @@ void VulkanBackend::set_scale(int scale) {
         if (rt.framebuffer == VK_NULL_HANDLE) continue;
         Target t = rt;
         t.color = t.depth = {};
-        t.framebuffer = t.color_only = VK_NULL_HANDLE;
+        t.framebuffer = t.color_only = t.glow_fb = VK_NULL_HANDLE;
+        t.glow = {};
+        t.glowing = 0;
         if (!(fits = allocate_target(t, rt.height))) break;
         made.emplace(address, t);
     }
@@ -5177,7 +5676,7 @@ VkPipeline VulkanBackend::mask_pipeline(const PipelineKey &key, bool lifted) {
     // in: shadow_soft.frag leaves alone what lies nearer than the mask's nearest depth.
     k.depth_test = interpolate_ ? 0 : key.depth_test;
     k.depth_compare = key.depth_compare;
-    const std::uint32_t id = std::uint32_t{k.depth_test} | std::uint32_t{k.depth_compare} << 8u | (lifted ? 1u << 16u : 0u);
+    const std::uint32_t id = std::uint32_t{k.depth_test} | std::uint32_t{k.depth_compare} << 8u | (lifted ? 1u << 16u : 0u) | (interpolate_ ? 1u << 17u : 0u);
     if (const auto found = shadow_mask_pipelines_.find(id); found != shadow_mask_pipelines_.end()) return found->second;
     const VkPipeline p = make_pipeline(k, lifted ? 2 : 1);
     if (p != VK_NULL_HANDLE) {
@@ -5255,7 +5754,8 @@ bool VulkanBackend::shadow_pipelines() {
     if (!make_pass(VK_FORMAT_R8_UNORM, shadow_depth_format_, shadow_map_pass_) ||
         !make_color_pass() ||
         !make_pass(VK_FORMAT_R32_SFLOAT, VK_FORMAT_UNDEFINED, ao_depth_pass_) ||
-        !make_pass(shadow_mask_format_, depth_format_, shadow_mask_pass_) || !make_pass(shadow_mask_format_, depth_format_, shadow_mask_first_, true)) {
+        !make_pass(shadow_mask_format_, depth_format_, shadow_mask_pass_) || !make_pass(shadow_mask_format_, depth_format_, shadow_mask_first_, true) ||
+        !make_pass(shadow_mask_format_, VK_FORMAT_UNDEFINED, shadow_mask_small_) || !make_pass(shadow_mask_format_, VK_FORMAT_UNDEFINED, shadow_mask_small_first_, true)) {
         return fail("no render passes");
     }
     // The uniform block, one per draw (a dynamic offset into the frame's buffer), then four images.
@@ -5678,8 +6178,8 @@ void VulkanBackend::draw_small_maps(const shadow::Pass &p, shadow::MapGeometry &
     gpu_step(kGpuSmallMaps);
 }
 
-// How many characters get a small map of their own: with three or four players the GPU has less time for each. The large one, a
-// monster's, stays: in the big map, which changes 30 times a second, a fast one has two shadows half as dark in the pictures
+// How many characters get a small map of their own: with three or four players the GPU has less time for each. The large ones,
+// the monsters', stay: in the big map, which changes 30 times a second, a fast one has two shadows half as dark in the pictures
 // between, and one in the flip's: it flickered.
 // MHF_SHADOW_FIGURES=0: none; =ab: with and without in turns of three seconds, and with MHF_VK_GPU_STEPS what the GPU's steps
 // took in each ("[lab] variant 1": with, 0: without); =large: the same with the large one alone.
@@ -5703,10 +6203,16 @@ void VulkanBackend::ask_for_figures() {
 // The shadows into a factor of the picture's size first (at a lower resolution at a big internal one), the surfaces turned
 // away from the sun over it, then multiplied into the picture. `eye_to_map` takes this picture's eye space to the map's:
 // x' = R * (x - t), with R's rows in its first nine numbers and t in the last three.
+int VulkanBackend::shadow_down() const {
+    if (shadow_down_asked() > 0) return shadow_down_asked();
+    return scale_ >= 9 ? std::min(scale_ / 3, 4) : scale_ >= 2 && (shadow_half_ || !shadows_whole()) ? 2 : 1;
+}
+
 void VulkanBackend::apply_shadow(Target &rt, const shadow::Pass &p, const float *eye_to_map, const float *proj,
                                  const shadow::Pass *older, const float *older_eye_to_map, float share) {
     if (!shadow_ready_ || failed_ || rt.framebuffer == VK_NULL_HANDLE) return;
     end_pass();
+    draw_masks();
     gpu_step(kGpuDrawing);
     const std::uint32_t full_w = rt.width * static_cast<std::uint32_t>(scale_), full_h = rt.height * static_cast<std::uint32_t>(scale_);
     // At a small internal resolution there is nothing to spare. At a big one (9 times the PSP's and over) the shadows are
@@ -5714,7 +6220,7 @@ void VulkanBackend::apply_shadow(Target &rt, const shadow::Pass &p, const float 
     // Two players' pictures, each smaller than one player's, have theirs at full size: as many pixels as one player's at half.
     // (Unless the GPU has no time left for that: ShadowLoad.)
     const bool either = shadow_down_asked() <= 0 && shadows_whole() && scale_ >= 2, halved = either && shadow_half_;
-    const int down = shadow_down_asked() > 0 ? shadow_down_asked() : scale_ >= 9 ? std::min(scale_ / 3, 4) : scale_ >= 2 && (halved || !shadows_whole()) ? 2 : 1;
+    const int down = shadow_down();
     const auto part = [](std::uint32_t size, int by) { return (size + static_cast<std::uint32_t>(by) - 1u) / static_cast<std::uint32_t>(by); };
     const std::uint32_t w = part(full_w, down), h = part(full_h, down);
     VkCommandBuffer cmd = frames_[static_cast<std::size_t>(current_frame_)].main;
@@ -5777,7 +6283,7 @@ void VulkanBackend::apply_shadow(Target &rt, const shadow::Pass &p, const float 
     // The characters' fields of the atlas, one after the other.
     for (int field = 1; field < shadow::kFields && (without & 1) == 0; ++field) {
         const shadow::Pass::Field &f = p.fields[field];
-        if (f.half <= 0.0f) continue;
+        if (f.half <= 0.0f || u.figures[0] >= shadow::kMostFigures) continue;
         const std::int32_t at = u.figures[0]++;
         const float *axes[3] = {p.right, p.up, p.dir};
         for (int k = 0; k < 3; ++k) {
@@ -5830,10 +6336,11 @@ void VulkanBackend::apply_shadow(Target &rt, const shadow::Pass &p, const float 
     const bool between = &rt == &scratch_;
     const std::uint64_t mask_frame = between ? flip_.frame : frame_;
     const Image &mask = shadow_masks_[mask_frame % 2u];
+    const int mask_down = shadow_mask_downs_[mask_frame % 2u];
     const bool masked = shadow_mask_frames_[mask_frame % 2u] == mask_frame &&
-                        (between || shadow_mask_depths_[mask_frame % 2u] == rt.depth.view) && mask.width == full_w &&
-                        mask.height == full_h && mask.view != VK_NULL_HANDLE;
-    u.ints[2] = masked && (without & 8) == 0 ? 1 : 0;
+                        (between || shadow_mask_depths_[mask_frame % 2u] == rt.depth.view) && mask.width == part(full_w, mask_down) &&
+                        mask.height == part(full_h, mask_down) && mask.view != VK_NULL_HANDLE;
+    u.ints[2] = masked && (without & 8) == 0 ? mask_down : 0;
     ShadowUniforms clearing = u;
     clearing.ints[3] = 1;
     VkDescriptorSet uniform_set{}, clear_set{};
@@ -6132,21 +6639,112 @@ void VulkanBackend::apply_shadow(Target &rt, const shadow::Pass &p, const float 
 
 // Draws a see-through effect's batch (just drawn into `rt` with `setup`) again into the mask: how much it covers each pixel
 // (its alpha, gathered as 1 - (1 - a)(1 - b); a glow by the light it adds, into g) and the nearest depth, against the scene's
-// depth, which it does not change.
-void VulkanBackend::shadow_mask_effect(const Setup &setup, Target &rt, const Slice &vertices, std::uint32_t count, const shadow::MaskUse &use) {
+// depth, which it does not change. Kept for draw_masks: a pass of its own for each sheet of a cloud, and the scene's pass begun
+// again after it, cost more than the cloud.
+void VulkanBackend::shadow_mask_effect(const Setup &setup, Target &rt, const Slice &vertices, std::uint32_t count, const shadow::MaskUse &use, const Setup &shown, bool between) {
     if (failed_ || rt.framebuffer == VK_NULL_HANDLE || vertices.data == nullptr) return;
-    // First: the first shadow of a run can come from here, and making the maps clears them (not inside the scene's pass).
+    // The first shadow of a run can come from here, and making the maps clears them (not inside the scene's pass).
+    if (!shadow_tried_) end_pass();
+    if (!shadow_setup()) return;
+    MaskDraw m;
+    m.pipeline = mask_pipeline(setup.pipeline, use.lifted);
+    m.texture = descriptor_for(setup.texture, sampler_for(setup.sampler));
+    if (m.pipeline == VK_NULL_HANDLE || m.texture == VK_NULL_HANDLE) return;
+    m.target = &rt;
+    // An in-between picture's is drawn over its flip's, which only the flip's own later pictures read; the other is the next flip's.
+    m.frame = between ? flip_.frame : frame_;
+    m.between = between;
+    m.constants = setup.constants;
+    if (shown.soft && soft_mask_ && mask_reads_depth()) m.constants = shown.constants; // softened as it is shown (draw_mask.frag)
+    m.constants.alpha[2] = (use.glow ? 2 : 1) | (shown.soft && soft_mask_ && mask_reads_depth() ? 128 : 0); // a glow covers by the light it adds; the rest by its alpha
+    m.scissor = setup.scissor;
+    std::copy_n(setup.blend_constant, 4, m.blend_constant);
+    m.vertices = vertices;
+    m.count = count;
+    masks_.push_back(m);
+}
+
+// The effects kept by shadow_mask_effect, in their order: one pass for all of a picture's.
+void VulkanBackend::draw_masks() {
+    if (masks_.empty()) return;
+    masks_drawn_.clear();
+    masks_drawn_.swap(masks_);
+    if (failed_) return;
     end_pass();
     gpu_step(kGpuDrawing);
-    if (!shadow_setup()) return;
-    const std::uint32_t w = rt.width * static_cast<std::uint32_t>(scale_), h = rt.height * static_cast<std::uint32_t>(scale_);
-    if (w > rt.depth.width || h > rt.depth.height) return;
     VkCommandBuffer cmd = frames_[static_cast<std::size_t>(current_frame_)].main;
-    const std::size_t k = static_cast<std::size_t>(frame_ % 2u);
+    const MaskDraw *open = nullptr; // the first of the pass being recorded
+    bool usable = false;
+    std::uint32_t w = 0, h = 0, by = 1;
+    const bool reads = mask_reads_depth();
+    const VkPipelineLayout layout = reads ? draw_soft_layout_ : draw_layout_;
+    VkPipeline bound{};
+    const auto end = [&] {
+        if (!usable) return;
+        api_.vkCmdEndRenderPass(cmd);
+        barrier(cmd);
+        usable = false;
+    };
+    for (const MaskDraw &m : masks_drawn_) {
+        if (open == nullptr || open->target != m.target || open->frame != m.frame || open->between != m.between) {
+            end();
+            open = &m;
+            bound = {};
+            const VkDescriptorSet depth = reads ? descriptor_for(m.target->depth.view, samplers_[2 | 4]) : VkDescriptorSet{};
+            usable = (!reads || depth != VK_NULL_HANDLE) && begin_mask(*m.target, m.frame, m.between);
+            if (usable && reads) api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &depth, 0, nullptr);
+            by = static_cast<std::uint32_t>(shadow_mask_downs_[m.frame % 2u]);
+            w = shadow_masks_[m.frame % 2u].width;
+            h = shadow_masks_[m.frame % 2u].height;
+        }
+        if (!usable) continue;
+        if (m.pipeline != bound) {
+            api_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m.pipeline);
+            bound = m.pipeline;
+        }
+        // The mask's pixels whose picture's pixel is in the draw's scissor.
+        const auto within = [by](std::int32_t from, std::uint32_t size, std::uint32_t all, std::int32_t &low, std::uint32_t &count) {
+            const std::uint32_t first = static_cast<std::uint32_t>(std::max(from, 0));
+            const std::uint32_t a = std::min((first + by - 1u) / by, all), b = std::min((first + size + by - 1u) / by, all);
+            low = static_cast<std::int32_t>(a);
+            count = b - a;
+        };
+        VkRect2D scissor{};
+        within(m.scissor.offset.x, m.scissor.extent.width, w, scissor.offset.x, scissor.extent.width);
+        within(m.scissor.offset.y, m.scissor.extent.height, h, scissor.offset.y, scissor.extent.height);
+        api_.vkCmdSetScissor(cmd, 0, 1, &scissor);
+        api_.vkCmdSetBlendConstants(cmd, m.blend_constant);
+        DrawConstants constants = m.constants;
+        constants.alpha[2] |= static_cast<std::int32_t>(by) << 8;
+        api_.vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof constants, &constants);
+        api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &m.texture, 0, nullptr);
+        const VkDeviceSize remainder = m.vertices.offset % sizeof(GpuVertex);
+        api_.vkCmdBindVertexBuffers(cmd, 0, 1, &m.vertices.buffer, &remainder);
+        api_.vkCmdDraw(cmd, m.count, 1, static_cast<std::uint32_t>(m.vertices.offset / sizeof(GpuVertex)), 0);
+    }
+    end();
+    gpu_step(kGpuMask);
+}
+
+void VulkanBackend::drop_masks(const Target &rt) {
+    std::erase_if(masks_, [&](const MaskDraw &m) { return m.target == &rt; });
+}
+
+// Begins the pass into the mask of `frame`, cleared for the picture's first effect. False: there is none, and no pass is open.
+bool VulkanBackend::begin_mask(Target &rt, std::uint64_t frame, bool between) {
+    const std::uint32_t full_w = rt.width * static_cast<std::uint32_t>(scale_), full_h = rt.height * static_cast<std::uint32_t>(scale_);
+    if (rt.framebuffer == VK_NULL_HANDLE || full_w > rt.depth.width || full_h > rt.depth.height) return false;
+    VkCommandBuffer cmd = frames_[static_cast<std::size_t>(current_frame_)].main;
+    const std::size_t k = static_cast<std::size_t>(frame % 2u);
     Image &mask = shadow_masks_[k];
     VkFramebuffer &mask_fb = shadow_mask_fbs_[k];
     VkImageView &mask_depth = shadow_mask_depths_[k];
     std::uint64_t &mask_frame = shadow_mask_frames_[k];
+    int &down = shadow_mask_downs_[k];
+    // One size for all of a picture's effects.
+    if ((between && !between_mask_) || mask_frame != frame) down = mask_down();
+    const auto by = static_cast<std::uint32_t>(down);
+    const std::uint32_t w = (full_w + by - 1u) / by, h = (full_h + by - 1u) / by;
     if (mask.width != w || mask.height != h) {
         drop_framebuffer(mask_fb);
         discard_image(mask);
@@ -6154,62 +6752,47 @@ void VulkanBackend::shadow_mask_effect(const Setup &setup, Target &rt, const Sli
         if (!create_image(w, h, shadow_mask_format_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                           VK_IMAGE_ASPECT_COLOR_BIT, mask)) {
             memory_short_ = true;
-            return;
+            return false;
         }
         initialize_layout(cmd, mask.image, VK_IMAGE_ASPECT_COLOR_BIT);
         barrier(cmd);
     }
-    const bool first = mask_frame != frame_; // the first effect of this frame: nothing covered yet
+    if (between && !between_mask_) mask_frame = ~0ull;
+    const bool first = mask_frame != frame; // the first effect of this frame: nothing covered yet
     if (first || mask_depth != rt.depth.view || mask_fb == VK_NULL_HANDLE) {
         drop_framebuffer(mask_fb);
         const VkImageView views[2] = {mask.view, rt.depth.view};
         auto fb = vk::make<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
-        fb.renderPass = shadow_mask_pass_;
-        fb.attachmentCount = 2;
+        fb.renderPass = interpolate_ ? shadow_mask_small_ : shadow_mask_pass_;
+        fb.attachmentCount = interpolate_ ? 1u : 2u;
         fb.pAttachments = views;
         fb.width = w;
         fb.height = h;
         fb.layers = 1;
         if (!vk::check(api_.vkCreateFramebuffer(dev_, &fb, nullptr, &mask_fb), "vkCreateFramebuffer (shadow mask)")) {
             mask_fb = VK_NULL_HANDLE;
-            return;
+            return false;
         }
         if (mask_depth != rt.depth.view) mask_frame = 0;
         mask_depth = rt.depth.view;
     }
-    const VkPipeline pipeline = mask_pipeline(setup.pipeline, use.lifted);
-    const VkSampler sampler = sampler_for(setup.sampler);
-    const VkDescriptorSet set = descriptor_for(setup.texture, sampler);
-    if (pipeline == VK_NULL_HANDLE || set == VK_NULL_HANDLE) return;
     auto info = vk::make<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
     VkClearValue nothing{};
     nothing.color = {{0.0f, 0.0f, 0.0f, 1.0f}}; // nothing covered, as far as can be
-    const bool fresh = mask_frame != frame_;
-    info.renderPass = fresh ? shadow_mask_first_ : shadow_mask_pass_;
+    const bool fresh = mask_frame != frame;
+    info.renderPass = interpolate_ ? (fresh ? shadow_mask_small_first_ : shadow_mask_small_) : fresh ? shadow_mask_first_ : shadow_mask_pass_;
     info.framebuffer = mask_fb;
     info.renderArea = {{0, 0}, {w, h}};
     info.clearValueCount = fresh ? 1u : 0u;
     info.pClearValues = &nothing;
     api_.vkCmdBeginRenderPass(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
-    mask_frame = frame_;
-    api_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    const VkViewport viewport{0.0f, 0.0f, static_cast<float>(rt.color.width), static_cast<float>(rt.color.height), 0.0f, 1.0f};
+    mask_frame = frame;
+    if (between) between_mask_ = true;
+    // The middle of each pixel is that of the picture's pixel shadow_soft.frag wants there: the first of `down`.
+    const float size = 1.0f / static_cast<float>(down), at = 0.5f - 0.5f * size;
+    const VkViewport viewport{at, at, static_cast<float>(rt.color.width) * size, static_cast<float>(rt.color.height) * size, 0.0f, 1.0f};
     api_.vkCmdSetViewport(cmd, 0, 1, &viewport);
-    VkRect2D scissor = setup.scissor;
-    scissor.extent.width = std::min<std::uint32_t>(scissor.extent.width, w - std::min<std::uint32_t>(w, static_cast<std::uint32_t>(scissor.offset.x)));
-    scissor.extent.height = std::min<std::uint32_t>(scissor.extent.height, h - std::min<std::uint32_t>(h, static_cast<std::uint32_t>(scissor.offset.y)));
-    api_.vkCmdSetScissor(cmd, 0, 1, &scissor);
-    api_.vkCmdSetBlendConstants(cmd, setup.blend_constant);
-    DrawConstants constants = setup.constants;
-    constants.alpha[2] = use.glow ? 2 : 1; // a glow covers by the light it adds; the rest by its alpha
-    api_.vkCmdPushConstants(cmd, draw_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof constants, &constants);
-    api_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_layout_, 0, 1, &set, 0, nullptr);
-    const VkDeviceSize remainder = vertices.offset % sizeof(GpuVertex);
-    api_.vkCmdBindVertexBuffers(cmd, 0, 1, &vertices.buffer, &remainder);
-    api_.vkCmdDraw(cmd, count, 1, static_cast<std::uint32_t>(vertices.offset / sizeof(GpuVertex)), 0);
-    api_.vkCmdEndRenderPass(cmd);
-    barrier(cmd);
-    gpu_step(kGpuMask);
+    return true;
 }
 
 // The in-game menu's background, made from `picture` (its part up to uv_max, shown at `aspect`) for a view of `window`'s
@@ -6330,6 +6913,38 @@ std::uint32_t key_reg(const DrawKey &key, std::uint32_t reg) {
         if (kStateRegs[i] == reg) return key[i];
     }
     return 0;
+}
+
+// Effects only (the game's layers for them; without layers, what writes no depth), blended so that nothing of them is left
+// once their colours or their alpha are 0.
+void VulkanBackend::tell_fade(const TapeEntry &entry, interpolation::BatchView &view) {
+    using Fade = interpolation::BatchView::Fade;
+    const Setup &s = entry.setup;
+    const PipelineKey &p = s.pipeline;
+    if (p.blend == 0 || s.clear || s.skinned || !s.moving || s.widen != 1.0f || s.fire.kind != fire::Kind::None) return;
+    if (s.layer != gpu::DrawInfo::kNoLayer ? s.layer < 6u : p.depth_write != 0) return;
+    if (p.op != 0 && p.op != 2) return; // added, or taken away from what is there
+    const std::int32_t func = s.constants.tex[1];
+    const bool fog = s.constants.misc[1] != 0;
+    if (p.dst == VK_BLEND_FACTOR_ONE && (!s.textured || func == 0) && !fog) {
+        view.fade = Fade::Colour;
+    } else if (p.src == VK_BLEND_FACTOR_SRC_ALPHA && (p.dst == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA || p.dst == VK_BLEND_FACTOR_ONE) &&
+               !(s.textured && func == 3)) { // a texture that replaces the colour has its own alpha
+        view.fade = Fade::Alpha;
+    } else {
+        return;
+    }
+    std::uint64_t hash = 1469598103934665603ull;
+    const auto mix = [&hash](std::uint64_t v) { hash = (hash ^ v) * 1099511628211ull, hash ^= hash >> 32u; };
+    for (std::size_t i = 0; i < s.key.size(); ++i) {
+        // Not the draw buffer, which alternates, nor the count of palette loads (see same_batch).
+        if (i == kStateRegs.size() || (i < kStateRegs.size() && kStateRegs[i] == kFramebufPtr)) continue;
+        mix(s.key[i]);
+    }
+    mix(std::hash<VkImageView>{}(s.texture));
+    for (const float f : s.constants.uv_xform) mix(std::bit_cast<std::uint32_t>(f));
+    mix(s.layer);
+    view.state = hash;
 }
 
 // The camera of the vertices being drawn (an index into cameras_).
@@ -6470,6 +7085,7 @@ bool VulkanBackend::present_interpolated(Target &shown, const float uv_max[2]) {
         flip_.shadow_before = flip_.shadow;
         flip_.frame = frame_;
         flip_.fire_view = fire_view_;
+        flip_.glowing = shown.glowing;
         flip_.shadow = shadow_->pass();
         flip_.shadow.valid = flip_.shadow.valid && shadow_->done_frame() == frame_ && flip_.shadow.address == shown.address;
         ++between_flip_; // its in-between pictures check each batch for the shadows once, the first time
@@ -6516,7 +7132,7 @@ bool VulkanBackend::present_interpolated(Target &shown, const float uv_max[2]) {
         replay_.flip_label = label;
         replay_.match_end();
         if (prepare && replay_.ready && !replay_.summaries_before.empty()) {
-            replay_.prepare(interpolation::views_of(*flip_.now), interpolation::views_of(flip_.before));
+            replay_.prepare(interpolation::views_of(*flip_.now, tell_fade), interpolation::views_of(flip_.before, tell_fade));
         }
     });
 
@@ -6606,6 +7222,7 @@ bool VulkanBackend::render_between(float t) {
     const std::vector<TapeEntry> &now = *flip_.now;
     const std::vector<TapeEntry> &before_batches = flip_.before;
     end_pass(); // the game's batch being gathered stays open (see show)
+    draw_masks();
     gpu_step(kGpuDrawing);
     const Image &before_slot = slots_[flip_.before_slot];
     if (scratch_.framebuffer == VK_NULL_HANDLE || scratch_.width != flip_.width || scratch_.color.width != before_slot.width ||
@@ -6621,6 +7238,7 @@ bool VulkanBackend::render_between(float t) {
             return false;
         }
     }
+    drop_glow(scratch_);
     // Start from the previous picture (unless the game clears all that is shown first), with a fresh depth buffer.
     VkCommandBuffer cmd = frames_[static_cast<std::size_t>(current_frame_)].main;
     barrier(cmd); // the last picture shown from the scratch target is done
@@ -6647,6 +7265,10 @@ bool VulkanBackend::render_between(float t) {
     // The second design: the 3D batches are made again from their triangles before clipping, moved with their draw's
     // transforms blended to this moment, then clipped and placed as the GE does.
     const bool v2 = replay_.enabled && replay_.ready && !replay_.summaries_before.empty();
+    if (!v2 && !replay_.summaries_before.empty() && !replay_.older.empty()) { // (a loading screen has nothing to blend)
+        ++run_figures_.unblended;
+        ++run_figures_.action_unblended;
+    }
     interpolation::Matrix camera_at{};    // the camera's motion up to this moment, for the shadows
     interpolation::Matrix scene_motion{}; // how the scenery itself moved, from the flip to this moment
     interpolation::Matrix scene_whole{};  // and over the whole flip, from the one before
@@ -6656,7 +7278,7 @@ bool VulkanBackend::render_between(float t) {
     const bool shadows_on = live_->shadow.load(std::memory_order_relaxed);
     bool shadow_pending = flip_.shadow.valid && shadow_ready_ && shadows_on && shadow_->generation() - flip_.shadow.generation < 2u;
     if (v2) {
-        if (!replay_.prepared) replay_.prepare(interpolation::views_of(now), interpolation::views_of(before_batches));
+        if (!replay_.prepared) replay_.prepare(interpolation::views_of(now, tell_fade), interpolation::views_of(before_batches, tell_fade));
         gpu::FlipTrace::get().mark("prepared");
         camera_at = replay_.place_at(t);
         if (shadow_pending) scene_moved = replay_.scene_motion(t, scene_motion, scene_whole, &scene_projection);
@@ -6744,6 +7366,7 @@ bool VulkanBackend::render_between(float t) {
     flames_.clear();
     // Projected shadows, as in the flip's own picture: once, after the 3D scene and before the 2D drawing over it.
     bool shadow_scene = false;
+    between_mask_ = false;
     if (between_checks_flip_ != between_flip_ || between_checks_.size() != now.size()) {
         between_checks_.assign(now.size(), 0);
         between_checks_flip_ = between_flip_;
@@ -6849,6 +7472,11 @@ bool VulkanBackend::render_between(float t) {
             } else {
                 draw_vertices(now[i].setup, scratch_, part, static_cast<std::uint32_t>(ranges_[i].count));
             }
+            // Effects move and fade between two flips. With the flip's mask, the ground beside a moving cloud lost its shade, and got it
+            // back, 30 times a second: this picture's shadows take a mask of what it shows.
+            if (v2 && shadow_pending && now[i].mask.wanted && replay_.effects_change() && frame_ - flip_.frame <= 1u) {
+                shadow_mask_effect(now[i].setup, scratch_, part, static_cast<std::uint32_t>(ranges_[i].count), now[i].mask, blended ? effect_setup_ : now[i].setup, true);
+            }
         }
     }
     if (!flames_.empty()) draw_flames(scratch_, flip_.fire_view);
@@ -6876,7 +7504,7 @@ void VulkanBackend::show_between(float phase) {
     meant_at_ = meant(phase);
     plan_log(phase);
     ++pictures_made_;
-    show(&scratch_.color, flip_.uv_max[0], flip_.uv_max[1], flip_.aspect);
+    show(&scratch_.color, flip_.uv_max[0], flip_.uv_max[1], flip_.aspect, scratch_.glowing != 0 ? &scratch_.glow : nullptr);
     dump_phase_ = -1.0f;
     meant_at_ = {};
     between_spent_ms_ += static_cast<double>(thread_cpu_ns() - cpu) / 1e6; // all of it, as the flip's CPU time counts
@@ -6906,7 +7534,9 @@ void VulkanBackend::show_final() {
     plan_log(1.0f);
     gpu::FlipTrace::get().mark("final");
     ++pictures_made_;
-    show(&slots_[flip_.final_slot], flip_.uv_max[0], flip_.uv_max[1], flip_.aspect);
+    const auto drawn = targets_.find(flip_.address);
+    const bool glows = flip_.glowing != 0 && drawn != targets_.end() && drawn->second.glowing == flip_.glowing;
+    show(&slots_[flip_.final_slot], flip_.uv_max[0], flip_.uv_max[1], flip_.aspect, glows ? &drawn->second.glow : nullptr);
     dump_phase_ = -1.0f;
     meant_at_ = {};
 }

@@ -1957,17 +1957,15 @@ void Planner::place_figures(const Group *hunter, const float *world_origin, Pass
     // Debugging (MHF_SHADOW_FIGURES_LOG=1): every 60th flip, the characters, their fields and the units of the world a texel takes.
     static const bool told = std::getenv("MHF_SHADOW_FIGURES_LOG") != nullptr;
     if (!told) return;
-    // And each time the biggest one's shadow (a monster's) goes to another map: more than two within half a second flicker.
-    const Figure *big = nullptr;
+    // And each time a monster's shadow goes to another map: more than two within half a second flicker.
     for (const Figure &f : figures_) {
-        if (f.size > 1200.0f && (big == nullptr || f.size > big->size)) big = &f;
-    }
-    const ShadowChanges::Where was = shadow_changes_.where();
-    int soon = 0;
-    if (shadow_changes_.flip(p.generation, big == nullptr ? ShadowChanges::kNone : big->player ? ShadowChanges::kHunters : big->field > 0 ? ShadowChanges::kField : ShadowChanges::kBig, soon)) {
+        const ShadowChanges::Place now{f.player ? ShadowChanges::kHunters : f.field > 0 ? ShadowChanges::kField : ShadowChanges::kBig, f.half};
+        ShadowChanges::Place was;
+        int soon = 0;
+        if (!shadow_changes_.flip(p.generation, f.id, f.size, now, was, soon)) continue;
         static constexpr const char *kPlaces[] = {"none", "the hunter's map", "its field", "the big map"};
-        std::fprintf(stderr, "[figures] flip %llu: the monster's shadow from %s to %s, %d changes in 0.5 s\n", static_cast<unsigned long long>(p.generation),
-                     kPlaces[was], kPlaces[shadow_changes_.where()], soon);
+        std::fprintf(stderr, "[figures] flip %llu: %u's shadow (size %.0f) from %s (%.0f) to %s (%.0f), %d changes in 0.5 s\n", static_cast<unsigned long long>(p.generation),
+                     f.id, static_cast<double>(f.size), kPlaces[was.where], static_cast<double>(was.half), kPlaces[now.where], static_cast<double>(now.half), soon);
     }
     if (p.generation % 60u != 0u) return;
     std::string line;

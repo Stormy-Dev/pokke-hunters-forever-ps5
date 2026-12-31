@@ -121,6 +121,7 @@ bool ViewTarget::acquire(VkSemaphore, std::uint32_t &index) {
 }
 
 void ViewTarget::record(VkCommandBuffer cmd, std::uint32_t index, const Layer *layers, std::size_t count) {
+    images_[index].glow = c_.hdr;
     pass_.record(cmd, images_[index].framebuffer, extent_, layers, count);
 }
 
@@ -144,6 +145,7 @@ ViewTarget::Picture ViewTarget::picture(const PictureSlots::Latched &l) const {
     p.published = l.published;
     p.image = images_[static_cast<std::size_t>(l.slot)].image;
     p.view = images_[static_cast<std::size_t>(l.slot)].view;
+    p.glow = images_[static_cast<std::size_t>(l.slot)].glow;
     return p;
 }
 
@@ -190,6 +192,7 @@ bool ViewTarget::show(const std::uint32_t *pixels, int width, int height, int st
                     static_cast<std::size_t>(w) * 4u);
     }
     const VkImage image = images_[static_cast<std::size_t>(slot)].image;
+    images_[static_cast<std::size_t>(slot)].glow = false; // its alpha is anything
     api_.vkResetCommandBuffer(show_cmd_, 0);
     auto begin = make<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;

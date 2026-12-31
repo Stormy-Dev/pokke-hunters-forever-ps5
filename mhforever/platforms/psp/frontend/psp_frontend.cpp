@@ -20,6 +20,7 @@ Frontend::~Frontend() = default;
 Session &Frontend::session() const { return shell_->session(static_cast<std::size_t>(index_)); }
 
 bool Frontend::set_renderer(const std::string &name) { return shell_->set_renderer(name); }
+void Frontend::set_hdr(bool on) { shell_->set_hdr(on); }
 
 bool Frontend::open(const char *title, bool hidden, int scale, bool gpu, int render_scale, bool fullscreen,
                     TextureFilter texture_filter, int target_fps) {
@@ -199,6 +200,10 @@ void Frontend::set_actions(std::string_view game, const std::vector<host::Action
     s.actions.set(s.io, host::game_actions(game), bindings, std::move(state));
     s.action_bindings = bindings;
 }
+
+void Frontend::rumble(float low, float high, int ms) { session().io.rumble(low, high, ms); }
+
+void Frontend::light(int rgb) { session().io.light(rgb); }
 
 bool Frontend::game_input_blocked() const {
     Session &s = session();

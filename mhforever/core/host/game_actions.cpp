@@ -139,8 +139,7 @@ constexpr ActionInfo kFreedom2[] = {
     {.id = "bow.next", .tab = "weapon", .group = "Bow", .label = "Next coating", .when = kDrawn, .weapon = kBow, .buttons = kCross, .with = kL, .with_ms = kWindowOpen, .preset = "WheelDown"},
     {.id = "bow.previous", .tab = "weapon", .group = "Bow", .label = "Previous coating", .when = kDrawn, .weapon = kBow, .buttons = kTriangle, .with = kL, .with_ms = kWindowOpen, .preset = "WheelUp"},
 
-    // Freedom Unite only: the last one.
-    // Its key while the player's bindings leave it out: T (core/host/sdl_host.cpp).
+    // The PSP games' hall chat: the last one. Its key while the player's bindings leave it out: T (core/host/sdl_host.cpp).
     {.id = "online.chat", .tab = "village", .group = "Online", .label = "Hall chat", .when = kQuest | kVillage | kMenu, .preset = "KeyT", .command = "chat"},
 };
 
@@ -177,7 +176,7 @@ std::vector<ActionInfo> with_draws(std::span<const ActionInfo> actions) {
 std::vector<ActionInfo> freedom_actions() {
     std::vector<ActionInfo> out;
     for (ActionInfo action : kFreedom2) {
-        if (action.weapon >= kLongSword || !action.command.empty()) continue;
+        if (action.weapon >= kLongSword) continue;
         if (action.id == "great_sword.overhead") action.label = "Overhead slash";
         out.push_back(action);
     }
@@ -296,7 +295,7 @@ constexpr ActionInfo kWeapons[] = {
 std::vector<ActionInfo> actions() {
     std::vector<ActionInfo> out;
     for (ActionInfo a : kFreedom2) {
-        if (a.weapon != kAnyWeapon || !a.command.empty()) continue;
+        if (a.weapon != kAnyWeapon) continue;
         if (a.id == "village.talk") a.buttons = kCircle;
         else if (a.id == "village.online") a.buttons = kCross;
         else if (a.id == "menu.confirm") a.buttons = kCircle;
@@ -565,12 +564,8 @@ std::vector<ActionInfo> actions() {
 } // namespace
 
 std::span<const ActionInfo> game_actions(std::string_view game) {
-    if (game == "mhfu") {
+    if (game == "mhfu" || game == "mhf2") {
         static const std::vector<ActionInfo> list = with_draws(kFreedom2);
-        return list;
-    }
-    if (game == "mhf2") { // without the hall's chat
-        static const std::vector<ActionInfo> list = with_draws(std::span(kFreedom2).first(std::size(kFreedom2) - 1));
         return list;
     }
     if (game == "mhp3") {
@@ -579,6 +574,14 @@ std::span<const ActionInfo> game_actions(std::string_view game) {
     }
     if (game == "mh4u") {
         static const std::vector<ActionInfo> list = with_draws(mh4u::actions());
+        return list;
+    }
+    if (game == "mh3u") { // 4 Ultimate's buttons, without the two weapons that came with it
+        static const std::vector<ActionInfo> list = [] {
+            std::vector<ActionInfo> own = mh4u::actions();
+            std::erase_if(own, [](const ActionInfo &a) { return a.weapon == 12 || a.weapon == 13; });
+            return with_draws(own);
+        }();
         return list;
     }
     if (game == "mhdos") {
@@ -619,7 +622,7 @@ constexpr ButtonName k3dsButtons[] = {{0x200, "left_shoulder"}, {0x100, "right_s
                                       {0x80, "down"}, {0x20, "left"}, {0x10, "right"}, {0x10000, "kick"}, {0x20000, "target"}};
 
 std::span<const ButtonName> button_names(std::string_view game) {
-    return game == "mhdos" ? std::span<const ButtonName>(kPs2Buttons) : game == "mh4u" ? std::span<const ButtonName>(k3dsButtons) : std::span<const ButtonName>(kPspButtons);
+    return game == "mhdos" ? std::span<const ButtonName>(kPs2Buttons) : game == "mh4u" || game == "mh3u" ? std::span<const ButtonName>(k3dsButtons) : std::span<const ButtonName>(kPspButtons);
 }
 
 // What the player calls them. The consoles' own names come first.
@@ -649,7 +652,7 @@ std::vector<std::string_view> action_buttons(std::string_view game, const Action
 }
 
 std::string button_label(std::string_view game, std::string_view button) {
-    const std::span<const ButtonLabel> own = game == "mhdos" ? std::span<const ButtonLabel>(kPs2Labels) : game == "mh4u" ? std::span<const ButtonLabel>(k3dsLabels) : std::span<const ButtonLabel>{};
+    const std::span<const ButtonLabel> own = game == "mhdos" ? std::span<const ButtonLabel>(kPs2Labels) : game == "mh4u" || game == "mh3u" ? std::span<const ButtonLabel>(k3dsLabels) : std::span<const ButtonLabel>{};
     for (const std::span<const ButtonLabel> labels : {own, std::span<const ButtonLabel>(kLabels)}) {
         if (const auto at = std::ranges::find(labels, button, &ButtonLabel::name); at != labels.end()) return std::string(at->label);
     }

@@ -1,3 +1,295 @@
+diff --git a/src/amd/common/meson.build b/src/amd/common/meson.build
+index d83b22de431..f75c0d1e6c1 100644
+--- a/src/amd/common/meson.build
++++ b/src/amd/common/meson.build
+@@ -185,6 +185,7 @@ if with_gfx_compute
+     'nir/ac_nir_lower_ps_early.c',
+     'nir/ac_nir_lower_ps_late.c',
+     'nir/ac_nir_lower_sample_mask_in.c',
++    'nir/ac_nir_lower_sdot.c',
+     'nir/ac_nir_lower_tex_coords.c',
+     'nir/ac_nir_meta.h',
+     'nir/ac_nir_meta_cs_blit.c',
+diff --git a/src/amd/common/nir/ac_nir.h b/src/amd/common/nir/ac_nir.h
+index a9fbd5f2433..4d09627192c 100644
+--- a/src/amd/common/nir/ac_nir.h
++++ b/src/amd/common/nir/ac_nir.h
+@@ -293,6 +293,8 @@ ac_nir_lower_global_access(nir_shader *shader, enum amd_gfx_level gfx_level);
+ bool ac_nir_lower_resinfo(nir_shader *nir, enum amd_gfx_level gfx_level);
+ bool ac_nir_lower_image_opcodes(nir_shader *nir);
+ 
++bool ac_nir_lower_sdot(nir_shader *shader);
++
+ bool
+ ac_nir_lower_legacy_vs(nir_shader *nir,
+                        enum amd_gfx_level gfx_level,
+diff --git a/src/amd/common/nir/ac_nir_lower_sdot.c b/src/amd/common/nir/ac_nir_lower_sdot.c
+new file mode 100644
+index 00000000000..2f0229eda74
+--- /dev/null
++++ b/src/amd/common/nir/ac_nir_lower_sdot.c
+@@ -0,0 +1,233 @@
++/*
++ * Copyright 2026 Stormy-Dev
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "ac_nir.h"
++#include "nir_builder.h"
++#include "util/u_dynarray.h"
++
++/* Lowers sdot_4x8_iadd for chips with packed 16-bit math and no dot product.
++ *
++ * Neural networks sum many dot products with constant weights. Such a sum is
++ * gathered whole and computed two products at a time with 16-bit multiply-adds:
++ * one vec2 sum takes the even bytes' products or the odd ones' as long as
++ * the weights prove that no input can overflow it, then it is added up in 32
++ * bits. The result is exact. What has no constant side is written out as
++ * nir_opt_algebraic does.
++ */
++
++struct term {
++   nir_def *value; /* the four bytes that are not constant */
++   int8_t weight[4];
++};
++
++struct bin {
++   nir_def *sum;
++   int32_t min[2], max[2];
++};
++
++struct sum {
++   struct util_dynarray terms; /* struct term */
++   struct util_dynarray rest;  /* nir_def *, 32-bit addends */
++};
++
++static bool
++is_sum(const nir_alu_instr *alu)
++{
++   return alu->def.num_components == 1 && alu->def.bit_size == 32 &&
++          (alu->op == nir_op_sdot_4x8_iadd || alu->op == nir_op_iadd);
++}
++
++static bool
++has_constant_side(const nir_alu_instr *alu)
++{
++   return nir_src_is_const(alu->src[0].src) || nir_src_is_const(alu->src[1].src);
++}
++
++/* The addend of a sum that is part of it: used nowhere else, in the same block. */
++static nir_alu_instr *
++inner_sum(const nir_alu_instr *alu, unsigned src)
++{
++   nir_alu_instr *parent = nir_src_as_alu(alu->src[src].src);
++   if (parent && parent->op == nir_op_sdot_4x8_iadd && !has_constant_side(parent))
++      return NULL;
++   return parent && is_sum(parent) && list_is_singular(&parent->def.uses) && parent->instr.block == alu->instr.block
++             ? parent
++             : NULL;
++}
++
++static bool
++has_constant_dot(const nir_alu_instr *alu)
++{
++   if (alu->op == nir_op_sdot_4x8_iadd)
++      return has_constant_side(alu);
++
++   for (unsigned i = 0; i < 2; i++) {
++      const nir_alu_instr *inner = inner_sum(alu, i);
++      if (inner && has_constant_dot(inner))
++         return true;
++   }
++   return false;
++}
++
++static void gather(nir_builder *b, nir_alu_instr *alu, struct sum *sum);
++
++static void
++gather_src(nir_builder *b, nir_alu_instr *alu, unsigned src, struct sum *sum)
++{
++   nir_alu_instr *inner = inner_sum(alu, src);
++   if (inner) {
++      gather(b, inner, sum);
++      return;
++   }
++
++   if (nir_src_is_const(alu->src[src].src) && !nir_src_comp_as_uint(alu->src[src].src, alu->src[src].swizzle[0]))
++      return;
++
++   nir_def *def = nir_ssa_for_alu_src(b, alu, src);
++   util_dynarray_append(&sum->rest, def);
++}
++
++static void
++gather(nir_builder *b, nir_alu_instr *alu, struct sum *sum)
++{
++   if (alu->op == nir_op_iadd) {
++      gather_src(b, alu, 0, sum);
++      gather_src(b, alu, 1, sum);
++      return;
++   }
++
++   gather_src(b, alu, 2, sum);
++
++   for (unsigned i = 0; i < 2; i++) {
++      if (!nir_src_is_const(alu->src[i].src))
++         continue;
++
++      const uint32_t weights = nir_src_comp_as_uint(alu->src[i].src, alu->src[i].swizzle[0]);
++      struct term term = {.value = nir_ssa_for_alu_src(b, alu, !i)};
++      for (unsigned j = 0; j < 4; j++)
++         term.weight[j] = (int8_t)(weights >> (8 * j));
++      util_dynarray_append(&sum->terms, term);
++      return;
++   }
++}
++
++/* Where it stands, so that the sum does not hold on to more values than before. */
++static void
++write_out(nir_builder *b, nir_alu_instr *alu)
++{
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def *x = nir_ssa_for_alu_src(b, alu, 0), *y = nir_ssa_for_alu_src(b, alu, 1);
++   nir_def *products[4];
++   for (unsigned i = 0; i < 4; i++)
++      products[i] = nir_imul24_relaxed(b, nir_extract_i8_imm(b, x, i), nir_extract_i8_imm(b, y, i));
++   nir_def *dot = nir_iadd(b, nir_iadd(b, products[0], products[1]), nir_iadd(b, products[2], products[3]));
++   nir_def_replace(&alu->def, nir_iadd(b, dot, nir_ssa_for_alu_src(b, alu, 2)));
++}
++
++static void
++add_products(nir_builder *b, struct util_dynarray *bins, nir_def *bytes, int w0, int w1)
++{
++   const int w[2] = {w0, w1};
++   int32_t min[2], max[2];
++   for (unsigned i = 0; i < 2; i++) {
++      /* a byte is -128..127 */
++      min[i] = MIN2(-128 * w[i], 127 * w[i]);
++      max[i] = MAX2(-128 * w[i], 127 * w[i]);
++   }
++
++   nir_def *weights = nir_vec2(b, nir_imm_intN_t(b, w0, 16), nir_imm_intN_t(b, w1, 16));
++   nir_def *products = nir_imul(b, bytes, weights);
++
++   util_dynarray_foreach (bins, struct bin, bin) {
++      bool fits = true;
++      for (unsigned i = 0; i < 2; i++)
++         fits &= bin->min[i] + min[i] >= INT16_MIN && bin->max[i] + max[i] <= INT16_MAX;
++      if (!fits)
++         continue;
++
++      for (unsigned i = 0; i < 2; i++) {
++         bin->min[i] += min[i];
++         bin->max[i] += max[i];
++      }
++      bin->sum = nir_iadd(b, bin->sum, products);
++      return;
++   }
++
++   struct bin bin = {products, {min[0], min[1]}, {max[0], max[1]}};
++   util_dynarray_append(bins, bin);
++}
++
++static void
++lower_sum(nir_builder *b, nir_alu_instr *alu)
++{
++   struct sum sum;
++   struct util_dynarray bins; /* struct bin */
++   util_dynarray_init(&sum.terms, NULL);
++   util_dynarray_init(&sum.rest, NULL);
++   util_dynarray_init(&bins, NULL);
++
++   b->cursor = nir_before_instr(&alu->instr);
++   gather(b, alu, &sum);
++
++   util_dynarray_foreach (&sum.terms, struct term, term) {
++      const int8_t *w = term->weight;
++      nir_def *halves = nir_unpack_32_2x16(b, term->value);
++      if (w[0] || w[2])
++         add_products(b, &bins, nir_ishr_imm(b, nir_ishl_imm(b, halves, 8), 8), w[0], w[2]);
++      if (w[1] || w[3])
++         add_products(b, &bins, nir_ishr_imm(b, halves, 8), w[1], w[3]);
++   }
++
++   nir_def *result = NULL;
++   util_dynarray_foreach (&bins, struct bin, bin) {
++      nir_def *low = nir_i2i32(b, nir_channel(b, bin->sum, 0)), *high = nir_i2i32(b, nir_channel(b, bin->sum, 1));
++      nir_def *part = nir_iadd(b, low, high);
++      result = result ? nir_iadd(b, result, part) : part;
++   }
++   util_dynarray_foreach (&sum.rest, nir_def *, rest)
++      result = result ? nir_iadd(b, result, *rest) : *rest;
++
++   nir_def_replace(&alu->def, result ? result : nir_imm_int(b, 0));
++
++   util_dynarray_fini(&bins);
++   util_dynarray_fini(&sum.terms);
++   util_dynarray_fini(&sum.rest);
++}
++
++bool
++ac_nir_lower_sdot(nir_shader *shader)
++{
++   bool progress = false;
++
++   nir_foreach_function_impl (impl, shader) {
++      nir_builder b = nir_builder_create(impl);
++      bool impl_progress = false;
++
++      nir_foreach_block (block, impl) {
++         /* From the end: the last addition of a sum comes first, and what it gathered is unused when it is reached. */
++         nir_foreach_instr_reverse_safe (instr, block) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (!is_sum(alu))
++               continue;
++            if (nir_def_is_unused(&alu->def))
++               nir_instr_remove(instr);
++            else if (has_constant_dot(alu))
++               lower_sum(&b, alu);
++            else if (alu->op == nir_op_sdot_4x8_iadd)
++               write_out(&b, alu);
++            else
++               continue;
++            impl_progress = true;
++         }
++      }
++
++      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
++   }
++
++   return progress;
++}
+diff --git a/src/amd/vulkan/radv_pipeline.c b/src/amd/vulkan/radv_pipeline.c
+index e4731f3d752..502a670a0d3 100644
+--- a/src/amd/vulkan/radv_pipeline.c
++++ b/src/amd/vulkan/radv_pipeline.c
+@@ -526,6 +526,10 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
+       });
+    NIR_PASS(_, stage->nir, radv_nir_lower_abi, gfx_level, stage, gfx_state, compiler_info->hw.address32_hi);
+ 
++   /* radv_shader.c keeps these whole for it. */
++   if (!compiler_info->ac->has_accelerated_dot_product && stage->nir->options->has_sdot_4x8)
++      NIR_PASS(_, stage->nir, ac_nir_lower_sdot);
++
+    if (!stage->key.optimisations_disabled) {
+       NIR_PASS(_, stage->nir, nir_opt_dce);
+ 
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index 2818119291f..7f764540439 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -59,6 +59,8 @@ get_nir_options_for_stage(struct radv_compiler_info *compiler_info, mesa_shader_
+    const bool split_fma = (stage <= MESA_SHADER_GEOMETRY || stage == MESA_SHADER_MESH) && compiler_info->key.split_fma;
+ 
+    ac_nir_set_options(compiler_info->ac, compiler_info->key.use_llvm, options);
++   /* ac_nir_lower_sdot writes them out in packed 16-bit math, once the weights are known. */
++   options->has_sdot_4x8 |= compiler_info->ac->has_packed_math_16bit && !compiler_info->key.use_llvm;
+ 
+    if (split_fma) {
+       options->float_mul_add16 |= nir_float_muladd_support_prefers_split;
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 index 6319a3398d8..e0cd6b4df36 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c

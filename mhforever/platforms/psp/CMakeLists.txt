@@ -5,6 +5,7 @@ add_library(mhf_psp_tools STATIC
     tools/code_mod.cpp
     tools/data_bin.cpp
     tools/iso9660.cpp
+    tools/mod_options.cpp
     tools/modded_archive.cpp
     tools/overlay_extraction.cpp
     tools/param_sfo.cpp
@@ -347,12 +348,6 @@ if(MHF_BUILD_TESTS)
     mhf_target_warnings(test_pipeline_cache_file)
     add_test(NAME psp_pipeline_cache_file COMMAND test_pipeline_cache_file)
 
-    add_executable(test_hud_layout tests/test_hud_layout.cpp)
-    target_include_directories(test_hud_layout PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
-    target_link_libraries(test_hud_layout PRIVATE mhf_hud_layout)
-    mhf_target_warnings(test_hud_layout)
-    add_test(NAME psp_hud_layout COMMAND test_hud_layout)
-
     add_executable(test_texture_filter tests/test_texture_filter.cpp)
     target_include_directories(test_texture_filter PRIVATE ${PROJECT_SOURCE_DIR}/tests/support ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
     mhf_target_warnings(test_texture_filter)
@@ -375,6 +370,12 @@ if(MHF_BUILD_TESTS)
     target_link_libraries(test_gl_shaders PRIVATE mhf_smaa_shaders)
     mhf_target_warnings(test_gl_shaders)
     add_test(NAME psp_gl_shaders COMMAND test_gl_shaders)
+
+    add_executable(test_hud_layout tests/test_hud_layout.cpp)
+    target_include_directories(test_hud_layout PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_hud_layout PRIVATE mhf_hud_layout)
+    mhf_target_warnings(test_hud_layout)
+    add_test(NAME psp_hud_layout COMMAND test_hud_layout)
 
     if(MHF_WITH_SDL)
         # A player's session of the frontend, headless: driven through a SessionIO of the test's own.
@@ -466,6 +467,12 @@ if(MHF_BUILD_TESTS)
             target_link_libraries(test_vk_present PRIVATE mhf_psp_frontend mhf_core_host)
             mhf_target_warnings(test_vk_present)
             add_test(NAME psp_vk_present COMMAND test_vk_present)
+            # HDR10 (--hdr): the colours against known values, the swapchain's format, and the pass that converts the picture.
+            add_executable(test_hdr_vk tests/test_hdr_vk.cpp)
+            target_include_directories(test_hdr_vk PRIVATE gpu ${PROJECT_SOURCE_DIR}/tests/support)
+            target_link_libraries(test_hdr_vk PRIVATE mhf_psp_frontend mhf_core_host)
+            mhf_target_warnings(test_hdr_vk)
+            add_test(NAME psp_hdr_vk COMMAND test_hdr_vk)
             # The renderer's flips and the frame pacing measurement, as psp_frame_pacing_gl for OpenGL.
             add_executable(test_frame_pacing_vk tests/test_frame_pacing_vk.cpp)
             target_include_directories(test_frame_pacing_vk PRIVATE gpu ${PROJECT_SOURCE_DIR}/tests/support)
@@ -517,9 +524,9 @@ if(MHF_BUILD_TESTS)
             # Shadows on at the start: their pipelines are not left for the first picture with them. Only the first renderer's
             # are turned on later.
             set_tests_properties(psp_shadows_vk PROPERTIES FAIL_REGULAR_EXPRESSION "made during play.*made during play")
-            set_tests_properties(psp_vk_present psp_frame_pacing_vk psp_widescreen_vk psp_post_vk psp_texture_pack_vk psp_shadows_vk psp_horn_songs_vk PROPERTIES SKIP_RETURN_CODE 77 LABELS vulkan)
+            set_tests_properties(psp_vk_present psp_hdr_vk psp_frame_pacing_vk psp_widescreen_vk psp_post_vk psp_texture_pack_vk psp_shadows_vk psp_horn_songs_vk PROPERTIES SKIP_RETURN_CODE 77 LABELS vulkan)
             if(NOT WIN32)
-                set_tests_properties(psp_vk_present psp_frame_pacing_vk psp_widescreen_vk psp_post_vk psp_texture_pack_vk psp_shadows_vk psp_horn_songs_vk PROPERTIES
+                set_tests_properties(psp_vk_present psp_hdr_vk psp_frame_pacing_vk psp_widescreen_vk psp_post_vk psp_texture_pack_vk psp_shadows_vk psp_horn_songs_vk PROPERTIES
                     ENVIRONMENT "SDL_VIDEO_DRIVER=offscreen;ASAN_OPTIONS=detect_leaks=0")
             endif()
         endif()
@@ -592,6 +599,13 @@ if(MHF_BUILD_TESTS)
     mhf_target_warnings(test_network_probe)
     add_test(NAME psp_network_probe COMMAND test_network_probe)
 
+    add_executable(test_host_pause tests/test_host_pause.cpp)
+    target_include_directories(test_host_pause PRIVATE ${PROJECT_SOURCE_DIR}/tests/support runtime/src)
+    target_link_libraries(test_host_pause PRIVATE mhf_psp_runtime mhf_core)
+    mhf_target_warnings(test_host_pause)
+    add_test(NAME psp_host_pause COMMAND test_host_pause)
+    set_tests_properties(psp_host_pause PROPERTIES TIMEOUT 15)
+
     add_executable(test_network_timeouts tests/test_network_timeouts.cpp)
     target_include_directories(test_network_timeouts PRIVATE ${PROJECT_SOURCE_DIR}/tests/support runtime/src)
     target_link_libraries(test_network_timeouts PRIVATE mhf_psp_runtime mhf_core)
@@ -628,6 +642,12 @@ if(MHF_BUILD_TESTS)
     target_link_libraries(test_hle_savedata PRIVATE mhf_psp_runtime mhf_save_crypto mhf_core)
     mhf_target_warnings(test_hle_savedata)
     add_test(NAME psp_hle_savedata COMMAND test_hle_savedata)
+
+    add_executable(test_name_keyboard tests/test_name_keyboard.cpp)
+    target_include_directories(test_name_keyboard PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+    target_link_libraries(test_name_keyboard PRIVATE mhf_psp_runtime mhf_core)
+    mhf_target_warnings(test_name_keyboard)
+    add_test(NAME psp_name_keyboard COMMAND test_name_keyboard)
 
     add_executable(test_audio_mix tests/test_audio_mix.cpp)
     target_include_directories(test_audio_mix PRIVATE ${PROJECT_SOURCE_DIR}/tests/support ${CMAKE_CURRENT_SOURCE_DIR}/runtime/src)

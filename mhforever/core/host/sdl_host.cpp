@@ -13,6 +13,16 @@
 #include <cstdlib>
 #include <vector>
 
+#if defined(_WIN32)
+// On a PC with integrated graphics and a graphics card, the drivers of NVIDIA and AMD look for these in the program and give
+// it the card. Without them it may get the integrated graphics, and a choice made in Windows' settings is lost when the
+// program's folder changes, as with a new release. Here because every game's program has this file.
+extern "C" {
+__declspec(dllexport) extern const unsigned long NvOptimusEnablement = 1;
+__declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
+}
+#endif
+
 namespace mhf::host {
 
 struct SdlHost::Impl {
@@ -238,6 +248,16 @@ bool SdlHost::create_window(const HostOptions &options) {
             height = h;
         }
     }
+    // Larger than the display, it would open over all of it, as if it were in fullscreen.
+    SDL_Rect area{};
+    if (options.display_share > 0 && SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &area) && area.w > 0 && area.h > 0) {
+        const float fits = std::min(options.display_share * static_cast<float>(area.w) / static_cast<float>(width),
+                                    options.display_share * static_cast<float>(area.h) / static_cast<float>(height));
+        if (fits < 1.0f) {
+            width = static_cast<int>(static_cast<float>(width) * fits);
+            height = static_cast<int>(static_cast<float>(height) * fits);
+        }
+    }
     impl_->window = SDL_CreateWindow(options.title, width, height, flags);
     if (impl_->window == nullptr) {
         std::fprintf(stderr, "[host] cannot create the window: %s\n", SDL_GetError());
@@ -354,6 +374,31 @@ GamepadState SdlHost::seat_input(int seat) const {
         read_pad(*impl_, g, impl_->pads[static_cast<std::size_t>(seat)], seat == 0, s);
     }
     return s;
+}
+
+void SdlHost::rumble(int seat, float low, float high, int ms) {
+    if (seat < 0 || seat >= kMaxSeats || ms <= 0) return;
+    const auto level = [](float v) { return static_cast<Uint16>(std::clamp(v, 0.0f, 1.0f) * 65535.0f); };
+    // One without motors says no: nothing to do about it.
+    const auto run = [&](SDL_Gamepad *g) { (void)SDL_RumbleGamepad(g, level(low), level(high), static_cast<Uint32>(ms)); };
+    if (!any_seat(*impl_)) {
+        if (seat == 0) std::ranges::for_each(impl_->gamepads, run);
+    } else if (SDL_Gamepad *g = find_pad(*impl_, impl_->seat_pad[static_cast<std::size_t>(seat)])) {
+        run(g);
+    }
+}
+
+void SdlHost::light(int seat, int rgb) {
+    if (seat < 0 || seat >= kMaxSeats) return;
+    if (rgb < 0) rgb = 0x000040; // SDL cannot give the light back: the blue it starts a PlayStation controller with
+    const auto set = [&](SDL_Gamepad *g) {
+        (void)SDL_SetGamepadLED(g, static_cast<Uint8>(rgb >> 16 & 255), static_cast<Uint8>(rgb >> 8 & 255), static_cast<Uint8>(rgb & 255));
+    };
+    if (!any_seat(*impl_)) {
+        if (seat == 0) std::ranges::for_each(impl_->gamepads, set);
+    } else if (SDL_Gamepad *g = find_pad(*impl_, impl_->seat_pad[static_cast<std::size_t>(seat)])) {
+        set(g);
+    }
 }
 
 std::vector<CapturedInput> SdlHost::take_seat_captured(int seat) {

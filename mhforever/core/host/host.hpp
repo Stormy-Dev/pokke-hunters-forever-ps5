@@ -72,6 +72,7 @@ struct HostOptions {
     int width = 480;   // emulated screen size
     int height = 272;
     int scale = 2;     // initial window scale
+    float display_share = 0; // above 0, the window never opens larger than this share of the display's free area
     bool hidden = false; // no visible window (tests, servers)
     int audio_rate = 44100;
     bool opengl = false; // window for an OpenGL 3.3 core context (the caller draws); no 2D renderer until needed
@@ -188,6 +189,19 @@ public:
     // A seat's controller bindings; set_padmap() is seat 0's.
     virtual void set_seat_padmap(int seat, const PadBindings &bindings) {
         if (seat == 0) set_padmap(bindings);
+    }
+    // Runs the motors of a seat's controller for `ms` (`low` the heavy one, `high` the light one, 0..1), in place of what
+    // it still does. While no seat has a controller, seat 0's goes to those that input() reads.
+    virtual void rumble(int seat, float low, float high, int ms) {
+        (void)seat;
+        (void)low;
+        (void)high;
+        (void)ms;
+    }
+    // The colour of the light on a seat's controller, 0xRRGGBB, or -1 for the one the system gives it. Seats as in rumble().
+    virtual void light(int seat, int rgb) {
+        (void)seat;
+        (void)rgb;
     }
     // What take_captured() reports, only from the seat's controller (and the keyboard and mouse for seat 0). While no
     // seat has a controller, seat 0 gets everything, as from take_captured().

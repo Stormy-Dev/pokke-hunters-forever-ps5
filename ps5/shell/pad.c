@@ -30,6 +30,9 @@ int32_t scePadClose(int32_t handle);
  * dual-motor mode (2, "compatible") is set right after opening. */
 int32_t scePadSetVibration(int32_t handle, const uint8_t *motors);
 int32_t scePadSetVibrationMode(int32_t handle, int32_t mode);
+/* The light: {r, g, b, 0}, as PC5's title sets it (title/pc5_game_ps5.c, a3ff0f7866); Reset gives it back to the console. */
+int32_t scePadSetLightBar(int32_t handle, const uint8_t *colour);
+int32_t scePadResetLightBar(int32_t handle);
 int32_t sceAudioOutInit(void);
 int32_t sceAudioOutOpen(int32_t user_id, int32_t type, int32_t index, uint32_t len, uint32_t freq, uint32_t param);
 int32_t sceAudioOutOutput(int32_t handle, const void *data);
@@ -206,6 +209,21 @@ int ps5_pad_read_handle(int32_t handle, struct ps5_pad_state *out)
     out->touch_x = s->touches[0].x; out->touch_y = s->touches[0].y;
     out->connected = s->connected;
     return 1;
+}
+
+/* As ps5_pad_rumble, for a handle of ps5_pad_open_user: runs until the next call. */
+int32_t ps5_pad_rumble_handle(int32_t handle, uint8_t large, uint8_t small)
+{
+    const uint8_t motors[2] = { large, small };
+    return scePadSetVibration(handle, motors);
+}
+
+/* The colour of a controller's light, 0xRRGGBB, until the next call; <0: the console's own (the user's). */
+int32_t ps5_pad_light_handle(int32_t handle, int32_t rgb)
+{
+    if (rgb < 0) return scePadResetLightBar(handle);
+    const uint8_t colour[4] = { (uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8), (uint8_t)rgb, 0 };
+    return scePadSetLightBar(handle, colour);
 }
 
 void ps5_pad_close_handle(int32_t handle) { (void)scePadClose(handle); }

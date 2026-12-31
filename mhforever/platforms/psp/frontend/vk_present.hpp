@@ -12,6 +12,7 @@
 // The swapchain is never waited for: pacing comes from the emulated vblank (MAILBOX or IMMEDIATE, FIFO when the
 // driver offers nothing else).
 
+#include "hdr_color.hpp"
 #include "vk_context.hpp"
 
 #include <array>
@@ -32,6 +33,10 @@ struct PictureLayer {
     VkRect2D area{}; // where in the target it is letterboxed (an empty extent: all of it)
     bool fill{}; // no picture: `area` is filled with `color` (a border)
     float color[4]{};
+    // For an HDR display (Context::hdr), of an opaque picture: how much each part of it glows (r, 0 to 1), as `set`; or it
+    // has that in its own alpha (1 less it), as a player's picture in split screen does (vk::ViewTarget).
+    VkDescriptorSet glow{};
+    bool own_glow{};
 };
 
 // Where a renderer's pictures go: acquire an image, record the presentation pass into it, submit that command buffer
@@ -61,7 +66,8 @@ public:
 // The presentation pass both kinds of target record: pictures letterboxed into a colour image cleared to black.
 class PicturePass {
 public:
-    // `final_layout` and `dependencies` say what follows the pass.
+    // `final_layout` and `dependencies` say what follows the pass. For an HDR display what glows is kept in the alpha:
+    // 1 less it, so that what is blended over it takes it away.
     bool init(Context &context, VkFormat format, VkImageLayout final_layout, const VkSubpassDependency *dependencies,
               std::uint32_t dependency_count);
     void destroy();
@@ -73,12 +79,34 @@ public:
     std::array<VkSampler, 2> samplers{}; // nearest, linear; both clamp to the edge
 
 private:
-    VkPipeline make_pipeline(bool blend);
+    VkPipeline make_pipeline(bool blend, bool glow = false);
+    const Api *api_{};
+    VkDevice dev_{};
+    VkPipelineLayout layout_{}, glow_layout_{};
+    VkShaderModule vs_{}, fs_{}, glow_fs_{};
+    VkPipeline opaque_{}, blended_{}, glow_{}; // the last only for an HDR display
+};
+
+// The finished picture (RGBA8 at the window's size, what glows in its alpha) converted for an HDR10 display: the one place
+// where that happens (vk_shaders/hdr_out.frag). MHF_HDR_WHITE and MHF_HDR_FIRE=<nits> change the two brightnesses.
+class HdrPass {
+public:
+    // `set_layout`: one image, as PicturePass::set_layout. `pq` false: the picture goes out as it is.
+    bool init(Context &context, VkFormat format, bool pq, VkDescriptorSetLayout set_layout, VkImageLayout final_layout,
+              const VkSubpassDependency *dependencies, std::uint32_t dependency_count);
+    void destroy();
+    void record(VkCommandBuffer cmd, VkFramebuffer framebuffer, VkExtent2D extent, VkDescriptorSet picture) const;
+
+    VkRenderPass pass{};
+    hdr::Levels levels;
+
+private:
     const Api *api_{};
     VkDevice dev_{};
     VkPipelineLayout layout_{};
     VkShaderModule vs_{}, fs_{};
-    VkPipeline opaque_{}, blended_{};
+    VkPipeline pipeline_{};
+    bool pq_{};
 };
 
 // Set by a host whose display can show pictures at the moment they were meant for: called before each present with how many
@@ -116,7 +144,8 @@ public:
 
     // ---- tests and debugging
     // The next picture recorded is also copied out of the swapchain image (where the surface allows it); take_capture
-    // then waits for the GPU and hands it over as RGBA8 with the window's size. False when there is none.
+    // then waits for the GPU and hands it over as RGBA8 with the window's size. False when there is none. With HDR it is
+    // the picture before its conversion: the same as without.
     void request_capture() { capture_requested_ = true; }
     bool take_capture(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
     [[nodiscard]] VkPresentModeKHR present_mode() const { return c_.present_mode; }
@@ -136,6 +165,19 @@ private:
     std::function<void(int &, int &)> pixel_size_;
 
     PicturePass pass_;
+    // With HDR the pictures are put together here, and hdr_ draws the result into the window.
+    struct Canvas {
+        VkImage image{};
+        VkDeviceMemory memory{};
+        VkImageView view{};
+        VkFramebuffer framebuffer{};
+    };
+    bool make_canvas();
+    void destroy_canvas();
+    Canvas canvas_;
+    HdrPass hdr_;
+    VkDescriptorPool canvas_pool_{};
+    VkDescriptorSet canvas_set_{};
     std::vector<VkImageView> views_;
     std::vector<VkFramebuffer> framebuffers_;
     std::vector<VkSemaphore> rendered_;

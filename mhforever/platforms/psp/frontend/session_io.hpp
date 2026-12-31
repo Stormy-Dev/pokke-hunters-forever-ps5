@@ -44,6 +44,10 @@ public:
     [[nodiscard]] virtual bool has_keyboard() const = 0;
     virtual void set_keymap(const host::KeyBindings &bindings) = 0;
     virtual void set_padmap(const host::PadBindings &bindings) = 0;
+    // The motors of the player's controller (Host::rumble).
+    virtual void rumble(float low, float high, int ms) = 0;
+    // The colour of its light (Host::light).
+    virtual void light(int rgb) = 0;
     // The menu's and the dialogs' events, as Host's functions of the same names.
     [[nodiscard]] virtual std::vector<host::KeyEvent> take_key_events() = 0;
     [[nodiscard]] std::vector<host::MouseEvent> take_mouse_events() override = 0;
@@ -89,6 +93,8 @@ public:
     [[nodiscard]] bool has_keyboard() const override { return kKeyboard; }
     void set_keymap(const host::KeyBindings &bindings) override { host_.set_keymap(bindings); }
     void set_padmap(const host::PadBindings &bindings) override { host_.set_padmap(bindings); }
+    void rumble(float low, float high, int ms) override { host_.rumble(0, low, high, ms); }
+    void light(int rgb) override { host_.light(0, rgb); }
     [[nodiscard]] std::vector<host::KeyEvent> take_key_events() override { return host_.take_key_events(); }
     [[nodiscard]] std::vector<host::MouseEvent> take_mouse_events() override { return host_.take_mouse_events(); }
     void set_mouse_events(bool on) override { host_.set_mouse_events(on); }

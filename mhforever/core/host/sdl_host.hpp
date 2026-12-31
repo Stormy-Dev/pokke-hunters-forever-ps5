@@ -44,6 +44,8 @@ public:
     [[nodiscard]] GamepadState seat_input(int seat) const override;
     [[nodiscard]] GamepadState seat_controllers(int seat) const override;
     void set_seat_padmap(int seat, const PadBindings &bindings) override;
+    void rumble(int seat, float low, float high, int ms) override;
+    void light(int seat, int rgb) override;
     [[nodiscard]] std::vector<CapturedInput> take_seat_captured(int seat) override;
     void set_action_inputs(const std::vector<std::string> &names) override;
     [[nodiscard]] std::vector<int> take_action_inputs() override;

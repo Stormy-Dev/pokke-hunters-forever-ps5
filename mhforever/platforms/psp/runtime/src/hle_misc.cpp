@@ -164,7 +164,6 @@ struct MiscState {
     int dispatch_suspended = 0;
     int next_module = 0x2000;
     bool volatile_locked = false;
-    bool volatile_reserved = false;
 };
 MiscState &misc(Runtime &rt) { return rt.state<MiscState>(); }
 
@@ -216,16 +215,13 @@ void SetCompilerVersion(Runtime &, Context &ctx) { ret(ctx, 0); }
 
 void VolatileMemLock(Runtime &rt, Context &ctx) {
     MiscState &m = misc(rt);
-    if (!m.volatile_reserved) {
-        m.volatile_reserved = k(rt).sysmem().reserve(1, "volatile", 0x08400000u, 0x00400000u).has_value();
-    }
     if (m.volatile_locked) {
         ret(ctx, 0x802B0200u); // SCE_KERNEL_ERROR_POWER_VMEM_IN_USE
         return;
     }
     m.volatile_locked = true;
-    if (arg(ctx, 1) != 0) rt.memory().store32(arg(ctx, 1), 0x08400000u);
-    if (arg(ctx, 2) != 0) rt.memory().store32(arg(ctx, 2), 0x00400000u);
+    if (arg(ctx, 1) != 0) rt.memory().store32(arg(ctx, 1), Kernel::kVolatileStart);
+    if (arg(ctx, 2) != 0) rt.memory().store32(arg(ctx, 2), Kernel::kVolatileSize);
     ret(ctx, 0);
 }
 

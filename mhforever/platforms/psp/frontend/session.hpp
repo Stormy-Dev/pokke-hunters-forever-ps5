@@ -140,6 +140,8 @@ struct Session {
     // The Online tab (docs/14-rooms-and-friends.md section 3.4): the private room, read from the runtime when the menu
     // opens. `last_room` brings a code back when the player returns to private halls.
     bool online{}, room_known{};
+    bool pauses = true; // the menu holds the game's thread (session.cpp, pause_behind_menu); a test that polls by hand turns it off
+    bool net_up{}; // online, and the game's ad hoc network was up when the menu opened: it is not paused
     // A frontend without a launcher (the PS5): the Online tab is there offline too, and its server list starts with
     // "Off"; the choice is written to controls_file (server=) for the next start (Frontend::set_online_choice).
     bool online_choice{};
@@ -244,7 +246,8 @@ struct Session {
     std::optional<overlay::SongSpot> song_spot; // where the player wants them (std::nullopt: the songs are off)
     bool songs_offered{}; // offer_songs: the in-game menu turns them on and off
     bool songs_on{true};  // and they are on
-    std::vector<Frontend::GameOption> game_options; // add_game_option: the game's options
+    std::vector<Frontend::GameOption> game_options; // add_game_option: the game's options, and the mods' (add_mod_options)
+    bool mod_options_added = false;
     std::vector<Frontend::GraphicsPreset> graphics_presets; // offer_graphics_presets (empty: not offered)
     int chosen_scale{4}; // with them: the resolution the player chose. render_scale is the one drawn at (split screen, little memory)
     std::function<bool()> mouse_look;               // set_mouse_look

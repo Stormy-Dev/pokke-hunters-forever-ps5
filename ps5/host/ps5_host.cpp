@@ -38,6 +38,8 @@ std::int32_t ps5_pad_initial_user(void);
 std::int32_t ps5_pad_open_user(std::int32_t user);
 int ps5_pad_read_handle(std::int32_t handle, ps5_pad_state *out);
 void ps5_pad_close_handle(std::int32_t handle);
+std::int32_t ps5_pad_rumble_handle(std::int32_t handle, std::uint8_t large, std::uint8_t small);
+std::int32_t ps5_pad_light_handle(std::int32_t handle, std::int32_t rgb);
 std::int32_t ps5_audio_open(std::uint32_t frames, std::int32_t *detail);
 std::int32_t ps5_audio_output(std::int32_t port, const std::int16_t *frames);
 std::int32_t ps5_audio_close(std::int32_t port);
@@ -81,6 +83,19 @@ public:
         return 1;
     }
     void close(std::int32_t handle) override { ps5_pad_close_handle(handle); }
+    void motors(std::int32_t handle, std::uint8_t heavy, std::uint8_t light) override {
+        const std::int32_t r = ps5_pad_rumble_handle(handle, heavy, light);
+        if (r != 0 && !motors_refused_) std::fprintf(stderr, "[ps5host] vibration refused: 0x%08x\n", static_cast<unsigned>(r));
+        motors_refused_ = r != 0;
+    }
+    void light(std::int32_t handle, int rgb) override {
+        const std::int32_t r = ps5_pad_light_handle(handle, rgb);
+        if (r != 0 && !light_refused_) std::fprintf(stderr, "[ps5host] light refused: 0x%08x\n", static_cast<unsigned>(r));
+        light_refused_ = r != 0;
+    }
+
+private:
+    bool motors_refused_ = false, light_refused_ = false; // logged once
 };
 
 class Ps5Host final : public host::Host {
@@ -273,6 +288,7 @@ public:
     void set_seat(int seat, std::uint64_t id) override {
         if (seat < 0 || seat >= host::kMaxSeats) return;
         std::lock_guard lock(mutex_);
+        if (pads_ && seats_[seat] != id) pads_->light(seats_[seat], -1); // who leaves the seat takes their own light along
         seats_[seat] = id;
     }
     [[nodiscard]] host::GamepadState seat_input(int seat) const override {
@@ -288,6 +304,26 @@ public:
         if (seat < 0 || seat >= host::kMaxSeats) return;
         std::lock_guard lock(mutex_);
         bindings_[seat] = bindings;
+    }
+
+    void rumble(int seat, float low, float high, int ms) override {
+        if (seat < 0 || seat >= host::kMaxSeats) return;
+        std::lock_guard lock(mutex_);
+        if (!pads_) return;
+        bool any = false;
+        for (std::uint64_t id : seats_) any |= id != 0;
+        const std::uint64_t id = any ? seats_[seat] : seat == 0 ? pads_->initial_id() : 0;
+        if (id != 0) pads_->rumble(id, low, high, ms, std::chrono::steady_clock::now());
+    }
+
+    void light(int seat, int rgb) override {
+        if (seat < 0 || seat >= host::kMaxSeats) return;
+        std::lock_guard lock(mutex_);
+        if (!pads_) return;
+        bool any = false;
+        for (std::uint64_t id : seats_) any |= id != 0;
+        const std::uint64_t id = any ? seats_[seat] : seat == 0 ? pads_->initial_id() : 0;
+        if (id != 0) pads_->light(id, rgb);
     }
 
     [[nodiscard]] WindowRect window_rect() const override {

@@ -51,6 +51,8 @@ public:
     std::vector<std::int16_t> audio;   // everything queued, interleaved stereo
     std::string clipboard;
     int fullscreen_toggles = 0;
+    std::vector<std::pair<int, int>> rumbles; // (seat, ms) of each rumble()
+    std::vector<std::pair<int, int>> lights;  // (seat, rgb) of each light()
     bool mouse_events_on() const { return mouse_events_; }
     bool capturing() const { return capture_; }
     bool text_input = false, relative_mouse = false;
@@ -62,6 +64,8 @@ public:
     void set_keymap(const host::KeyBindings &) override {}
     void set_padmap(const host::PadBindings &bindings) override { set_seat_padmap(0, bindings); }
     bool poll() override { return true; }
+    void rumble(int seat, float, float, int ms) override { rumbles.emplace_back(seat, ms); }
+    void light(int seat, int rgb) override { lights.emplace_back(seat, rgb); }
     void present(const std::uint32_t *, int, int, int) override {}
     [[nodiscard]] host::GamepadState input() const override {
         host::GamepadState s = keys_;
