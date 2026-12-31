@@ -557,7 +557,7 @@ public:
         if (live == nullptr) own_live_.texture_filter = texture_filter;
         shadow_ = std::make_unique<shadow::Planner>(*live_);
         replacer_ = std::make_unique<textures::Replacer>(live_->texture_pack_folder, live_->texture_pack_game,
-                                                         live_->builtin_textures_folder, live_->other_texture_pack_folder);
+                                                         live_->builtin_textures_folder, live_->other_texture_packs);
         pack_budget_ = replacer_->budget();
 #if defined(MHF_GLES)
         // The images are kept as ASTC (a quarter of the size) where the graphics card reads it, or the system closes the game.
@@ -1602,8 +1602,8 @@ GLuint GlBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
     tex_hd_text_ = false;
     seen_v_ = nullptr;
     replacer_->open_when_made();
-    // The player chose the other pack, as below.
-    if (replacer_->use_other(live_->other_texture_pack.load(std::memory_order_relaxed)) && pack_on_) {
+    // The player chose another pack, as below.
+    if (replacer_->use(live_->texture_pack_used.load(std::memory_order_relaxed)) && pack_on_) {
         drop_textures();
         replacer_->loader()->clear();
     }

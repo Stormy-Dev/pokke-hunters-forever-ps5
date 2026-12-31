@@ -23,8 +23,8 @@ namespace mhf::psp::textures {
 
 // The name the built-in textures' images go by among the pack images (a pack may use the same file names).
 inline constexpr const char *kBuiltinImage = "builtin:";
-// And those of the player's other pack.
-inline constexpr const char *kOtherImage = "other:";
+// And those of the player's packs after the first: "other1:", "other2:" and so on.
+inline constexpr const char *kOtherImage = "other";
 
 // The facts of the current texture a pack's key is made of (`max_seen_v`: the lowest row drawn in through mode).
 TextureFacts texture_facts(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, std::uint16_t max_seen_v);
@@ -45,17 +45,18 @@ public:
     // built-in textures in `builtin_folder` (empty: none), and starts the loader when there is either. Logs what it found.
     // MHF_TEXTURE_LOG=1 logs every texture's key, MHF_TEXTURE_PACK_MEMORY=<MB> sets budget(), MHF_TEXTURE_DUMP=<folder>
     // writes the game's textures there.
-    // `other_folder`: a second pack to choose from (empty: none).
-    Replacer(const std::string &pack_folder, const std::string &game_id, const std::string &builtin_folder, const std::string &other_folder = {});
+    // `other_folders`: more packs to choose from.
+    Replacer(const std::string &pack_folder, const std::string &game_id, const std::string &builtin_folder, const std::vector<std::string> &other_folders = {});
 
-    // The player's pack that is used: the first, or the other one after use_other(true).
-    // The first may still be made while the game runs (texture_making.hpp): opened once it is there.
+    // The player's pack that is used: the first, or another after use().
+    // Each may still be made while the game runs (texture_making.hpp): opened once it is there.
     void open_when_made();
-    [[nodiscard]] const Pack *pack() const noexcept { return other_used_ ? other_.get() : pack_.get(); }
+    [[nodiscard]] const Pack *pack() const noexcept { return packs_[used_].pack.get(); }
     // Whether the pack changed: then the renderer drops what it made of the old one. A pack that is not there is not chosen.
-    bool use_other(bool other) noexcept {
-        if (other == other_used_ || (other ? other_ : pack_) == nullptr) return false;
-        other_used_ = other;
+    bool use(int pack) noexcept {
+        const auto n = static_cast<std::size_t>(pack);
+        if (n == used_ || n >= packs_.size() || packs_[n].pack == nullptr) return false;
+        used_ = n;
         return true;
     }
     [[nodiscard]] const Pack *builtin() const noexcept { return builtin_.get(); }
@@ -78,10 +79,14 @@ public:
     void log_counters(std::uint64_t frame, std::uint64_t uploaded, std::size_t on_gpu, std::uint64_t reused, std::size_t bytes);
 
 private:
-    std::unique_ptr<Pack> pack_;    // the player's texture pack, when one was given and could be opened
-    std::unique_ptr<Pack> other_;   // the second one
-    std::string made_later_, game_id_; // the first one's file while it is not there yet; else empty
-    bool other_used_ = false;
+    struct Place {
+        std::unique_ptr<Pack> pack; // when one was given and could be opened
+        std::string made_later;     // its file while it is not there yet; else empty
+    };
+    [[nodiscard]] const Pack *first_there() const noexcept;
+    std::vector<Place> packs_; // the player's texture packs, at least one place
+    std::size_t used_ = 0;
+    std::string game_id_;
     std::unique_ptr<Pack> builtin_; // the textures MHForever ships
     std::unique_ptr<Loader> loader_;
     std::size_t budget_ = std::size_t(1024) << 20;

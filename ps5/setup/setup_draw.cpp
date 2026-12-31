@@ -295,8 +295,14 @@ struct SetupRenderer::Impl {
 
     void options(const SetupView &v, float top, float left, float right, float limit) {
         const bool detailed = std::any_of(v.options.begin(), v.options.end(), [](const auto &o) { return !o.detail.empty(); });
-        const float height = detailed ? 104.0f : 80.0f, gap = 16.0f;
-        const int count = static_cast<int>(v.options.size()), fit = std::max(1, static_cast<int>((limit - top + gap) / (height + gap)));
+        const int count = static_cast<int>(v.options.size());
+        float height = detailed ? 104.0f : 80.0f, gap = 16.0f, up = 0.0f;
+        // A few too many: flatter, when all of them are to be seen then.
+        if (const float all = static_cast<float>(count), flat = (limit - top - (all - 1) * 10) / all; detailed && all * (height + gap) - gap > limit - top && flat >= 80) {
+            up = (height - flat) / 4.5f;
+            height = flat, gap = 10;
+        }
+        const int fit = std::max(1, static_cast<int>((limit - top + gap + 0.5f) / (height + gap)));
         const int visible = std::min(count, fit), first = std::clamp(v.selected - visible / 2, 0, count - visible);
         const float w = right - left - (visible < count ? 44.0f : 0.0f);
         for (int i = 0; i < visible; ++i) {
@@ -322,8 +328,8 @@ struct SetupRenderer::Impl {
                 block(left + 33, middle - 18, 36, 36, 5, kCream);
                 if (o.box == SetupView::Option::Box::ticked) line(left + 40, middle + 1, left + 48, middle + 9, 7, kRed), line(left + 48, middle + 9, left + 62, middle - 9, 7, kRed);
             }
-            fitted(left + in, o.detail.empty() ? middle + 14 : middle - 4, o.title, 38, 28, w - in - 36, on ? kCream : kInk, Face::bold, false);
-            if (!o.detail.empty()) fitted(left + in, middle + 36, o.detail, 30, 24, w - in - 36, on ? kCream : kDimInk, Face::semibold, false);
+            fitted(left + in, o.detail.empty() ? middle + 14 : middle - 4 - up / 2, o.title, 38, 28, w - in - 36, on ? kCream : kInk, Face::bold, false);
+            if (!o.detail.empty()) fitted(left + in, middle + 36 - up, o.detail, 30, 24, w - in - 36, on ? kCream : kDimInk, Face::semibold, false);
         }
         if (visible < count) { // there are more: where this part of the list is
             const float all = static_cast<float>(visible) * (height + gap) - gap, part = all * static_cast<float>(visible) / static_cast<float>(count);

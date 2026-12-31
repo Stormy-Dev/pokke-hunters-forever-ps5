@@ -49,8 +49,8 @@ std::vector<SetupPage> setup_pages() {
         {"textures-many", [](SetupModel &m, const Pass &) {
              m.ask({Question::textures, {"MHFU HD Project", "Kaneda HD Text", "Textures_ULUS10391_final_version_2_really_final_with_all_the_monsters_and_maps", "UI only", "Village", "Test"}, 0, 3});
          }},
-        {"textures-sharp", [](SetupModel &m, const Pass &) { m.ask({Question::textures, {}, 420'000'000, 0, true, 10, "/data/mhforever/textures"}); }},
-        {"textures-sharp-and-pack", [](SetupModel &m, const Pass &) { m.ask({Question::textures, {"MHFU HD Project"}, 420'000'000, 1, true, 10, "/data/mhforever/textures"}); }},
+        {"textures-sharp", [](SetupModel &m, const Pass &) { m.ask({Question::textures, {}, 0, 0, false, 0, "/data/mhforever/textures", {{mhf::ps5::SharpStrength::detailed, 6, 1'400'000'000, false}, {mhf::ps5::SharpStrength::soft, 2, 460'000'000, false}}}); }},
+        {"textures-sharp-and-pack", [](SetupModel &m, const Pass &) { m.ask({Question::textures, {"MHFU HD Project"}, 0, 1, false, 0, "/data/mhforever/textures", {{mhf::ps5::SharpStrength::detailed, 6, 1'400'000'000, false}, {mhf::ps5::SharpStrength::soft, 2, 460'000'000, true}}}); }},
         {"textures-make-when", [](SetupModel &m, const Pass &) { m.ask({Question::make, {}, 0, 0, true, 10}); }},
         {"textures-make-too", [](SetupModel &m, const Pass &) { m.ask({Question::make, {}, 0, 0, false, 10}); }},
         {"sharpening", [](SetupModel &m, const Pass &pass) { sharpen_until(m, pass, 34); }, true},

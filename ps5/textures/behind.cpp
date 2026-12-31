@@ -12,15 +12,15 @@ using State = psp::textures::Making::State;
 using Clock = std::chrono::steady_clock;
 
 namespace {
-constexpr int kMinutes = 20;
 } // namespace
 
-SharpBehind::SharpBehind(SharpTextures &sharp, const ReadyGame &game, std::function<void(SharpWish)> wish, std::function<void(const std::string &)> log)
+SharpBehind::SharpBehind(SharpTextures &sharp, const ReadyGame &game, SharpStrength strength, std::function<void(SharpWish)> wish, std::function<void(const std::string &)> log)
     : sharp_(sharp), game_(game), wish_(std::move(wish)), log_(std::move(log)) {
-    making_.state = game.sharp_made ? State::done : State::not_made;
-    making_.minutes_behind = kMinutes;
+    const ReadyGame::Sharp &one = game.sharp[static_cast<std::size_t>(strength)];
+    making_.state = one.made ? State::done : State::not_made;
+    making_.minutes_behind = strength == SharpStrength::soft ? 20 : 40;
     making_.minutes_before = sharp.minutes();
-    making_.use_when_done = game.sharp_use;
+    making_.use_when_done = one.use;
     making_.start = [this] {
         making_.use_when_done = true; // asked for by someone who wants to see them
         wish_(SharpWish::behind);

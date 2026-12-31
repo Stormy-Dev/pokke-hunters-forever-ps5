@@ -4,6 +4,7 @@
 // offers it, and they are the first of its two texture packs (LiveSettings::texture_pack_folder), there once they are done.
 // One for all players of a split screen. The menu and the renderers read it, the program's own thread writes to it.
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -22,10 +23,14 @@ struct Making {
     std::function<void()> start, at_next_start, stop;
 };
 
-// nullptr: nothing to make. Set before the game starts; it outlives the game.
-inline Making *&making() {
-    static Making *the_one = nullptr;
-    return the_one;
+// The most packs there are to choose from (LiveSettings::texture_pack_folder and the others).
+inline constexpr std::size_t kMostPacks = 8;
+
+// By the pack's place among them. nullptr: nothing to make. Set before the game starts; it outlives the game. Whoever sets several sees to
+// it that only one is made at a time: the menu starts none while another is being made.
+inline Making *&making(std::size_t pack = 0) {
+    static std::array<Making *, kMostPacks> all{};
+    return all[pack];
 }
 
 } // namespace mhf::psp::textures

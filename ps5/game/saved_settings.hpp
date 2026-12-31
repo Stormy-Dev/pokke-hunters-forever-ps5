@@ -16,6 +16,13 @@ namespace mhf::ps5 {
 
 // Which of two texture packs the menu was left at ("option.texturePackUsed", session.cpp): its name, empty when it was not chosen.
 [[nodiscard]] std::string saved_texture_pack(std::istream &in);
+// The arguments for the texture packs the game's menu offers, in this order. `there`: its file is; else it can be made. `used`: the name of
+// the one the menu was left at, empty for none; `started`: the file chosen before the game, empty for the original textures.
+struct PackChoice {
+    std::string name, file;
+    bool there{};
+};
+[[nodiscard]] std::vector<std::string> texture_pack_args(const std::vector<PackChoice> &packs, const std::string &used, const std::string &started);
 // The saved file without the menu's say in the texture packs: the player has just chosen anew, before the game.
 [[nodiscard]] std::string without_texture_choice(std::istream &in);
 

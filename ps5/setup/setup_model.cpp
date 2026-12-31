@@ -240,7 +240,7 @@ int SetupModel::option_count() const {
     case SetupQuestion::Kind::make:
     case SetupQuestion::Kind::icon:
     case SetupQuestion::Kind::anew: return 2;
-    case SetupQuestion::Kind::textures: return static_cast<int>(question_.names.size()) + (question_.sharp ? 2 : 1);
+    case SetupQuestion::Kind::textures: return static_cast<int>(question_.names.size() + question_.offers.size()) + 1;
     }
     return 0;
 }
@@ -355,11 +355,15 @@ void SetupModel::show_question(SetupView &v) const {
         break;
     case SetupQuestion::Kind::textures:
         v.icon = Icon::textures;
-        if (question_.sharp) {
+        if (!question_.offers.empty()) {
             v.title = say(textures_look);
             v.lines = {{Style::body, say(textures_look_body)}};
             for (const std::string &name : question_.names) v.options.push_back({name, say(textures_pack_detail)});
-            v.options.push_back({say(textures_sharp), setup_text(textures_sharp_detail, language_, std::to_string(question_.minutes), setup_size(question_.bytes, language_))});
+            for (const SharpOffer &o : question_.offers) {
+                const bool detailed = o.strength == SharpStrength::detailed;
+                const std::string how = o.made ? say(textures_made) : setup_text(textures_takes, language_, std::to_string(o.minutes), setup_size(o.bytes, language_));
+                v.options.push_back({say(detailed ? textures_detailed : textures_soft), how + (detailed ? ". BHI RealPLKSR + PBRify V3" : ". PBRify V3")});
+            }
             v.options.push_back({say(textures_original), say(textures_none_detail)});
             if (question_.names.empty()) v.lines.push_back({Style::dim, setup_text(textures_own, language_, question_.folder)});
             v.note = say(choose_disc_later);

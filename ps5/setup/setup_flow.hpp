@@ -11,6 +11,7 @@
 #include "places.hpp"
 #include "search.hpp"
 
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <functional>
@@ -74,7 +75,7 @@ struct SetupOptions {
     std::function<bool(const std::filesystem::path &, const std::string &)> pack_has_icon;
     // Brings the icon the player wants to the home screen's tile, at the end of run(). True: the original one is on its way, and the screen says so. May be empty.
     std::function<bool(const struct ReadyGame &)> tile;
-    SharpTextures *sharp = nullptr; // may be missing: then they are not offered
+    std::array<SharpTextures *, 2> sharp{}; // by SharpStrength; one that is missing is not offered
     // The disc's part, for tests without one.
     std::function<SetupError(const std::filesystem::path &, psp::setup::PreparedDisc &, const psp::setup::Control &)> prepare = psp::setup::prepare_disc;
 };
@@ -85,11 +86,14 @@ struct ReadyGame {
     bool original_icon{};           // the player wants the game's original icon on the tile, not the app's own; it comes from `textures`
     std::filesystem::path textures; // a folder or a ZIP file; empty: without a pack
     // Both kinds, when both are there, for the game's menu to choose from: the disc's own sharpened ones and a pack of the player's.
-    // `sharp` is empty only where they cannot be made; `sharp_made`: its file is there.
-    std::filesystem::path sharp, pack;
-    bool sharp_use{true}; // made while it plays (`sharp_behind`): used at once when they are done; false: only there to choose
-    bool sharp_made{};
-    bool sharp_behind{};            // it is being made while the game plays, and was not finished the last time
+    struct Sharp {
+        std::filesystem::path file; // empty only where they cannot be made
+        bool made{};                // the file is there
+        bool behind{};              // it is being made while the game plays, and was not finished the last time
+        bool use{true};             // then: used at once when they are done; false: only there to choose
+    };
+    std::array<Sharp, 2> sharp; // by SharpStrength
+    std::filesystem::path pack;
     bool textures_asked{};          // the player chose `textures` just now: it counts more than what the menu was left at
     bool textures_gone{};           // the chosen pack is not there now (its drive is not connected)
     psp::setup::SetupErrorCode textures_problem = psp::setup::SetupErrorCode::none; // why the player's pack is not used
@@ -101,7 +105,9 @@ struct ReadyGame {
 // What the game's menu decided about sharpening the disc's textures, for the next start: made before the game, made while it plays (gone on
 // with at every start until it is done), or neither. `pack`: the player's own, which then needs no question.
 enum class SharpWish { none, before, behind };
-bool remember_sharp_wish(const std::filesystem::path &data, const std::string &disc, const std::filesystem::path &pack, SharpWish wish);
+bool remember_sharp_wish(const std::filesystem::path &data, const std::string &disc, const std::filesystem::path &pack, SharpStrength strength, SharpWish wish);
+// Up to version 1.1.2 there was one strength without a name. What it made is the soft one, and stays what the player has.
+[[nodiscard]] SharpStrength unnamed_strength(const std::filesystem::path &folder);
 
 class SetupFlow {
 public:
@@ -133,7 +139,10 @@ private:
     // Why a pack for this disc cannot be used, when none can be.
     [[nodiscard]] psp::setup::SetupErrorCode pack_problem(const psp::setup::Findings &found, const std::string &disc) const;
     [[nodiscard]] bool offers_sharp(const std::vector<psp::setup::PackHit> &packs, const std::string &disc) const; // new to this player, who has no pack
-    [[nodiscard]] bool wants_sharp(const std::string &disc) const; // chosen, and not made yet
+    [[nodiscard]] std::optional<SharpStrength> chosen_sharp(const std::string &disc) const; // what the player starts with, made or not
+    [[nodiscard]] std::optional<SharpStrength> wants_sharp(const std::string &disc) const;  // the same, when it is not made yet
+    [[nodiscard]] SharpTextures *sharp(SharpStrength strength) const { return options_.sharp[static_cast<std::size_t>(strength)]; }
+    [[nodiscard]] bool sharp_made(SharpStrength strength, const std::string &disc) const;
     void both_packs(const std::string &disc, const psp::setup::Findings &found, ReadyGame &game) const;
     [[nodiscard]] Outcome sharpen(SetupModel &model, const Chosen &chosen);
     void take_pack(const std::string &disc, const psp::setup::Findings &found, ReadyGame &game);
@@ -142,7 +151,7 @@ private:
     // Only with a texture pack that has the original icon: at the first setup, with a pack just chosen, and when asked to choose again.
     // Never asked: the app's own ("icon" in setup.txt: "original" or "own").
     [[nodiscard]] Outcome choose_icon(SetupModel &model, const psp::setup::Findings &found, bool choose, const std::string &disc);
-    void make_behind(const std::string &disc, const std::vector<psp::setup::PackHit> &packs);
+    void make_behind(const std::string &disc, SharpStrength strength, const std::vector<psp::setup::PackHit> &packs);
     [[nodiscard]] Outcome copy_from_usb(SetupModel &model, Chosen &chosen);
     [[nodiscard]] Outcome set_up(SetupModel &model, SetupArtBox &art, const Chosen &chosen);
     [[nodiscard]] Outcome tell(SetupModel &model, const SetupError &error, const std::filesystem::path &file);

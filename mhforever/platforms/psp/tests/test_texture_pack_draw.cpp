@@ -267,7 +267,7 @@ int exercise(const MakeBackend &make_backend, const fs::path &scratch) {
     LiveSettings live;
     live.texture_pack_folder = textures::utf8(scratch / "pack");
     live.builtin_textures_folder = textures::utf8(scratch / "builtin");
-    live.other_texture_pack_folder = textures::utf8(scratch / "second");
+    live.other_texture_packs = {"", textures::utf8(scratch / "second")}; // the one between is not there
     auto backend = make_backend(memory, live);
     MHF_CHECK(backend != nullptr);
     if (!backend) return mhf::test::finish(kSuite);
@@ -323,12 +323,15 @@ int exercise(const MakeBackend &make_backend, const fs::path &scratch) {
     live.texture_pack = true;
     MHF_CHECK(until([&] { return scene.vram(132, 132) == kGreen; }));
     // The other pack, the game's own while both are off, and the first again.
-    live.other_texture_pack = true;
+    live.texture_pack_used = 1;
+    flip();
+    MHF_CHECK(scene.vram(132, 132) == kGreen);
+    live.texture_pack_used = 2;
     MHF_CHECK(until([&] { return scene.vram(132, 132) == kBlue && scene.vram(316, 116) == kYellow; }));
     live.texture_pack = false;
     flip();
     MHF_CHECK(scene.vram(132, 132) == kRed);
-    live.other_texture_pack = false;
+    live.texture_pack_used = 0;
     live.texture_pack = true;
     MHF_CHECK(until([&] { return scene.vram(132, 132) == kGreen; }));
     // A first pack that is made while the game runs: the second is drawn until then.
@@ -343,6 +346,16 @@ int exercise(const MakeBackend &make_backend, const fs::path &scratch) {
         replacer.open_when_made();
         MHF_CHECK(replacer.pack() != nullptr && replacer.pack()->size() > 0);
         textures::making() = nullptr;
+        // The same for one after it, which is chosen once it is there.
+        making.state = textures::Making::State::running;
+        textures::making(1) = &making;
+        textures::Replacer two(textures::utf8(scratch / "pack"), live.texture_pack_game, {}, {textures::utf8(scratch / "second")});
+        const textures::Pack *first = two.pack();
+        MHF_CHECK(first != nullptr && !two.use(1) && two.pack() == first);
+        making.state = textures::Making::State::done;
+        two.open_when_made();
+        MHF_CHECK(two.use(1) && !two.use(1) && two.pack() != nullptr && two.pack() != first);
+        textures::making(1) = nullptr;
     }
     // With mip levels made here: the same colour at its size and a quarter of it.
     live.texture_pack_mipmaps = true;

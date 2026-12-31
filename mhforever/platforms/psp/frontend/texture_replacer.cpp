@@ -46,7 +46,7 @@ TextureFacts texture_facts(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, 
     return f;
 }
 
-Replacer::Replacer(const std::string &pack_folder, const std::string &game_id, const std::string &builtin_folder, const std::string &other_folder) {
+Replacer::Replacer(const std::string &pack_folder, const std::string &game_id, const std::string &builtin_folder, const std::vector<std::string> &other_folders) {
     log_ = std::getenv("MHF_TEXTURE_LOG") != nullptr || std::getenv("MHF_TEXTURE_DEBUG") != nullptr; // the latter: PR #39's name
 #if defined(MHF_GLES)
     budget_ = std::size_t(384) << 20; // a phone's graphics card has no memory of its own
@@ -61,9 +61,14 @@ Replacer::Replacer(const std::string &pack_folder, const std::string &game_id, c
         std::error_code ec;
         std::filesystem::create_directories(dump_folder_, ec);
     }
-    if (const Making *m = making(); m != nullptr && m->state != Making::State::done) made_later_ = folder, game_id_ = game_id;
-    else pack_ = open_pack(folder, game_id);
-    other_ = open_pack(other_folder, game_id);
+    game_id_ = game_id;
+    packs_.resize(std::min(kMostPacks, 1 + other_folders.size()));
+    bool later = false;
+    for (std::size_t n = 0; n < packs_.size(); ++n) {
+        const std::string &from = n == 0 ? folder : other_folders[n - 1];
+        if (const Making *m = making(n); m != nullptr && m->state != Making::State::done) packs_[n].made_later = from, later = later || !from.empty();
+        else packs_[n].pack = open_pack(from, game_id);
+    }
     if (!builtin_folder.empty()) {
         std::error_code ec;
         const std::filesystem::path builtin = from_utf8(builtin_folder);
@@ -71,13 +76,13 @@ Replacer::Replacer(const std::string &pack_folder, const std::string &game_id, c
         if (std::filesystem::exists(builtin / "textures.ini", ec)) builtin_ = Pack::open(builtin, {}, error);
         if (builtin_) std::fprintf(stderr, "[textures] built-in textures: %zu from %s\n", builtin_->size(), utf8(builtin).c_str());
     }
-    if (pack_ || other_ || builtin_ || !made_later_.empty()) {
+    if (first_there() != nullptr || builtin_ || later) {
         const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
         loader_ = std::make_unique<Loader>(std::clamp(cores / 3u, 1u, 3u), std::min(std::size_t(512) << 20, budget_ / 2u));
     }
     // Dumps take their keys from the pack's options when there is a pack (so edited images fit in it), else from a
     // new pack's: the quick hash, as PPSSPP writes them.
-    if (!dump_folder_.empty() && !pack_ && !other_) {
+    if (!dump_folder_.empty() && first_there() == nullptr) {
         std::error_code ec;
         const std::filesystem::path ini = dump_folder_ / "textures.ini";
         if (!std::filesystem::exists(ini, ec)) {
@@ -90,9 +95,19 @@ Replacer::Replacer(const std::string &pack_folder, const std::string &game_id, c
 }
 
 void Replacer::open_when_made() {
-    if (made_later_.empty() || making()->state.load(std::memory_order_acquire) != Making::State::done) return;
-    pack_ = open_pack(made_later_, game_id_);
-    made_later_.clear();
+    for (std::size_t n = 0; n < packs_.size(); ++n) {
+        Place &p = packs_[n];
+        if (p.made_later.empty() || making(n)->state.load(std::memory_order_acquire) != Making::State::done) continue;
+        p.pack = open_pack(p.made_later, game_id_);
+        p.made_later.clear();
+    }
+}
+
+const Pack *Replacer::first_there() const noexcept {
+    for (const Place &p : packs_) {
+        if (p.pack) return p.pack.get();
+    }
+    return nullptr;
 }
 
 void Replacer::look_up(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, std::uint16_t max_seen_v, bool pack_on, Replacement &out) {
@@ -141,13 +156,13 @@ void Replacer::look_up(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, std:
     // A [hashranges] image covers only part of the texture: coordinates reach past it in the same proportion.
     out.uv_scale[0] = static_cast<float>(info.width) / static_cast<float>(std::max(1u, covered_w));
     out.uv_scale[1] = static_cast<float>(info.height) / static_cast<float>(std::max(1u, covered_h));
-    out.image = std::string(from == builtin_.get() ? kBuiltinImage : from == other_.get() ? kOtherImage : "") + m.entry->image_id();
+    out.image = std::string(from == builtin_.get() ? kBuiltinImage : used_ != 0 ? kOtherImage + std::to_string(used_) + ":" : "") + m.entry->image_id();
     for (const auto &[level, name] : m.entry->levels) out.files.push_back(from->path_of(name));
 }
 
 void Replacer::dump(const gpu::Ge &ge, const gpu::Ge::TextureInfo &info, const std::uint32_t *pixels) {
     if (dump_folder_.empty()) return;
-    const Pack *keys = pack_ ? pack_.get() : other_ ? other_.get() : dump_keys_.get();
+    const Pack *there = first_there(), *keys = there != nullptr ? there : dump_keys_.get();
     if (keys == nullptr) return;
     Key key;
     std::uint32_t covered_w = 0, covered_h = 0;

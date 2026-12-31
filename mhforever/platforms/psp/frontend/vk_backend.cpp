@@ -516,7 +516,7 @@ public:
         if (live == nullptr) own_live_.texture_filter.store(filter);
         replay_.world_scale = live_->world_scale;
         replacer_ = std::make_unique<textures::Replacer>(live_->texture_pack_folder, live_->texture_pack_game,
-                                                         live_->builtin_textures_folder, live_->other_texture_pack_folder);
+                                                         live_->builtin_textures_folder, live_->other_texture_packs);
         pack_budget_ = replacer_->budget();
         hd_text_ = std::make_unique<HdText>(memory_, live_->builtin_textures_folder, replacer_->log());
         shadow_ = std::make_unique<shadow::Planner>(*live_);
@@ -2514,8 +2514,8 @@ VkImageView VulkanBackend::texture_for(const gpu::Ge &ge, float uv_xform[4]) {
     tex_fire_ = fire::Kind::None;
     seen_v_ = nullptr;
     replacer_->open_when_made();
-    // The player chose the other pack, as below.
-    if (replacer_->use_other(live_->other_texture_pack.load(std::memory_order_relaxed)) && pack_on_) {
+    // The player chose another pack, as below.
+    if (replacer_->use(live_->texture_pack_used.load(std::memory_order_relaxed)) && pack_on_) {
         drop_textures();
         replacer_->loader()->clear();
     }

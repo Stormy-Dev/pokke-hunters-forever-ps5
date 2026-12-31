@@ -3,7 +3,7 @@
 // usage: mhfu --iso <image.iso> --exe <decrypted executable> [--trace] [--memstick <dir>]
 //             [--window] [--auto-dialogs] [--dump-frames <dir> [--dump-every N] [--dump-from S]] [--seconds S] [--quiet-overlays]
 //             [--input "<seconds>:<button>,..."] [--name <text>] [--software] [--renderer gl|vulkan] [--scale N] [--fullscreen]
-//             [--texture-filter auto|linear|nearest] [--smaa] [--texture-pack <folder or ZIP file> [--texture-pack-off | --texture-pack-on] [--other-texture-pack <folder or ZIP file> --texture-pack-names <first> <second> [--use-other-texture-pack]] [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 30..180] [--fps-counter] [--logic-fps 30|60|120] [--hud-size 50-100] [--screen-display all|no-names|names-only|off] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--village-draw-distance 100-400]
+//             [--texture-filter auto|linear|nearest] [--smaa] [--texture-pack <folder or ZIP file> [--texture-pack-off | --texture-pack-on] [--other-texture-pack <folder or ZIP file>]... [--texture-pack-name <name>]... [--use-texture-pack <name>] [--pack-mipmaps] [--anisotropy 1|2|4|8|16]] [--fps 30..180] [--fps-counter] [--logic-fps 30|60|120] [--hud-size 50-100] [--screen-display all|no-names|names-only|off] [--widescreen] [--true-weapon-values] [--fast-supply-box] [--village-draw-distance 100-400]
 //             [--fast-transitions] [--smooth-music-changes] [--quest-return] [--key-quests] [--loadouts] [--weapon-tree | --weapon-tree-all]
 //             [--hall-chat] [--hall-change-equipment] [--hall-felyne-meal]
 //             [--damage-numbers] [--damage-only-mine] [--damage-style 0|1] [--damage-size N] [--damage-duration MS] [--damage-spread N]
@@ -3640,9 +3640,14 @@ struct GameSetup {
     std::string controls_file;         // --controls-file: where the in-game menu writes the bindings the player changes
     bool online_menu = false;          // --online-menu: no launcher; the in-game menu chooses the server (or Off), saved there too
     std::string texture_pack;          // --texture-pack: a texture pack's folder or ZIP file (MHF_TEXTURE_PACK too; the argument wins)
-    std::string other_texture_pack;    // --other-texture-pack: a second one, chosen in the menu, which calls the two --texture-pack-names <first> <second>
-    std::string texture_pack_names[2]{"First pack", "Second pack"};
-    bool other_texture_pack_used = false; // --use-other-texture-pack: the second is drawn at the start
+    std::vector<std::string> other_texture_packs; // --other-texture-pack, as often as there are: more of them, chosen in the menu
+    std::vector<std::string> texture_pack_names;  // --texture-pack-name, once for each in the same order, the first's too: what the menu calls them
+    std::string texture_pack_used;                // --use-texture-pack: the name of the one drawn at the start; else the first
+    int pack_used() const {
+        const auto at = std::find(texture_pack_names.begin(), texture_pack_names.end(), texture_pack_used);
+        const auto n = static_cast<std::size_t>(at - texture_pack_names.begin());
+        return at != texture_pack_names.end() && n <= other_texture_packs.size() ? static_cast<int>(n) : 0;
+    }
     bool texture_pack_on = true;       // --texture-pack-off: the pack is there but not drawn until the menu turns it on
     bool graphics_presets = false;     // --graphics-presets: the in-game menu's looks as a whole (graphics_presets.hpp)
     bool pack_mipmaps = false;         // --pack-mipmaps: mip levels made for the pack's images that ship none
@@ -3783,9 +3788,9 @@ GameSetup parse_args(int argc, char **argv) {
         else if (a == "--controls-file" && i + 1 < argc) s.controls_file = argv[++i];
         else if (a == "--online-menu") s.online_menu = true;
         else if (a == "--texture-pack" && i + 1 < argc) s.texture_pack = argv[++i];
-        else if (a == "--other-texture-pack" && i + 1 < argc) s.other_texture_pack = argv[++i];
-        else if (a == "--texture-pack-names" && i + 2 < argc) s.texture_pack_names[0] = argv[i + 1], s.texture_pack_names[1] = argv[i + 2], i += 2;
-        else if (a == "--use-other-texture-pack") s.other_texture_pack_used = true;
+        else if (a == "--other-texture-pack" && i + 1 < argc) s.other_texture_packs.emplace_back(argv[++i]);
+        else if (a == "--texture-pack-name" && i + 1 < argc) s.texture_pack_names.emplace_back(argv[++i]);
+        else if (a == "--use-texture-pack" && i + 1 < argc) s.texture_pack_used = argv[++i];
         else if (a == "--texture-pack-off") s.texture_pack_on = false;
         else if (a == "--texture-pack-on") s.texture_pack_on = true; // after the saved settings
         else if (a == "--graphics-presets") s.graphics_presets = true; // off by default
@@ -4170,7 +4175,7 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
         if (region::mh_gathering_hud_file && region::mh_gathering_items_file) {
             const std::filesystem::path &disc_image = setup.options.disc_image;
             std::unique_ptr<mhf::psp::textures::Pack> pack;
-            if (const std::string &used = setup.other_texture_pack_used ? setup.other_texture_pack : setup.texture_pack; !used.empty()) {
+            if (const std::string &used = setup.pack_used() > 0 ? setup.other_texture_packs[static_cast<std::size_t>(setup.pack_used() - 1)] : setup.texture_pack; !used.empty()) {
                 const auto game_id = disc_product_code(disc_image);
                 const auto folder = mhf::psp::textures::Pack::locate(used, game_id);
                 std::string error;
@@ -4368,8 +4373,8 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
         }
         if (!setup.texture_pack.empty()) {
             frontend.set_texture_pack(setup.texture_pack, disc_product_code(options.disc_image), setup.pack_mipmaps, setup.anisotropy);
-            if (!setup.other_texture_pack.empty() || mhf::psp::textures::making() != nullptr) // the menu names them
-                frontend.set_other_texture_pack(setup.other_texture_pack, setup.texture_pack_names[0], setup.texture_pack_names[1], setup.other_texture_pack_used);
+            if (!setup.other_texture_packs.empty() || mhf::psp::textures::making() != nullptr) // the menu names them
+                frontend.set_other_texture_packs(setup.other_texture_packs, setup.texture_pack_names, setup.pack_used());
         }
         frontend.set_texture_pack_on(setup.texture_pack_on);
         // Not with the game's logic at another rate, which has no in-between pictures: the frame rate is not the menu's then.

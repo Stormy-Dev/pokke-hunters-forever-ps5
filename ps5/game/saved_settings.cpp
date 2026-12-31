@@ -163,6 +163,22 @@ std::string saved_texture_pack(std::istream &in) {
     return used;
 }
 
+std::vector<std::string> texture_pack_args(const std::vector<PackChoice> &packs, const std::string &used, const std::string &started) {
+    if (packs.empty()) return {};
+    const auto find = [&](auto &&fits) {
+        const auto at = std::find_if(packs.begin(), packs.end(), [&](const PackChoice &p) { return p.there && fits(p); });
+        return at != packs.end() ? &*at : nullptr;
+    };
+    const PackChoice *one = find([&](const PackChoice &p) { return p.name == used; });
+    if (one == nullptr) one = find([&](const PackChoice &p) { return p.file == started; });
+    if (one == nullptr) one = find([](const PackChoice &) { return true; });
+    std::vector<std::string> args;
+    for (const PackChoice &p : packs) args.insert(args.end(), {&p == packs.data() ? "--texture-pack" : "--other-texture-pack", p.file, "--texture-pack-name", p.name});
+    if (one != nullptr) args.insert(args.end(), {"--use-texture-pack", one->name});
+    if (one == nullptr || (used.empty() && started.empty())) args.push_back("--texture-pack-off"); // the original textures
+    return args;
+}
+
 std::string without_texture_choice(std::istream &in) {
     std::string kept;
     for (std::string line; std::getline(in, line);) {

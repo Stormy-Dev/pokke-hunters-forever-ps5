@@ -18,7 +18,7 @@ namespace mhf::ps5 {
 class SharpBehind {
 public:
     // `wish`: keeps what the player decided for the next start. All three outlive this.
-    SharpBehind(SharpTextures &sharp, const ReadyGame &game, std::function<void(SharpWish)> wish, std::function<void(const std::string &)> log);
+    SharpBehind(SharpTextures &sharp, const ReadyGame &game, SharpStrength strength, std::function<void(SharpWish)> wish, std::function<void(const std::string &)> log);
     ~SharpBehind(); // stops, and waits until it has
     SharpBehind(const SharpBehind &) = delete;
     SharpBehind &operator=(const SharpBehind &) = delete;

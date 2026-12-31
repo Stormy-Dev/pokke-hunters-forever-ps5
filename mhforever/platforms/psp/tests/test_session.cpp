@@ -356,9 +356,8 @@ void check_graphics_presets() {
     MHF_CHECK(again() == "Custom");
 
     // Two packs: the switch is a choice, and which one it was is kept while they are off.
-    session.live.other_texture_pack_folder = "another";
-    session.live.texture_pack_names[0] = "AI sharpened";
-    session.live.texture_pack_names[1] = "Texture pack";
+    session.live.other_texture_packs = {"another"};
+    session.live.texture_pack_names = {"AI detailed", "Texture pack"};
     again();
     // They have a tab of their own.
     const auto on_packs = [&] { return session.menu.view().page() != nullptr && row().label == "HD textures"; };
@@ -368,12 +367,12 @@ void check_graphics_presets() {
     const auto packs = static_cast<std::size_t>(std::ranges::find(rows, std::string("HD textures"), &overlay::ControlsPage::Row::label) - rows.begin());
     MHF_CHECK(packs < rows.size() && rows[packs].options.size() == 3 && rows[packs].value == 0);
     pick(rt, io, session, packs, 2);
-    MHF_CHECK(session.live.texture_pack && session.live.other_texture_pack && saved("option.texturePack=true") && saved("option.texturePackUsed=Texture pack"));
+    MHF_CHECK(session.live.texture_pack && session.live.texture_pack_used == 1 && saved("option.texturePack=true") && saved("option.texturePackUsed=Texture pack"));
     pick(rt, io, session, packs, 0);
-    MHF_CHECK(!session.live.texture_pack && session.live.other_texture_pack && saved("option.texturePack=false") && saved("option.texturePackUsed=Texture pack"));
+    MHF_CHECK(!session.live.texture_pack && session.live.texture_pack_used == 1 && saved("option.texturePack=false") && saved("option.texturePackUsed=Texture pack"));
     pick(rt, io, session, packs, 1);
-    MHF_CHECK(session.live.texture_pack && !session.live.other_texture_pack && saved("option.texturePackUsed=AI sharpened"));
-    session.live.other_texture_pack_folder.clear();
+    MHF_CHECK(session.live.texture_pack && session.live.texture_pack_used == 0 && saved("option.texturePackUsed=AI detailed"));
+    session.live.other_texture_packs.clear();
 
     // The first has still to be made: chosen, the menu asks when; the choice stays as it was until they are there.
     psp::textures::Making making;
@@ -389,7 +388,7 @@ void check_graphics_presets() {
         MHF_CHECK(on_packs());
     };
     to_packs();
-    MHF_CHECK(row().options.size() == 2 && row().options[1] == "AI sharpened (not made yet)");
+    MHF_CHECK(row().options.size() == 2 && row().options[1] == "AI detailed (not made yet)");
     const auto asked = [&] { const auto &v = session.menu.view(); return v.tabs.size() == 1 && v.items().size() == 3 && v.items().front().label == "Now, while you play"; };
     pick(rt, io, session, 0, 1);
     MHF_CHECK(session.menu_asking_textures && asked() && !session.live.texture_pack && started == 0);
@@ -404,13 +403,44 @@ void check_graphics_presets() {
     making.minutes_left = 19;
     poll_a_while(rt);
     MHF_CHECK(on_packs() && std::ranges::any_of(session.menu.view().page()->rows, [](const auto &r) {
-        constexpr const char *kHowFar = "AI sharpened: 37 % made, about 19 minutes left";
+        constexpr const char *kHowFar = "AI detailed: 37 % made, about 19 minutes left";
         return r.label == kHowFar || r.detail == kHowFar;
     })); // where it was asked
     making.state = psp::textures::Making::State::done;
     for (int i = 0; i < 4; ++i) press(rt, io, &host::GamepadState::right_shoulder);
-    MHF_CHECK(session.live.texture_pack && !session.live.other_texture_pack && saved("option.texturePack=true") && saved("option.texturePackUsed=AI sharpened"));
-    psp::textures::making() = nullptr;
+    MHF_CHECK(session.live.texture_pack && session.live.texture_pack_used == 0 && saved("option.texturePack=true") && saved("option.texturePackUsed=AI detailed"));
+    // Two that are made here, and a pack of the player's own: each is asked for by itself, and only one is made at a time.
+    psp::textures::Making soft;
+    int soft_started = 0;
+    soft.start = [&] { ++soft_started, soft.state = psp::textures::Making::State::running; };
+    soft.at_next_start = [&] { soft.state = psp::textures::Making::State::next_start; };
+    soft.stop = [&] { soft.state = psp::textures::Making::State::not_made; };
+    psp::textures::making(1) = &soft;
+    session.live.other_texture_packs = {"soft", "another"};
+    session.live.texture_pack_names = {"AI detailed", "AI soft", "Texture pack"};
+    to_packs();
+    MHF_CHECK(row().options.size() == 4 && row().options[1] == "AI detailed" && row().options[2] == "AI soft (not made yet)" && row().value == 1);
+    pick(rt, io, session, 0, 2);
+    MHF_CHECK(session.menu_asking_textures == 2 && asked() && session.live.texture_pack_used == 0);
+    press(rt, io, &host::GamepadState::south);
+    MHF_CHECK(soft_started == 1 && started == 1 && session.live.texture_pack && session.live.texture_pack_used == 0);
+    making.state = psp::textures::Making::State::not_made; // as if its file were gone: not while the other is being made
+    to_packs();
+    pick(rt, io, session, 0, 1);
+    MHF_CHECK(!session.menu_asking_textures && started == 1);
+    soft.state = psp::textures::Making::State::done;
+    poll_a_while(rt);
+    MHF_CHECK(session.live.texture_pack && session.live.texture_pack_used == 1 && saved("option.texturePackUsed=AI soft"));
+    // What was to be made at the next start gives way to what is asked for after it.
+    soft.state = psp::textures::Making::State::next_start;
+    to_packs();
+    pick(rt, io, session, 0, 1);
+    MHF_CHECK(session.menu_asking_textures == 1 && asked());
+    press(rt, io, &host::GamepadState::south);
+    MHF_CHECK(started == 2 && soft.state == psp::textures::Making::State::not_made);
+    psp::textures::making() = psp::textures::making(1) = nullptr;
+    session.live.other_texture_packs.clear();
+    session.live.texture_pack_used = 0;
     session.live.texture_pack_folder.clear(); // no pack chosen
     MHF_CHECK(again() == "Modern");
     std::error_code ec;

@@ -20,12 +20,22 @@ namespace mhf::ps5 {
 
 enum class SetupButton : std::uint8_t { up, down, confirm, cancel };
 
+// The two strengths the disc's own textures are sharpened in: all but the delicate ones through two networks, eight times as large; or
+// all through one, four times as large, nearer to the original.
+enum class SharpStrength : std::uint8_t { detailed, soft };
+struct SharpOffer {
+    SharpStrength strength{};
+    int minutes{}; // what making it takes, and the room
+    std::uint64_t bytes{};
+    bool made{};
+};
+
 // A question with a list of answers, asked only when there is something to decide.
 struct SetupQuestion {
     enum class Kind : std::uint8_t {
         disc,     // `names`: disc numbers ("ULUS10391"); the answer is the place in it
         usb_copy, // the game is played only from the console: `bytes` it needs there; 0 copy, 1 not now
-        textures, // `names`: the packs; the answer is the place in it, names.size() for none; with `sharp` that is the sharpened one, and none comes after it
+        textures, // `names`: the packs; the answer is the place in it; after them come those of `offers`, and none is the last
         make,     // the sharpened ones are not made yet. 0 `sharp` (they were chosen): now, else not at all; 1 while the game plays
         icon,     // a box to tick, `selected` 1: it is ticked already. The answer: 1 the game's own icon, 0 this app's
         anew      // the game did not start properly, twice: 0 set it up again, 1 start it all the same
@@ -33,9 +43,10 @@ struct SetupQuestion {
     std::vector<std::string> names{};
     std::uint64_t bytes{};
     int selected{}; // the answer already marked
-    bool sharp{};   // textures: the disc's own, sharpened here, are to be had too; `bytes` and `minutes` it takes
+    bool sharp{};   // make: they were chosen, and take `minutes`
     int minutes{};
     std::string folder{}; // where a pack of the player's own goes
+    std::vector<SharpOffer> offers{}; // textures: the disc's own, sharpened here
 };
 
 // What is drawn. All texts are in the player's language.

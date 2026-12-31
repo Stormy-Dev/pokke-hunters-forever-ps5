@@ -160,9 +160,9 @@ public:
     void set_texture_pack(const std::string &folder, const std::string &game_id, bool mipmaps = false, int anisotropy = 16);
     // Whether the pack is drawn at the start (it is unless said); kept without a pack too, for the one that comes.
     void set_texture_pack_on(bool on);
-    // A second pack: the menu's switch becomes a choice between none, the first and this one, by these names. `used`: this one at the
-    // start. The controls file keeps the name of the last one drawn (option.texturePackUsed=). After set_texture_pack().
-    void set_other_texture_pack(const std::string &folder, const std::string &first_name, const std::string &name, bool used);
+    // More packs: the menu's switch becomes a choice between none, the first and these, by `names` (the first's too). `used`: the one at
+    // the start, 0 for the first. The controls file keeps the name of the last one drawn (option.texturePackUsed=). After set_texture_pack().
+    void set_other_texture_packs(std::vector<std::string> folders, std::vector<std::string> names, int used);
     // How many centimetres one unit of the game's 3D world is (LiveSettings), 1 when not said. Before attach().
     void set_world_scale(float centimetres);
     // What a game knows about its textures, for the projected shadows (LiveSettings). Before attach().

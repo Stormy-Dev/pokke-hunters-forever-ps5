@@ -54,5 +54,5 @@ file(COPY "${MHF_NOTO_SANS_JP}" DESTINATION "${_fonts}")
 # Kaneda's HD text (the boot character map and glyph sheets, a built-in texture pack, about 27 MB); THIRD_PARTY.md.
 file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/../../mhforever/assets/hd-text/" DESTINATION "${_fonts}/hd-text")
 # The network that sharpens the disc's textures (ps5/textures), 15 MB.
-file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/../textures/model/pbrify-v3.bin" "${CMAKE_CURRENT_SOURCE_DIR}/../textures/model/LICENSE" DESTINATION "${_fonts}/model")
+file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/../textures/model/pbrify-v3.bin" "${CMAKE_CURRENT_SOURCE_DIR}/../textures/model/bhi-small.bin" "${CMAKE_CURRENT_SOURCE_DIR}/../textures/model/LICENSE" DESTINATION "${_fonts}/model")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/testdata.txt" "${_fonts}\n")

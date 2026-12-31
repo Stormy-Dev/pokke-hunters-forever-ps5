@@ -5,6 +5,7 @@
 // player's bindings and controls file. It reaches the host only through its SessionIO (session_io.hpp); what all
 // players share, the host and Vulkan's device and window, is the Shell's (shell.hpp).
 
+#include "texture_making.hpp"
 #include "dialog_overlay.hpp"
 #include "frame_pacing_report.hpp"
 #include "gl_backend.hpp"
@@ -20,6 +21,7 @@
 
 #include "mhf/psp/dialog.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -86,9 +88,10 @@ struct Session {
     int overlay_pixel_w{1920}, overlay_pixel_h{1088};    // the size the menu and the dialogs are shown at (dialog_mutex)
     std::atomic<bool> menu_open{false};
     bool menu_confirming_quit{};
-    bool menu_asking_textures{}; // when to make the textures that are not there yet (texture_making.hpp)
-    bool textures_awaited{};     // they were not there at the last look: once they are, they are used
-    int textures_shown = -1;     // how far the menu said they are
+    int menu_asking_textures{}; // for this pack, counted from 1 (0: not asking): when to make the textures that are not there yet (texture_making.hpp)
+    // By the pack's place:
+    std::array<bool, textures::kMostPacks> textures_awaited{}; // they were not there at the last look: once they are, they are used
+    std::array<int, textures::kMostPacks> textures_shown{};    // how far the menu said they are, and one more; 0: not looked yet
     std::unique_ptr<overlay::MenuRenderer> menu_layouter; // the mouse needs to know where everything is drawn
     bool menu_requested{};
     bool guide_down{};

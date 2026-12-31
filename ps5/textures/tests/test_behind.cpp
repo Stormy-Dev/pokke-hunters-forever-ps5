@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SharpBehind with a stand-in for the network: started and stopped from the menu, gone on with, done, failed.
 #include "behind.hpp"
+#include "heat.hpp"
 #include "pace.hpp"
 
 #include <chrono>
@@ -42,6 +43,20 @@ static bool until(const auto &what) {
 }
 
 int main() {
+    {
+        Heat heat; // breaks once the same work takes longer than it did, longer ones the slower it gets; none any more when it is quick again
+        const auto work = [&](std::uint64_t microseconds) {
+            float share = 0;
+            for (int i = 0; i < Heat::kRuns; ++i) share = heat.rest(microseconds, 100'000);
+            return share;
+        };
+        CHECK(work(66'000) == 0 && work(62'000) == 0 && work(75'000) == 0); // as it is on a console that is well
+        for (int i = 0; i + 1 < Heat::kRuns; ++i) CHECK(heat.rest(i == 0 ? 200'000 : 62'000, 100'000) == 0); // one late run is not heat
+        CHECK(heat.rest(62'000, 100'000) == 0);
+        const float some = work(85'000), more = work(100'000);
+        CHECK(some > 0 && more > some && work(1'000'000) == Heat::kMost && heat.slowest() > 10);
+        CHECK(work(63'000) == 0 && heat.slower() < 1.1f);
+    }
     Sharp sharp;
     ReadyGame game;
     std::vector<SharpWish> wishes;
@@ -49,7 +64,7 @@ int main() {
     const auto wish = [&](SharpWish w) { const std::lock_guard lock(mutex); wishes.push_back(w); };
     const auto last = [&] { const std::lock_guard lock(mutex); return wishes.empty() ? SharpWish::none : wishes.back(); };
     {
-        SharpBehind behind(sharp, game, wish, [](const std::string &) {});
+        SharpBehind behind(sharp, game, SharpStrength::detailed, wish, [](const std::string &) {});
         auto &m = behind.making();
         CHECK(m.state == State::not_made && m.minutes_before == 7 && m.minutes_behind > m.minutes_before);
         m.at_next_start();
@@ -72,12 +87,12 @@ int main() {
         sharp.waits = true;
     }
     {
-        SharpBehind behind(sharp, game, wish, [](const std::string &) {});
+        SharpBehind behind(sharp, game, SharpStrength::detailed, wish, [](const std::string &) {});
         behind.start();
         CHECK(until([&] { return sharp.made == 4; }));
     } // the game ends in the middle: it waits for the thread
-    game.sharp_made = true;
-    CHECK(SharpBehind(sharp, game, wish, [](const std::string &) {}).making().state == State::done);
+    game.sharp[0].made = true;
+    CHECK(SharpBehind(sharp, game, SharpStrength::detailed, wish, [](const std::string &) {}).making().state == State::done);
     { // no picture late: faster and faster, to a limit. Some late twice running: slower, and what was too fast waits a minute
         Pace pace;
         double t = 0;

@@ -7,7 +7,11 @@ import sys
 import torch
 
 BLOCKS = 28
-d = torch.load(sys.argv[1], map_location="cpu", weights_only=True)
+if sys.argv[1].endswith(".safetensors"):
+    from safetensors.torch import load_file
+    d = load_file(sys.argv[1])
+else:
+    d = torch.load(sys.argv[1], map_location="cpu", weights_only=True)
 for key in ("params_ema", "params", "state_dict"):
     if key in d:
         d = d[key]

@@ -1,5 +1,6 @@
 #include "psp_frontend.hpp"
 
+#include "texture_making.hpp"
 #include "host/game_actions.hpp"
 #include "host/keymap.hpp"
 #include "host/padmap.hpp"
@@ -78,12 +79,13 @@ void Frontend::set_texture_pack(const std::string &folder, const std::string &ga
 
 void Frontend::set_texture_pack_on(bool on) { session().live.texture_pack = on; }
 
-void Frontend::set_other_texture_pack(const std::string &folder, const std::string &first_name, const std::string &name, bool used) {
+void Frontend::set_other_texture_packs(std::vector<std::string> folders, std::vector<std::string> names, int used) {
     LiveSettings &live = session().live;
-    live.other_texture_pack_folder = folder;
-    live.texture_pack_names[0] = first_name;
-    live.texture_pack_names[1] = name;
-    live.other_texture_pack = used;
+    folders.resize(std::min(folders.size(), textures::kMostPacks - 1));
+    while (names.size() < folders.size() + 1) names.push_back("Pack " + std::to_string(names.size() + 1));
+    live.texture_pack_used = std::clamp(used, 0, static_cast<int>(folders.size()));
+    live.other_texture_packs = std::move(folders);
+    live.texture_pack_names = std::move(names);
 }
 
 void Frontend::set_world_scale(float centimetres) { session().live.world_scale = centimetres; }

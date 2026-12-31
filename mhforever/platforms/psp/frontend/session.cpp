@@ -1201,12 +1201,40 @@ overlay::MenuTab settings_tab(const char *name, const std::string &game, const s
 
 // ---- the graphics presets (Frontend::offer_graphics_presets)
 
-// The packs there are to choose from: the first may still have to be made.
-bool first_pack(const LiveSettings &live) {
-    const textures::Making *m = textures::making();
-    return m != nullptr ? m->state == textures::Making::State::done : !live.texture_pack_folder.empty();
+// The packs there are to choose from, by their place: some may still have to be made.
+int pack_count(const LiveSettings &live) { return static_cast<int>(std::min(textures::kMostPacks, 1 + live.other_texture_packs.size())); }
+bool pack_there(const LiveSettings &live, int pack) {
+    if (pack < 0 || pack >= pack_count(live)) return false;
+    const auto n = static_cast<std::size_t>(pack);
+    if (const textures::Making *m = textures::making(n); m != nullptr) return m->state == textures::Making::State::done;
+    return !(n == 0 ? live.texture_pack_folder : live.other_texture_packs[n - 1]).empty();
 }
-bool any_pack(const LiveSettings &live) { return first_pack(live) || !live.other_texture_pack_folder.empty(); }
+// The first that is there; -1: none.
+int first_pack(const LiveSettings &live) {
+    for (int n = 0; n < pack_count(live); ++n) {
+        if (pack_there(live, n)) return n;
+    }
+    return -1;
+}
+bool any_pack(const LiveSettings &live) { return first_pack(live) >= 0; }
+bool any_making() {
+    for (std::size_t n = 0; n < textures::kMostPacks; ++n) {
+        if (textures::making(n) != nullptr) return true;
+    }
+    return false;
+}
+// The one being made now, or nullptr: there is only one at a time.
+textures::Making *made_now() {
+    for (std::size_t n = 0; n < textures::kMostPacks; ++n) {
+        if (textures::Making *m = textures::making(n); m != nullptr && m->state == textures::Making::State::running) return m;
+    }
+    return nullptr;
+}
+bool choice_of_packs(const LiveSettings &live) { return any_making() || !live.other_texture_packs.empty(); }
+std::string pack_name(const LiveSettings &live, int pack) {
+    const auto n = static_cast<std::size_t>(pack);
+    return n < live.texture_pack_names.size() ? live.texture_pack_names[n] : "Pack " + std::to_string(n + 1);
+}
 
 int shadow_darkness(const Session &impl) { return static_cast<int>(impl.live.shadow_strength * 100.0f + 0.5f); }
 
@@ -1268,7 +1296,7 @@ void apply_preset(Session &impl, const Frontend::GraphicsPreset &p) {
         }
     }
     live.texture_pack = p.texture_pack && any_pack(live);
-    if (live.texture_pack && !first_pack(live)) live.other_texture_pack = true;
+    if (live.texture_pack && !pack_there(live, live.texture_pack_used)) live.texture_pack_used = first_pack(live);
     if (p.texture_pack) {
         live.texture_pack_mipmaps = true;
         live.texture_pack_anisotropy = 16;
@@ -1424,31 +1452,41 @@ overlay::MenuView menu_main(const Session &impl, std::vector<overlay::MenuTab> *
         video.push_back(display);
     }
 
-    const textures::Making *making = textures::making();
-    if (making != nullptr || !impl.live.other_texture_pack_folder.empty()) {
+    if (choice_of_packs(impl.live)) {
         using State = textures::Making::State;
-        const bool first = first_pack(impl.live), other = !impl.live.other_texture_pack_folder.empty();
-        const State state = making != nullptr ? making->state.load() : State::done;
-        const int used = impl.live.other_texture_pack ? 2 : 1;
-        overlay::MenuItem which = menu_item(Kind::Choice, kTexturePack, "HD textures", !impl.live.texture_pack || (used == 1 ? !first : !other) ? 0 : used);
-        which.options = {"Off", impl.live.texture_pack_names[0] + (first ? "" : state == State::running ? " (being made)" : " (not made yet)")};
-        if (other) which.options.push_back(impl.live.texture_pack_names[1]);
-        which.detail = first ? "Which textures replace the game's. Changes at once."
-                       : state == State::running ? (making->use_when_done ? "The new ones turn on by themselves once they are made." : "The new ones are here to choose once they are made.")
-                                                 : "Choose " + impl.live.texture_pack_names[0] + " to have them made on this console, once.";
+        const int used = impl.live.texture_pack_used;
+        overlay::MenuItem which = menu_item(Kind::Choice, kTexturePack, "HD textures", impl.live.texture_pack && pack_there(impl.live, used) ? used + 1 : 0);
+        which.options = {"Off"};
+        bool all = true;
+        for (int n = 0; n < pack_count(impl.live); ++n) {
+            const textures::Making *m = textures::making(static_cast<std::size_t>(n));
+            const bool there = pack_there(impl.live, n);
+            all = all && there;
+            which.options.push_back(pack_name(impl.live, n) + (there || m == nullptr ? "" : m->state == State::running ? " (being made)" : " (not made yet)"));
+        }
+        const textures::Making *running = made_now();
+        which.detail = running != nullptr ? (running->use_when_done ? "The new ones turn on by themselves once they are made." : "The new ones are here to choose once they are made.")
+                       : all              ? "Which textures replace the game's. Changes at once."
+                                          : "Choose those not made yet to have them made on this console, once.";
         pack.push_back(which);
-        if (state == State::running) {
-            const int left = making->minutes_left;
-            pack.push_back(menu_item(Kind::Info, 0, impl.live.texture_pack_names[0] + ": " + std::to_string(making->percent) + " % made" +
-                                                        (left > 0 ? ", about " + std::to_string(left) + (left == 1 ? " minute left" : " minutes left") : "")));
-            overlay::MenuItem stop = menu_item(Kind::Button, kTexturesStop, "Making them");
-            stop.text = "Pause";
-            stop.detail = "What is made is kept. You can go on at any time.";
-            pack.push_back(stop);
-        } else if (state == State::next_start) {
-            pack.push_back(menu_item(Kind::Info, 0, impl.live.texture_pack_names[0] + ": made at the next start of the game."));
-        } else if (state == State::failed) {
-            pack.push_back(menu_item(Kind::Info, 0, impl.live.texture_pack_names[0] + ": could not be made. Is there enough free space?"));
+        for (int n = 0; n < pack_count(impl.live); ++n) {
+            const textures::Making *m = textures::making(static_cast<std::size_t>(n));
+            if (m == nullptr) continue;
+            const State state = m->state;
+            const std::string name = pack_name(impl.live, n);
+            if (state == State::running) {
+                const int left = m->minutes_left;
+                pack.push_back(menu_item(Kind::Info, 0, name + ": " + std::to_string(m->percent) + " % made" +
+                                                            (left > 0 ? ", about " + std::to_string(left) + (left == 1 ? " minute left" : " minutes left") : "")));
+                overlay::MenuItem stop = menu_item(Kind::Button, kTexturesStop, "Making them");
+                stop.text = "Pause";
+                stop.detail = "What is made is kept. You can go on at any time.";
+                pack.push_back(stop);
+            } else if (state == State::next_start) {
+                pack.push_back(menu_item(Kind::Info, 0, name + ": made at the next start of the game."));
+            } else if (state == State::failed) {
+                pack.push_back(menu_item(Kind::Info, 0, name + ": could not be made. Is there enough free space?"));
+            }
         }
     } else if (!impl.live.texture_pack_folder.empty()) {
         overlay::MenuItem on = menu_item(Kind::Toggle, kTexturePack, "HD textures", impl.live.texture_pack ? 1 : 0);
@@ -1554,7 +1592,7 @@ overlay::MenuView menu_confirm_quit(const Session &impl) {
 // The textures chosen are not there yet: when are they to be made?
 overlay::MenuView menu_ask_textures(const Session &impl) {
     using Kind = overlay::MenuItem::Kind;
-    const textures::Making &m = *textures::making();
+    const textures::Making &m = *textures::making(static_cast<std::size_t>(impl.menu_asking_textures - 1));
     overlay::MenuView v;
     menu_heading(v, impl);
     overlay::MenuItem now = menu_item(Kind::Button, kTexturesNow, "Now, while you play");
@@ -1584,9 +1622,9 @@ void save_controls(const Session &impl) {
             out << "option.scale=" << impl.chosen_scale << "\noption.fps=" << impl.target_fps << "\n";
             out << "option.texturePack=" << (impl.live.texture_pack ? "true" : "false") << "\n";
         }
-        if (!impl.live.other_texture_pack_folder.empty() || textures::making() != nullptr) {
+        if (choice_of_packs(impl.live)) {
             if (impl.graphics_presets.empty()) out << "option.texturePack=" << (impl.live.texture_pack ? "true" : "false") << "\n";
-            out << "option.texturePackUsed=" << impl.live.texture_pack_names[impl.live.other_texture_pack ? 1 : 0] << "\n";
+            out << "option.texturePackUsed=" << pack_name(impl.live, impl.live.texture_pack_used) << "\n";
         }
         if (impl.hud_size_changed) out << "hud-size=" << impl.live.hud_size.load() << "\n";
         if (impl.screen_display_offered) {
@@ -1899,7 +1937,8 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
             return true;
         }
         if (impl.menu_confirming_quit || impl.menu_asking_textures) {
-            impl.menu_confirming_quit = impl.menu_asking_textures = false;
+            impl.menu_confirming_quit = false;
+            impl.menu_asking_textures = 0;
             show_main(impl);
             return true;
         }
@@ -1958,11 +1997,18 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
         case kTexturesNextStart:
         case kTexturesNotNow:
         case kTexturesStop:
-            impl.menu_asking_textures = false;
-            if (textures::Making *m = textures::making(); m != nullptr && m->state != textures::Making::State::done) {
-                if (e.id == kTexturesNow) m->start();
-                if (e.id == kTexturesNextStart) m->at_next_start();
-                if (e.id == kTexturesStop) m->stop();
+            if (e.id == kTexturesStop) {
+                if (textures::Making *m = made_now(); m != nullptr) m->stop();
+            } else if (const int asked = std::exchange(impl.menu_asking_textures, 0); asked > 0 && e.id != kTexturesNotNow && made_now() == nullptr) {
+                textures::Making *m = textures::making(static_cast<std::size_t>(asked - 1));
+                if (m != nullptr && m->state != textures::Making::State::done) {
+                    for (std::size_t n = 0; n < textures::kMostPacks; ++n) { // one at a time: what was to be made at the next start is not any more
+                        auto next = textures::Making::State::next_start;
+                        if (textures::Making *other = textures::making(n); other != nullptr && other != m) other->state.compare_exchange_strong(next, textures::Making::State::not_made);
+                    }
+                    if (e.id == kTexturesNow) m->start();
+                    else m->at_next_start();
+                }
             }
             refresh_menu(impl);
             return true;
@@ -2080,14 +2126,15 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
             save_controls(impl);
             break;
         case kTexturePack:
-            if (e.value == 1 && !first_pack(impl.live)) { // it has to be made first; the choice stays as it was
-                if (const textures::Making *m = textures::making(); m != nullptr) impl.menu_asking_textures = m->state != textures::Making::State::running;
+            if (e.value > 0 && !pack_there(impl.live, e.value - 1)) { // it has to be made first; the choice stays as it was
+                const bool can = e.value <= pack_count(impl.live) && textures::making(static_cast<std::size_t>(e.value - 1)) != nullptr;
+                if (can && made_now() == nullptr) impl.menu_asking_textures = e.value;
                 refresh_menu(impl);
                 break;
             }
-            if (e.value != 0) impl.live.other_texture_pack = e.value == 2; // off keeps which it was
+            if (e.value != 0) impl.live.texture_pack_used = e.value - 1; // off keeps which it was
             impl.live.texture_pack = e.value != 0;
-            if (!impl.graphics_presets.empty() || !impl.live.other_texture_pack_folder.empty() || textures::making() != nullptr) save_controls(impl);
+            if (!impl.graphics_presets.empty() || choice_of_packs(impl.live)) save_controls(impl);
             refresh_menu(impl); // its mipmaps and anisotropic filtering show with it
             break;
         case kPackMipmaps:
@@ -2272,7 +2319,7 @@ void open_menu(Session &impl, Runtime &rt) {
     }
     if (impl.font_directory.empty()) impl.font_directory = rt.options().font_directory;
     if (!impl.dialog_thread.joinable() && impl.gpu_state == 1) impl.dialog_thread = std::thread([&impl] { impl.dialog_worker(); });
-    impl.menu_confirming_quit = impl.menu_asking_textures = false;
+    impl.menu_confirming_quit = false, impl.menu_asking_textures = 0;
     if (!std::exchange(impl.action_menu_set, true)) {
         impl.action_menu.set(impl.io.has_action_inputs() ? impl.game_id : std::string(), impl.action_bindings);
     }
@@ -2765,31 +2812,35 @@ host::ActionOutput play_actions(Session &impl, Runtime &rt) {
 // "sweepall[=<seconds each>]" does so in every section but the online ones, which would talk to a server.
 // The changes go the way a key press goes; nothing is saved to the player's settings (MHF_MENU_SAVES=1: it is). MHF_MENU_PLAYER=<n>: only player n's.
 // Textures made while the game runs: the menu says how far they are, and once they are there every player gets them.
-void poll_textures(Session &impl) {
-    const textures::Making *m = textures::making();
+void poll_textures(Session &impl, int pack) {
+    const auto n = static_cast<std::size_t>(pack);
+    const textures::Making *m = textures::making(n);
     if (m == nullptr) return;
     const auto state = m->state.load(std::memory_order_acquire);
-    if (state != textures::Making::State::done) impl.textures_awaited = true;
-    const int shown = static_cast<int>(state) * 100000 + m->minutes_left * 200 + m->percent;
-    if (shown == impl.textures_shown) return;
-    const bool first_look = impl.textures_shown < 0;
-    impl.textures_shown = shown;
-    if (state == textures::Making::State::done && impl.textures_awaited) {
-        impl.textures_awaited = false;
-        impl.menu_asking_textures = false;
+    if (state != textures::Making::State::done) impl.textures_awaited[n] = true;
+    const int shown = 1 + static_cast<int>(state) * 100000 + m->minutes_left * 200 + m->percent;
+    if (shown == impl.textures_shown[n]) return;
+    const bool first_look = impl.textures_shown[n] == 0;
+    impl.textures_shown[n] = shown;
+    if (state == textures::Making::State::done && impl.textures_awaited[n]) {
+        impl.textures_awaited[n] = false;
+        if (impl.menu_asking_textures == pack + 1) impl.menu_asking_textures = 0;
         const bool use = m->use_when_done;
         if (use) {
-            impl.live.other_texture_pack = false;
+            impl.live.texture_pack_used = pack;
             impl.live.texture_pack = true;
             save_controls(impl);
         }
         Session::Notice notice;
-        notice.title = impl.live.texture_pack_names[0] + " textures are ready";
+        notice.title = pack_name(impl.live, pack) + " textures are ready";
         notice.detail = use ? "They are on now. Change it in the menu's Texture pack tab." : "Choose them in the menu's Texture pack tab.";
         const std::lock_guard lock(impl.dialog_mutex);
         impl.notice_queue.push_back(std::move(notice));
     }
     if (impl.menu_open && !first_look) refresh_menu(impl);
+}
+void poll_textures(Session &impl) {
+    for (int n = 0; n < pack_count(impl.live); ++n) poll_textures(impl, n);
 }
 
 class MenuScript {

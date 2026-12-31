@@ -109,6 +109,21 @@ int main() {
     std::istringstream one(left), two(left), none("option.texturePack=true\n");
     EXPECT(mhf::ps5::saved_texture_pack(one) == "AI sharpened" && mhf::ps5::saved_texture_pack(none).empty());
     EXPECT(mhf::ps5::without_texture_choice(two) == "sfx-volume=50\r\noption.packMipmaps=true\n");
+    // The packs of the menu: what it was left at, else what was chosen before the game, else the first that is there.
+    const auto packs = [](bool detailed, bool soft, bool own, const std::string &used, const std::string &started) {
+        std::vector<mhf::ps5::PackChoice> all{{"AI detailed", "4.zip", detailed}, {"AI soft", "2.zip", soft}};
+        if (own) all.push_back({"Texture pack", "mine", true});
+        std::string text;
+        for (const std::string &a : mhf::ps5::texture_pack_args(all, used, started)) text += a + " ";
+        const std::string head = std::string("--texture-pack 4.zip --texture-pack-name AI detailed --other-texture-pack 2.zip --texture-pack-name AI soft ") +
+                                 (own ? "--other-texture-pack mine --texture-pack-name Texture pack " : "");
+        return text.starts_with(head) ? text.substr(head.size()) : "?";
+    };
+    EXPECT(packs(true, true, true, "AI soft", "mine") == "--use-texture-pack AI soft ");
+    EXPECT(packs(false, true, false, "", "2.zip") == "--use-texture-pack AI soft ");
+    EXPECT(packs(false, false, true, "AI detailed", "mine") == "--use-texture-pack Texture pack ");
+    EXPECT(packs(true, false, true, "", "") == "--use-texture-pack AI detailed --texture-pack-off ");
+    EXPECT(packs(false, false, false, "AI soft", "") == "--texture-pack-off ");
     std::printf("saved_settings: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }

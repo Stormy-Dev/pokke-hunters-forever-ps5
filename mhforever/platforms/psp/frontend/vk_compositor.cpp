@@ -280,7 +280,9 @@ bool Compositor::compose() {
         if (shown != nullptr) {
             const bool late = shown->take(picture.serial, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - picture.published).count(),
                         gpu::LateFlips::turning(player));
-            if (textures::Making *making = textures::making(); late && making != nullptr) ++making->pictures_late;
+            for (std::size_t n = 0; late && n < textures::kMostPacks; ++n) {
+                if (textures::Making *making = textures::making(n); making != nullptr) ++making->pictures_late;
+            }
         }
         if (picture.slot >= 0) held_.push_back({view, picture.slot});
         ViewRect inner = rect;

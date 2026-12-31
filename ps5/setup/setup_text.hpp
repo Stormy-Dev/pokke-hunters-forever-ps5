@@ -32,7 +32,7 @@ enum class SetupText : std::uint8_t {
     choose_disc, choose_disc_body, choose_disc_later, disc_us, disc_eu,
     on_usb, on_usb_body, usb_copy, usb_copy_detail, usb_later, usb_later_detail,
     textures_one, textures_many, textures_body, textures_use, textures_none, textures_none_detail,
-    textures_look, textures_look_body, textures_sharp, textures_sharp_detail, textures_pack_detail, textures_own, textures_original, make_when, make_too, make_body, make_behind, make_behind_detail, make_too_detail, make_now, make_now_detail, make_no, make_no_detail,
+    textures_look, textures_look_body, textures_detailed, textures_soft, textures_takes, textures_made, textures_pack_detail, textures_own, textures_original, make_when, make_too, make_body, make_behind, make_behind_detail, make_too_detail, make_now, make_now_detail, make_no, make_no_detail,
     icon_title, icon_body, icon_use, icon_use_detail, icon_go_on,
     anew, anew_body, anew_yes, anew_yes_detail, anew_no, anew_no_detail,
     drive_gone, drive_gone_body, drive_gone_rest,

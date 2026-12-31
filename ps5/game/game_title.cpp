@@ -27,6 +27,8 @@
 #include "module_programs.hpp"
 #endif
 
+#include <array>
+#include <memory>
 #include <atomic>
 #include <chrono>
 #include <algorithm>
@@ -221,8 +223,12 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
         return mhf::ps5::refresh_tile(places, game.original_icon ? game.textures : std::filesystem::path(), game.disc, options.log);
     };
     // Without a texture pack of the player's own the disc's textures can be sharpened on the console, once (ps5/textures).
-    const auto sharp = mhf::ps5::sharp_textures(app + "/fonts/model/pbrify-v3.bin", options.log);
-    options.sharp = sharp.get();
+    // In two strengths, by SharpStrength.
+    std::array<std::unique_ptr<mhf::ps5::SharpTextures>, 2> sharp;
+    for (std::size_t i = 0; i < sharp.size(); ++i) {
+        sharp[i] = mhf::ps5::sharp_textures(static_cast<mhf::ps5::SharpStrength>(i), app + "/fonts/model/pbrify-v3.bin", options.log);
+        options.sharp[i] = sharp[i].get();
+    }
     const auto game_code = mhf::ps5::game_code();
     tlog("info the game's code: %s", mhf::ps5::game_code_name());
     mhf::ps5::ReadyGame ready;
@@ -358,15 +364,18 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
     // The texture pack (PPSSPP's layout, textures.ini at its top) is read where the player put it; the menu's "Texture pack"
     // switch turns it off and on while playing.
     // The menu always has the sharpened ones, made or not (SharpBehind), and the player's own when there are any; it starts with what it was left at.
-    constexpr const char *kSharpName = "AI sharpened", *kPackName = "Texture pack";
-    if (!ready.sharp.empty()) {
+    constexpr std::array<const char *, 2> kSharpNames{"AI detailed", "AI soft"};
+    std::vector<mhf::ps5::PackChoice> packs;
+    for (std::size_t i = 0; i < ready.sharp.size(); ++i) {
+        if (!ready.sharp[i].file.empty()) packs.push_back({kSharpNames[i], ready.sharp[i].file.string(), ready.sharp[i].made});
+    }
+    if (!packs.empty()) {
+        if (!ready.pack.empty()) packs.push_back({"Texture pack", ready.pack.string(), true});
         std::ifstream saved(settings);
-        const std::string used = mhf::ps5::saved_texture_pack(saved);
-        const bool own = !ready.pack.empty() && (!ready.sharp_made || used == kPackName || (used != kSharpName && ready.textures == ready.pack));
-        args.insert(args.end(), {"--texture-pack", ready.sharp.string(), "--texture-pack-names", kSharpName, kPackName});
-        if (!ready.pack.empty()) args.insert(args.end(), {"--other-texture-pack", ready.pack.string()});
-        if (own) args.push_back("--use-other-texture-pack");
-        if ((used.empty() && ready.textures.empty()) || (!own && !ready.sharp_made)) args.push_back("--texture-pack-off"); // the original textures
+        std::string used = mhf::ps5::saved_texture_pack(saved);
+        if (used == "AI sharpened") used = kSharpNames[static_cast<std::size_t>(mhf::ps5::unnamed_strength(ready.folder))]; // up to version 1.1.2
+        const auto more = mhf::ps5::texture_pack_args(packs, used, ready.textures.string());
+        args.insert(args.end(), more.begin(), more.end());
     } else if (!ready.textures.empty()) {
         args.insert(args.end(), {"--texture-pack", ready.textures.string()});
     }
@@ -407,22 +416,23 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
             mhf::ps5::start_is_good(folder);
         }).detach();
     }
-    std::unique_ptr<mhf::ps5::SharpBehind> behind;
-    if (sharp != nullptr) { // the game's menu offers to make them while it plays, or at the next start
-        const auto wish = [&](mhf::ps5::SharpWish w) {
-            if (!mhf::ps5::remember_sharp_wish(data, disc, ready.pack, w)) tlog("info setup.txt could not be written");
+    std::array<std::unique_ptr<mhf::ps5::SharpBehind>, 2> behind; // the game's menu offers to make them while it plays, or at the next start
+    for (std::size_t i = 0, place = 0; i < sharp.size(); ++i) {
+        if (sharp[i] == nullptr) continue;
+        const auto strength = static_cast<mhf::ps5::SharpStrength>(i);
+        const auto wish = [&, strength](mhf::ps5::SharpWish w) {
+            if (!mhf::ps5::remember_sharp_wish(data, disc, ready.pack, strength, w)) tlog("info setup.txt could not be written");
         };
-        behind = std::make_unique<mhf::ps5::SharpBehind>(*sharp, ready, wish, options.log);
-        mhf::psp::textures::making() = &behind->making();
-        if (ready.sharp_behind) behind->start(20);
+        behind[i] = std::make_unique<mhf::ps5::SharpBehind>(*sharp[i], ready, strength, wish, options.log);
+        mhf::psp::textures::making(place++) = &behind[i]->making(); // the same places as the packs above
+        if (ready.sharp[i].behind) behind[i]->start(20);
     }
     ps5_crash_set_step("game");
     const int code = mhf_game_main(static_cast<int>(args.size()), argv.data());
     if (code == 0 && game_code->can_be_made_again()) mhf::ps5::start_is_good(ready.folder);
-    if (behind) { // not while the console takes the app down
-        mhf::psp::textures::making() = nullptr;
-        behind.reset();
-    }
+    // Not while the console takes the app down.
+    for (std::size_t i = 0; i < mhf::psp::textures::kMostPacks; ++i) mhf::psp::textures::making(i) = nullptr;
+    for (auto &one : behind) one.reset();
     tlog("==== game ended: %d", code);
     mhf::ps5::title_log_flush();
     return code;

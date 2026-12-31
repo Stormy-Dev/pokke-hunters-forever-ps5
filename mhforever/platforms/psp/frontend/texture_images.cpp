@@ -7,8 +7,10 @@
 #include <chrono>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <semaphore>
 
 #include "basisu_transcoder.h"
 #include "texture_pack.hpp"
@@ -314,6 +316,16 @@ Loader::Counters Loader::counters() const {
     return counters_;
 }
 
+// Every player of a split screen has a loader of their own. Together they decode no more images at once than one does, or
+// their threads take the cores from the drawing when all of them enter an area (MHF_DECODE_AT_ONCE: another number).
+static std::counting_semaphore<64> &decoding_slots() {
+    static std::counting_semaphore<64> slots([] {
+        const char *set = std::getenv("MHF_DECODE_AT_ONCE");
+        return std::clamp(set != nullptr ? std::atoi(set) : 3, 1, 64);
+    }());
+    return slots;
+}
+
 void Loader::run() {
     use_cores(Cores::Background);
     for (;;) {
@@ -326,10 +338,12 @@ void Loader::run() {
             job = std::move(from.front());
             from.pop_front();
         }
+        decoding_slots().acquire();
         const auto start = std::chrono::steady_clock::now();
         auto image = std::make_shared<Image>();
         std::string error;
         const bool ok = decoder_(job.files, *image, error, job.astc);
+        decoding_slots().release();
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
         if (!ok) std::fprintf(stderr, "[textures] %s\n", error.c_str());
         {
