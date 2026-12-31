@@ -44,13 +44,25 @@ void check_colours() {
     MHF_CHECK(near(hdr::pq_nits(hdr::encode({1.0, 1.0, 1.0})[1]), 203.0, 0.01));
     MHF_CHECK(near(hdr::pq_nits(hdr::encode({0.5, 0.5, 0.5})[1]), 203.0 * std::pow(0.5, 2.2), 0.01));
     MHF_CHECK(near(hdr::encode({0.0, 0.0, 0.0})[0], 0.0, 1e-5));
-    MHF_CHECK(near(hdr::pq_nits(hdr::encode({1.0, 1.0, 1.0}, 1.0)[0]), 800.0, 0.01));
+    MHF_CHECK(near(hdr::pq_nits(hdr::encode({1.0, 1.0, 1.0}, 1.0)[0]), 600.0, 0.01));
+}
+
+// What the menu sets, kept to what makes sense: effects never above the peak, the peak never below the page's white.
+void check_menu_levels() {
+    hdr::set_levels(203.0f, 600.0f, 2000.0f);
+    MHF_CHECK(hdr::display.brightest == 600.0f && hdr::display.effects == 600.0f);
+    hdr::set_levels(500.0f, 100.0f, -5.0f);
+    MHF_CHECK(hdr::display.white == 500.0f && hdr::display.brightest == 500.0f && hdr::display.effects == 0.0f);
+    hdr::set_levels(1.0f, 99999.0f, 700.0f);
+    MHF_CHECK(hdr::display.white == 80.0f && hdr::display.brightest == 4000.0f && hdr::levels_now().effects == 700.0f);
+    const hdr::Levels l;
+    hdr::set_levels(l.white, l.brightest, l.effects);
 }
 
 // Which draws of the game glow (hdr_effects.hpp), and how much at most.
 void check_effects() {
     hdr::Levels levels;
-    MHF_CHECK(near(static_cast<double>(hdr::effects_share(levels)), (600.0 - 203.0) / (800.0 - 203.0), 1e-6));
+    MHF_CHECK(near(static_cast<double>(hdr::effects_share(levels)), (400.0 - 203.0) / (600.0 - 203.0), 1e-6));
     levels.effects = 0.0f;
     MHF_CHECK(hdr::effects_share(levels) == 0.0f);
     levels.effects = levels.brightest = levels.white;
@@ -222,8 +234,9 @@ struct Gpu {
 };
 
 // A picture that glows by its own alpha, or by a second image (`own` false), with a grey see-through layer over its lower half,
-// through both passes; every pixel is what hdr::encode makes of it. `pq` false: the picture as it is.
-void check_pass(vk::Context &context, bool own, bool pq) {
+// through both passes; every pixel is what hdr::encode makes of it. `pq` false: the picture as it is. `pattern`: with the menu's
+// test picture (hdr::Pattern) in its part of the window.
+void check_pass(vk::Context &context, bool own, bool pq, int pattern = hdr::kNoPattern) {
     context.hdr = true;
     vk::PicturePass picture_pass;
     vk::HdrPass hdr_pass;
@@ -231,6 +244,7 @@ void check_pass(vk::Context &context, bool own, bool pq) {
     MHF_CHECK(gpu.init());
     MHF_CHECK(picture_pass.init(context, kPicture, VK_IMAGE_LAYOUT_GENERAL, nullptr, 0));
     MHF_CHECK(hdr_pass.init(context, VK_FORMAT_A2B10G10R10_UNORM_PACK32, pq, picture_pass.set_layout, VK_IMAGE_LAYOUT_GENERAL, nullptr, 0));
+    hdr_pass.pattern = pattern;
     if (mhf::test::failure_count() != 0) return;
     const Drawn picture = gpu.image(kPicture, {}), over = gpu.image(kPicture, {});
     const Drawn canvas = gpu.image(kPicture, picture_pass.pass), window = gpu.image(VK_FORMAT_A2B10G10R10_UNORM_PACK32, hdr_pass.pass);
@@ -285,8 +299,19 @@ void check_pass(vk::Context &context, bool own, bool pq) {
 
     int wrong = 0;
     double most = 0.0;
+    double brightest = 0.0, darkest = 1e9; // of the test picture, in nits
+    const auto in_pattern = [&](std::uint32_t x, std::uint32_t y) { // hdr_out.frag's kPattern
+        const double u = (x + 0.5) / kSize, v = (y + 0.5) / kSize;
+        return pattern != hdr::kNoPattern && pq && u >= 0.236 && u < 0.953 && v >= 0.56 && v < 0.905;
+    };
+    const auto nits = [&](std::uint32_t x, std::uint32_t y) { return hdr::pq_nits((gpu.mapped[kSize * kSize + y * kSize + x] & 0x3FFu) / 1023.0); };
     for (std::uint32_t y = 0; y < kSize; ++y) {
         for (std::uint32_t x = 0; x < kSize; ++x) {
+            if (in_pattern(x, y)) {
+                brightest = std::max(brightest, nits(x, y));
+                darkest = std::min(darkest, nits(x, y));
+                continue;
+            }
             const std::uint32_t in = pixels[y * kSize + x], out = gpu.mapped[kSize * kSize + y * kSize + x];
             std::array<double, 3> colour{};
             for (std::size_t i = 0; i < 3; ++i) colour[i] = (in >> (8u * i) & 0xFFu) / 255.0;
@@ -311,6 +336,13 @@ void check_pass(vk::Context &context, bool own, bool pq) {
     }
     std::printf("the pass, glow %s, %s: at most %.2f of 1023 off\n", own ? "in the alpha" : "beside it", pq ? "PQ" : "as it is", most);
     MHF_CHECK(wrong == 0);
+    if (pattern != hdr::kNoPattern && pq) std::printf("test picture %d: %.1f to %.1f nits\n", pattern, darkest, brightest);
+    if (pattern == hdr::kPeakPattern) { // the sign at the peak, all around it as bright as it goes
+        const std::uint32_t middle_x = static_cast<std::uint32_t>(0.5945 * kSize), middle_y = static_cast<std::uint32_t>(0.7325 * kSize);
+        MHF_CHECK(near(nits(middle_x, middle_y), 600.0, 10.0) && near(darkest, 600.0, 10.0) && near(brightest, 10000.0, 100.0));
+    }
+    if (pattern == hdr::kWhitePattern) MHF_CHECK(near(brightest, 203.0, 4.0) && darkest < 5.0);
+    if (pattern == hdr::kEffectsPattern) MHF_CHECK(brightest > 300.0 && brightest < 410.0 && darkest < 3.0);
     hdr_pass.destroy();
     picture_pass.destroy();
     context.hdr = false;
@@ -320,6 +352,7 @@ void check_pass(vk::Context &context, bool own, bool pq) {
 
 int main() {
     check_colours();
+    check_menu_levels();
     check_effects();
     check_formats();
     mhf::host::SdlHost host;
@@ -342,5 +375,6 @@ int main() {
     check_pass(*context, true, true);
     check_pass(*context, false, true);
     check_pass(*context, true, false);
+    for (const int pattern : {hdr::kPeakPattern, hdr::kWhitePattern, hdr::kEffectsPattern}) check_pass(*context, true, true, pattern);
     return mhf::test::finish("test_hdr_vk");
 }

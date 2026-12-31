@@ -1,3 +1,4 @@
+#include "hdr_color.hpp"
 #include "session.hpp"
 #include "texture_making.hpp"
 
@@ -709,6 +710,7 @@ void update_dialogs(Session &impl, Runtime &rt) {
 
 enum MenuId {
     kResume = 1, kQuit, kQuitYes, kQuitNo, kMusic, kSfx, kScale, kFps, kFullscreen, kTextureFilter, kSmaa, kTexturePack, kHudSize, kSongPlace, kSongMove, kPadStick, kRestoreKeys, kRestorePad,
+    kHdr, kHdrAdjust, kHdrPeak, kHdrWhite, kHdrEffects, kHdrNext, kHdrReset, kHdrDone,
     kHalls, kRoomCode, kJoinRoom, kServer, kFriendsMore, kSongsOn, kPackMipmaps, kAnisotropy, kShadow, kShadowStrength, kShadowWholeMap, kShadowQuality, kAmbientOcclusion, kFire, kWidescreen,
     kMeasureFramePacing, kCopyFramePacing, kCopyFramePacingCsv, kTouchEdit, kGuideBack, kChatWrite, kFpsCounter, kGraphicsPreset, kScreenDisplay,
     kTexturesNow, kTexturesNextStart, kTexturesNotNow, kTexturesStop
@@ -1191,6 +1193,27 @@ void add_mod_options(Session &impl, Runtime &rt) {
     }
 }
 
+// The HDR page, a step at a time: what to set, and what to look for in the test picture below (hdr_out.frag).
+std::vector<overlay::MenuItem> hdr_rows() {
+    using Kind = overlay::MenuItem::Kind;
+    const int step = hdr::display.pattern;
+    overlay::MenuItem level = step == hdr::kPeakPattern    ? menu_item(Kind::Slider, kHdrPeak, "Peak brightness", static_cast<int>(std::lround(hdr::display.brightest.load())))
+                              : step == hdr::kWhitePattern ? menu_item(Kind::Slider, kHdrWhite, "Picture brightness", static_cast<int>(std::lround(hdr::display.white.load())))
+                                                           : menu_item(Kind::Slider, kHdrEffects, "Glow of effects", static_cast<int>(std::lround(hdr::display.effects.load())));
+    level.detail = step == hdr::kPeakPattern    ? "Raise it until the sign below just disappears."
+                   : step == hdr::kWhitePattern ? "The page below should look like paper, not like a lamp."
+                                                : "The lights below should shine without dazzling.";
+    level.unit = " nits";
+    level.min = step == hdr::kPeakPattern ? 400 : step == hdr::kWhitePattern ? 80 : 0;
+    level.max = step == hdr::kPeakPattern ? 4000 : step == hdr::kWhitePattern ? 500 : static_cast<int>(hdr::display.brightest.load());
+    level.step = step == hdr::kWhitePattern ? 10 : 50;
+    overlay::MenuItem next = menu_item(Kind::Button, step == hdr::kEffectsPattern ? kHdrDone : kHdrNext, "Step " + std::to_string(step) + " of 3");
+    next.text = step == hdr::kEffectsPattern ? "Done" : "Next";
+    overlay::MenuItem reset = menu_item(Kind::Button, kHdrReset, "Default values");
+    reset.text = "Reset";
+    return {level, next, reset};
+}
+
 // A section as the launcher's game settings show it.
 overlay::MenuTab settings_tab(const char *name, const std::string &game, const std::vector<overlay::MenuItem> &rows) {
     overlay::MenuTab tab;
@@ -1423,6 +1446,16 @@ overlay::MenuView menu_main(const Session &impl, std::vector<overlay::MenuTab> *
         fires.detail = "Softer firelight and finer flames.";
         video.push_back(fires);
     }
+    if (hdr::display.offered) {
+        overlay::MenuItem on = menu_item(Kind::Toggle, kHdr, "HDR", hdr::display.wanted ? 1 : 0);
+        on.detail = hdr::display.wanted == hdr::display.active ? "Brighter fire and effects on an HDR display." : "Takes effect the next time the game starts.";
+        video.push_back(on);
+        if (hdr::display.active) {
+            overlay::MenuItem adjust = menu_item(Kind::Button, kHdrAdjust, "HDR brightness");
+            adjust.text = "Adjust";
+            video.push_back(adjust);
+        }
+    }
     const TextureFilter filter = impl.live.texture_filter.load();
     overlay::MenuItem tex_filter = menu_item(Kind::Choice, kTextureFilter, "Texture filtering", static_cast<int>(filter));
     tex_filter.options = {"Auto", "Linear", "Nearest"};
@@ -1552,6 +1585,10 @@ overlay::MenuView menu_main(const Session &impl, std::vector<overlay::MenuTab> *
     };
     add("Game", game);
     if (!impl.guide.empty()) v.tabs.push_back(menu_guide(impl));
+    if (hdr::display.pattern != hdr::kNoPattern) {
+        video = hdr_rows(); // the page's lower half is the test picture's
+        v.next_row = video.front().id; // on the slider, not on Reset
+    }
     add("Video", video);
     if (!enhancements.empty()) add("Enhancements", enhancements);
     if (const auto rows = mod_rows(impl); !rows.empty()) add("Mods", rows);
@@ -1634,6 +1671,13 @@ void save_controls(const Session &impl) {
         if (impl.widescreen_known) out << "option.widescreen=" << (impl.live.widescreen ? "true" : "false") << "\n";
         if (impl.smaa_known) out << "option.smaa=" << (impl.live.smaa ? "true" : "false") << "\n";
         if (impl.fps_counter_offered) out << "option.fpsCounter=" << (impl.live.fps_counter ? "true" : "false") << "\n";
+        if (hdr::display.offered || hdr::display.wanted) {
+            out << "option.hdr=" << (hdr::display.wanted ? "true" : "false") << "\n";
+            if (hdr::display.adjusted) out << "option.hdrAdjusted=true\n";
+            out << "option.hdrPeak=" << std::lround(hdr::display.brightest.load()) << "\n";
+            out << "option.hdrWhite=" << std::lround(hdr::display.white.load()) << "\n";
+            out << "option.hdrEffects=" << std::lround(hdr::display.effects.load()) << "\n";
+        }
         if (impl.live.fire_available) out << "option.fire=" << (impl.live.fire ? "enhanced" : "original") << "\n";
         if (impl.texture_filter_changed) {
             out << "option.textureFilter=" << texture_filter_name(impl.live.texture_filter.load()) << "\n";
@@ -2031,6 +2075,29 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
             apply_bindings(impl);
             refresh_menu(impl);
             return true;
+        case kHdrAdjust:
+            hdr::display.adjusted = true;
+            hdr::display.pattern = hdr::kPeakPattern;
+            refresh_menu(impl);
+            break;
+        case kHdrNext:
+            hdr::display.pattern = hdr::display.pattern % 3 + 1;
+            refresh_menu(impl);
+            break;
+        case kHdrReset: {
+            const hdr::Levels l;
+            hdr::set_levels(l.white, l.brightest, l.effects);
+            save_controls(impl);
+            refresh_menu(impl);
+            break;
+        }
+        case kHdrDone: {
+            hdr::display.pattern = hdr::kNoPattern;
+            overlay::MenuView back = menu_main(impl);
+            back.next_row = kHdrAdjust; // where the page was opened
+            impl.menu.set(std::move(back));
+            break;
+        }
         case kFriendsMore:
             impl.friends_expanded = !impl.friends_expanded;
             refresh_menu(impl);
@@ -2172,6 +2239,23 @@ bool menu_handle(Session &impl, Runtime &rt, const overlay::Menu::Event &e) {
             break;
         case kFire:
             impl.live.fire = e.value != 0;
+            save_controls(impl);
+            break;
+        case kHdr:
+            hdr::display.wanted = e.value != 0;
+            save_controls(impl);
+            refresh_menu(impl);
+            break;
+        case kHdrPeak:
+            hdr::set_levels(hdr::display.white, static_cast<float>(e.value), hdr::display.effects);
+            save_controls(impl);
+            break;
+        case kHdrWhite:
+            hdr::set_levels(static_cast<float>(e.value), hdr::display.brightest, hdr::display.effects);
+            save_controls(impl);
+            break;
+        case kHdrEffects:
+            hdr::set_levels(hdr::display.white, hdr::display.brightest, static_cast<float>(e.value));
             save_controls(impl);
             break;
         case kAmbientOcclusion:
@@ -2368,6 +2452,7 @@ void open_menu(Session &impl, Runtime &rt) {
 }
 
 void close_menu(Session &impl) {
+    hdr::display.pattern = hdr::kNoPattern;
     impl.io.set_mouse_events(false);
     impl.io.set_text_input(false);
     impl.code_typing = false;
@@ -2843,6 +2928,24 @@ void poll_textures(Session &impl) {
     for (int n = 0; n < pack_count(impl.live); ++n) poll_textures(impl, n);
 }
 
+// The first start in HDR: the menu opens at the page that sets it, once.
+void show_hdr_page(Session &impl, Runtime &rt) {
+    if (hdr::display.adjusted || !hdr::display.active || impl.menu_open) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (impl.hdr_page_due == std::chrono::steady_clock::time_point{}) impl.hdr_page_due = now + std::chrono::seconds(5); // the game's first pictures
+    if (now < impl.hdr_page_due || hdr::display.adjusted.exchange(true)) return;
+    open_menu(impl, rt);
+    const auto &tabs = impl.menu.view().tabs;
+    const auto video = std::find_if(tabs.begin(), tabs.end(), [](const overlay::MenuTab &t) { return t.name == "Video"; });
+    if (video == tabs.end()) return;
+    impl.menu.click_tab(static_cast<int>(video - tabs.begin()));
+    impl.menu.set_pointer(false);
+    hdr::display.pattern = hdr::kPeakPattern;
+    refresh_menu(impl);
+    save_controls(impl);
+    std::fprintf(stderr, "[menu] the HDR page opens, the first time the game is shown in HDR\n");
+}
+
 class MenuScript {
 public:
     explicit MenuScript(const std::string &tag) {
@@ -3045,6 +3148,7 @@ void Session::attach(Runtime &rt, std::function<void()> extra) {
             follow_window(*impl);
             poll_textures(*impl);
             if (menu_script->on()) menu_script->poll(*impl, *console);
+            show_hdr_page(*impl, *console);
             const host::ActionOutput acted = play_actions(*impl, *console);
             const host::GamepadState pad = impl->io.input();
             if (!pad.east) impl->game_hint_input_latched = false;

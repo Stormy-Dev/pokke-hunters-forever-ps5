@@ -357,10 +357,20 @@ index 6319a3398d8..e0cd6b4df36 100644
  }
  
 diff --git a/src/vulkan/wsi/wsi_common_videoout.c b/src/vulkan/wsi/wsi_common_videoout.c
-index 018d12ebb67..6591baef271 100644
+index 018d12ebb67..b44fce84edb 100644
 --- a/src/vulkan/wsi/wsi_common_videoout.c
 +++ b/src/vulkan/wsi/wsi_common_videoout.c
-@@ -46,6 +46,7 @@
+@@ -42,10 +42,17 @@
+  * one it takes the display from is retired, as an oldSwapchain is. A
+  * swapchain that has presented keeps the display until it is destroyed or
+  * replaced through oldSwapchain.
++ *
++ * HDR10 (after KrisEnigma/PS5_Mesa, branch hdr10, 9dd9eec47, MIT): a title
++ * whose param.json declares HDR output (attribute 0x20000000), on a display
++ * that can show it, is offered A2B10G10R10 with BT.2020 and PQ as well. Its
++ * framebuffers are a set of their own, one of the three. Everyone else is
++ * offered what there was before.
+  */
  
  #include <assert.h>
  #include <inttypes.h>
@@ -368,7 +378,23 @@ index 018d12ebb67..6591baef271 100644
  #include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
-@@ -186,8 +187,39 @@ sceVideoOutConfigureOutput(int32_t handle, uint32_t mode, const void *a, const v
+@@ -92,6 +99,15 @@
+ #define VIDEOOUT_PERIOD_INTERVALS 6
+ /* param.json's attribute3 bits for high-frame-rate output (PS5_Vulkan R31). */
+ #define VIDEOOUT_ATTRIBUTE3_HIGH_FRAME_RATE 0x80040u
++/* param.json's attribute bit for HDR output: without it, HDR10 framebuffers
++ * are refused with 0x80290003. */
++#define VIDEOOUT_ATTRIBUTE_HDR 0x20000000u
++/* sceVideoOutGetDeviceCapabilityInfo_: the display takes HDR (measured on
++ * 13.60, 2026-12-30, with the output then sending YCC2100_PQ). */
++#define VIDEOOUT_CAPABILITY_HDR UINT64_C(0x80)
++/* 10:10:10:2 with red in the low bits (VK_FORMAT_A2B10G10R10_UNORM_PACK32),
++ * BT.2020 primaries, PQ. Not in the SDK's header. */
++#define VIDEOOUT_PIXEL_FORMAT_HDR10 UINT64_C(0x8100070422000000)
+ 
+ #if !defined(__PROSPERO__)
+ /* The host model: flips show at once and a vblank comes every millisecond,
+@@ -186,8 +202,58 @@ sceVideoOutConfigureOutput(int32_t handle, uint32_t mode, const void *a, const v
  {
     return -1;
  }
@@ -378,10 +404,29 @@ index 018d12ebb67..6591baef271 100644
 +{
 +   return -1;
 +}
++
++/* MESA_VK_VIDEOOUT_HOST_HDR=1: a display that takes HDR. */
++static int
++sceVideoOutGetDeviceCapabilityInfo_(int32_t handle, void *info, uint64_t size)
++{
++   const char *hdr = getenv("MESA_VK_VIDEOOUT_HOST_HDR");
++   *(uint64_t *)info = hdr && hdr[0] == '1' ? VIDEOOUT_CAPABILITY_HDR : 0;
++   return 0;
++}
++
++static int
++sceVideoOutGetOutputStatus(int32_t handle, void *status)
++{
++   return -1;
++}
 +#else
 +/* What the output sends (as on the PS4: full width and height, pane width and
 + * height, a refresh rate code, ...). Not in the SDK's header; the stub is. */
 +int sceVideoOutGetResolutionStatus(int32_t handle, void *status);
++/* Likewise: what the display can do, and what the output sends it now (second
++ * word: 1 SDR, 2 HDR). */
++int sceVideoOutGetDeviceCapabilityInfo_(int32_t handle, void *info, uint64_t size);
++int sceVideoOutGetOutputStatus(int32_t handle, void *status);
  #endif
  
 +/* Logs the output's resolution status, raw, to learn what the display gets
@@ -408,7 +453,7 @@ index 018d12ebb67..6591baef271 100644
  /* The display and its modes: one each per process, as VideoOut is. */
  struct wsi_videoout_mode {
     uint32_t refresh_millihertz;
-@@ -232,6 +264,8 @@ struct wsi_videoout_present {
+@@ -232,6 +298,8 @@ struct wsi_videoout_present {
     struct wsi_videoout_swapchain *chain;
     uint32_t buffer;
     VkFence fence;
@@ -417,7 +462,74 @@ index 018d12ebb67..6591baef271 100644
  };
  
  /* VideoOut, its framebuffers and what each holds, under lock. */
-@@ -378,6 +412,7 @@ videoout_open_locked(void)
+@@ -243,10 +311,14 @@ struct wsi_videoout_output {
+    bool high_frame_rate;
+    bool modes_settled;
+    bool high_mode_offered;
++   /* HDR10 swapchains are offered: the title declares them, the display takes
++    * them, and VideoOut has not refused their framebuffers. */
++   bool hdr_offered;
+    /* The registered sets, one per swapchain size, set i as buffer indices
+     * i * VIDEOOUT_BUFFERS onwards. */
+    struct {
+       VkExtent2D extent;
++      bool hdr;
+       /* CPU frames' own set, never a swapchain's (wsi_videoout_show_tiled). */
+       bool cpu;
+       uint64_t buffer_bytes;
+@@ -321,23 +393,45 @@ struct wsi_videoout {
+ 
+ /* --- VideoOut ------------------------------------------------------------ */
+ 
+-static bool
+-videoout_title_declares_high_frame_rate(void)
++/* A number of the title's param.json, 0 without it. */
++static unsigned long
++videoout_title_number(const char *quoted_name)
+ {
+    FILE *const file = fopen("/app0/sce_sys/param.json", "rb");
+    if (file == NULL)
+-      return false;
++      return 0;
+    char text[16384];
+    const size_t length = fread(text, 1, sizeof(text) - 1, file);
+    fclose(file);
+    text[length] = '\0';
+-   const char *at = strstr(text, "\"attribute3\"");
++   const char *at = strstr(text, quoted_name);
+    if (at == NULL || (at = strchr(at, ':')) == NULL)
+-      return false;
+-   const unsigned long value = strtoul(at + 1, NULL, 0);
++      return 0;
++   return strtoul(at + 1, NULL, 0);
++}
++
++static bool
++videoout_title_declares_high_frame_rate(void)
++{
++   const unsigned long value = videoout_title_number("\"attribute3\"");
+    return (value & VIDEOOUT_ATTRIBUTE3_HIGH_FRAME_RATE) == VIDEOOUT_ATTRIBUTE3_HIGH_FRAME_RATE;
+ }
+ 
++/* Whether HDR10 swapchains can be offered. Asked nothing where the title does
++ * not declare HDR: such a title runs as it did before there was any. */
++static bool
++videoout_hdr_possible(int handle)
++{
++   if ((videoout_title_number("\"attribute\"") & VIDEOOUT_ATTRIBUTE_HDR) == 0)
++      return false;
++   uint64_t able = 0;
++   const int result = sceVideoOutGetDeviceCapabilityInfo_(handle, &able, sizeof(able));
++   const bool hdr = result == 0 && (able & VIDEOOUT_CAPABILITY_HDR) != 0;
++   fprintf(stderr, "wsi/videoout: the title declares HDR, the display's abilities are 0x%" PRIx64 " (0x%08x): HDR10 %s\n",
++           able, (unsigned)result, hdr ? "offered" : "not offered");
++   return hdr;
++}
++
+ /* The refresh period: the median of a few intervals between vblank waits,
+  * the first wait finding the phase. 0 when a wait fails. */
+ static uint64_t
+@@ -378,6 +472,7 @@ videoout_open_locked(void)
        fprintf(stderr, "wsi/videoout: sceVideoOutOpen failed: 0x%08x\n", (unsigned)out->handle);
        return false;
     }
@@ -425,7 +537,7 @@ index 018d12ebb67..6591baef271 100644
     if (videoout_title_declares_high_frame_rate()) {
        const int supported =
           sceVideoOutIsOutputSupported(out->handle, PS5_VIDEO_OUT_MODE_HIGH_FRAME_RATE, NULL, NULL, NULL);
-@@ -386,8 +421,41 @@ videoout_open_locked(void)
+@@ -386,8 +481,41 @@ videoout_open_locked(void)
              ? sceVideoOutConfigureOutput(out->handle, PS5_VIDEO_OUT_MODE_HIGH_FRAME_RATE, NULL, NULL, NULL)
              : supported;
        out->high_frame_rate = configured == 0;
@@ -469,7 +581,93 @@ index 018d12ebb67..6591baef271 100644
           if (period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS) {
              sceVideoOutConfigureOutput(out->handle, PS5_VIDEO_OUT_MODE_RESTORE, NULL, NULL, NULL);
              out->high_frame_rate = false;
-@@ -529,12 +597,254 @@ videoout_shown_argument_locked(void)
+@@ -411,6 +539,7 @@ videoout_settle_modes(void)
+    if (!videoout_output.modes_settled) {
+       videoout_output.modes_settled = true;
+       videoout_output.high_mode_offered = videoout_open_locked() && videoout_output.high_frame_rate;
++      videoout_output.hdr_offered = videoout_output.handle >= 0 && videoout_hdr_possible(videoout_output.handle);
+    }
+    mtx_unlock(&videoout_output.lock);
+ }
+@@ -424,21 +553,23 @@ videoout_buffer_bytes(VkExtent2D extent)
+    return align64(tiles * VIDEOOUT_TILE_BYTES, VIDEOOUT_BUFFER_ALIGNMENT);
+ }
+ 
+-/* The set of buffers of a swapchain size, cleared and registered the first
++/* The set of buffers of a swapchain size and range, cleared and registered the first
+  * time a swapchain takes that size; a set stays registered for the process,
+  * as a buffer of it may be on screen. Under lock. */
+ static VkResult
+-videoout_register_kind_locked(VkExtent2D extent, bool cpu, uint32_t *set_out)
++videoout_register_kind_locked(VkExtent2D extent, bool hdr, bool cpu, uint32_t *set_out)
+ {
+    struct wsi_videoout_output *out = &videoout_output;
+    for (uint32_t i = 0; i < out->set_count; i++) {
+       if (out->set[i].extent.width == extent.width && out->set[i].extent.height == extent.height &&
+-          out->set[i].cpu == cpu) {
++          out->set[i].hdr == hdr && out->set[i].cpu == cpu) {
+          *set_out = i;
+          return VK_SUCCESS;
+       }
+    }
+-   for (uint32_t i = 0; i < out->refused_count; i++)
++   if (hdr && !out->hdr_offered)
++      return VK_ERROR_INITIALIZATION_FAILED;
++   for (uint32_t i = 0; i < out->refused_count && !hdr; i++)
+       if (wsi_videoout_extent_equal(out->refused[i], extent))
+          return VK_ERROR_INITIALIZATION_FAILED;
+    if (out->set_count == VIDEOOUT_SETS) {
+@@ -483,14 +614,14 @@ videoout_register_kind_locked(VkExtent2D extent, bool cpu, uint32_t *set_out)
+    for (uint32_t i = 0; i < VIDEOOUT_BUFFERS; i++)
+       registered[i] = (struct ps5_video_out_buffer){.data = buffers + i * buffer_bytes};
+    uint8_t attribute[PS5_VIDEO_OUT_ATTRIBUTE_BYTES] = {0};
+-   sceVideoOutSetBufferAttribute2(attribute, PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR,
++   sceVideoOutSetBufferAttribute2(attribute, hdr ? VIDEOOUT_PIXEL_FORMAT_HDR10 : PS5_VIDEO_OUT_PIXEL_FORMAT_B8G8R8A8_SDR,
+                                   PS5_VIDEO_OUT_TILING_64KB_R_X, extent.width, extent.height, 0, 0, 0);
+    if (result == 0)
+       result = sceVideoOutRegisterBuffers2(out->handle, (int32_t)set, (int32_t)(set * VIDEOOUT_BUFFERS), registered,
+                                            VIDEOOUT_BUFFERS, attribute, 0, NULL);
+    if (result != 0) {
+-      fprintf(stderr, "wsi/videoout: the %ux%u framebuffers (set %u) were not registered: 0x%08x\n", extent.width,
+-              extent.height, set, (unsigned)result);
++      fprintf(stderr, "wsi/videoout: the %ux%u%s framebuffers (set %u) were not registered: 0x%08x\n", extent.width,
++              extent.height, hdr ? " HDR10" : "", set, (unsigned)result);
+       /* Nothing was registered, so nothing can flip these buffers: their
+        * memory goes back. Kept, each refusal leaked a set's worth, and a
+        * game asking again every frame (DXVK does) took all of the process's
+@@ -501,11 +632,18 @@ videoout_register_kind_locked(VkExtent2D extent, bool cpu, uint32_t *set_out)
+ #else
+       munmap(buffers, bytes);
+ #endif
+-      if (out->refused_count < VIDEOOUT_REFUSED)
++      /* HDR10 refused says nothing about the size in SDR: only HDR10 is no
++       * longer offered. */
++      if (hdr)
++         out->hdr_offered = false;
++      else if (out->refused_count < VIDEOOUT_REFUSED)
+          out->refused[out->refused_count++] = extent;
+       return VK_ERROR_INITIALIZATION_FAILED;
+    }
++   if (hdr)
++      fprintf(stderr, "wsi/videoout: %ux%u HDR10 framebuffers registered as set %u\n", extent.width, extent.height, set);
+    out->set[set].extent = extent;
++   out->set[set].hdr = hdr;
+    out->set[set].cpu = cpu;
+    out->set[set].buffer_bytes = buffer_bytes;
+    out->set[set].memory = buffers;
+@@ -515,9 +653,9 @@ videoout_register_kind_locked(VkExtent2D extent, bool cpu, uint32_t *set_out)
+ }
+ 
+ static VkResult
+-videoout_register_locked(VkExtent2D extent, uint32_t *set_out)
++videoout_register_locked(VkExtent2D extent, bool hdr, uint32_t *set_out)
+ {
+-   return videoout_register_kind_locked(extent, false, set_out);
++   return videoout_register_kind_locked(extent, hdr, false, set_out);
+ }
+ 
+ static int64_t
+@@ -529,12 +667,266 @@ videoout_shown_argument_locked(void)
     return (int64_t)status[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT];
  }
  
@@ -709,6 +907,18 @@ index 018d12ebb67..6591baef271 100644
 +   return pace == NULL || strcmp(pace, "0") != 0;
 +}
 +
++/* What the output sends once HDR10 buffers show: that they register and flip
++ * proves nothing, both do with HDR turned off in the console's settings. */
++static void
++videoout_log_range(int handle)
++{
++   uint32_t status[64] = {0};
++   const int result = sceVideoOutGetOutputStatus(handle, status);
++   fprintf(stderr, "wsi/videoout: 120 HDR10 frames shown, the output sends %s (0x%08x, %u)\n",
++           result != 0 ? "unknown" : status[1] == 2 ? "HDR" : status[1] == 1 ? "SDR" : "neither SDR nor HDR",
++           (unsigned)result, status[1]);
++}
++
 +/* The flip thread: each present's flip once its frame is done and it is time
 + * for it, in order. */
  static int
@@ -725,7 +935,7 @@ index 018d12ebb67..6591baef271 100644
     for (;;) {
        while (out->queue_count == 0)
           cnd_wait(&out->changed, &out->lock);
-@@ -543,13 +853,23 @@ videoout_flip_thread(void *data)
+@@ -543,13 +935,23 @@ videoout_flip_thread(void *data)
  
        struct wsi_videoout_swapchain *chain = present.chain;
        const struct wsi_device *wsi = chain->base.wsi;
@@ -753,15 +963,19 @@ index 018d12ebb67..6591baef271 100644
           out->flip_argument = argument;
           out->buffer[present.buffer].argument = argument;
           out->swapchain_flip_ns = os_time_get_nano();
-@@ -562,6 +882,29 @@ videoout_flip_thread(void *data)
+@@ -562,6 +964,33 @@ videoout_flip_thread(void *data)
        out->queue_count--;
        chain->in_flight--;
        cnd_broadcast(&out->changed);
 +      if (show && result == 0) {
 +         const int handle = out->handle;
++         const bool hdr = out->set[present.buffer / VIDEOOUT_BUFFERS].hdr;
 +         mtx_unlock(&out->lock);
 +         const uint64_t flipped = os_time_get_nano();
 +         videoout_pace_shown(&pace, handle, argument, present.meant_ns);
++         static uint32_t hdr_flips;
++         if (hdr && hdr_flips < 120 && ++hdr_flips == 120)
++            videoout_log_range(handle);
 +         /* MESA_VK_VIDEOOUT_PACE_LOG=2: 24 frames in a row, each 400th. */
 +         static uint64_t number, first;
 +         static bool each = false;
@@ -783,7 +997,74 @@ index 018d12ebb67..6591baef271 100644
     }
     return 0;
  }
-@@ -1384,6 +1727,8 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
+@@ -633,7 +1062,7 @@ wsi_videoout_show_tiled(const void *tiled, uint64_t bytes, uint32_t width, uint3
+    if (out->cpu_set >= 0 && out->set[out->cpu_set].extent.width == width &&
+        out->set[out->cpu_set].extent.height == height) {
+       set = (uint32_t)out->cpu_set;
+-   } else if (videoout_register_kind_locked((VkExtent2D){width, height}, true, &set) == VK_SUCCESS) {
++   } else if (videoout_register_kind_locked((VkExtent2D){width, height}, false, true, &set) == VK_SUCCESS) {
+       out->cpu_set = (int32_t)set;
+    } else {
+       mtx_unlock(&out->lock);
+@@ -942,22 +1371,32 @@ videoout_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface, struct wsi_dev
+    return VK_SUCCESS;
+ }
+ 
+-static const VkFormat videoout_formats[] = {
+-   VK_FORMAT_B8G8R8A8_UNORM,
+-   VK_FORMAT_B8G8R8A8_SRGB,
++/* SDR first, HDR10 last: an application taking the first format is not moved. */
++static const VkSurfaceFormatKHR videoout_formats[] = {
++   {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
++   {VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
++   {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+ };
+ 
++static uint32_t
++videoout_format_count(void)
++{
++   videoout_settle_modes();
++   mtx_lock(&videoout_output.lock);
++   const bool hdr = videoout_output.hdr_offered;
++   mtx_unlock(&videoout_output.lock);
++   return ARRAY_SIZE(videoout_formats) - (hdr ? 0 : 1);
++}
++
+ static VkResult
+ videoout_surface_get_formats(VkIcdSurfaceBase *surface, struct wsi_device *wsi_device, uint32_t *pSurfaceFormatCount,
+                              VkSurfaceFormatKHR *pSurfaceFormats)
+ {
++   const uint32_t count = videoout_format_count();
+    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
+-   for (unsigned i = 0; i < ARRAY_SIZE(videoout_formats); i++) {
++   for (uint32_t i = 0; i < count; i++) {
+       vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f)
+-      {
+-         f->format = videoout_formats[i];
+-         f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+-      }
++         *f = videoout_formats[i];
+    }
+    return vk_outarray_status(&out);
+ }
+@@ -966,13 +1405,13 @@ static VkResult
+ videoout_surface_get_formats2(VkIcdSurfaceBase *surface, struct wsi_device *wsi_device, const void *info_next,
+                               uint32_t *pSurfaceFormatCount, VkSurfaceFormat2KHR *pSurfaceFormats)
+ {
++   const uint32_t count = videoout_format_count();
+    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
+-   for (unsigned i = 0; i < ARRAY_SIZE(videoout_formats); i++) {
++   for (uint32_t i = 0; i < count; i++) {
+       vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f)
+       {
+          assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
+-         f->surfaceFormat.format = videoout_formats[i];
+-         f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++         f->surfaceFormat = videoout_formats[i];
+       }
+    }
+    return vk_outarray_status(&out);
+@@ -1384,6 +1823,8 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
     struct wsi_videoout_output *out = &videoout_output;
  
     const uint32_t buffer = chain->first + image_index;
@@ -792,7 +1073,7 @@ index 018d12ebb67..6591baef271 100644
     mtx_lock(&out->lock);
     out->buffer[buffer].held = false;
     if (chain->retired) {
-@@ -1403,6 +1748,8 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
+@@ -1403,6 +1844,8 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
        .chain = chain,
        .buffer = buffer,
        .fence = chain->base.fences[image_index],
@@ -801,7 +1082,23 @@ index 018d12ebb67..6591baef271 100644
     };
     out->queue_count++;
     out->buffer[buffer].pending = true;
-@@ -1492,7 +1839,8 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
+@@ -1481,18 +1924,23 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
+    const VkExtent2D target = wsi_videoout_target_extent(extent);
+    const bool scaled = !wsi_videoout_extent_equal(target, extent);
+ 
++   const bool hdr = pCreateInfo->imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
++   if (hdr != (pCreateInfo->imageFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32))
++      return VK_ERROR_INITIALIZATION_FAILED;
++
+    uint32_t set = 0;
+    mtx_lock(&out->lock);
+    struct wsi_videoout_swapchain *old =
+       (struct wsi_videoout_swapchain *)wsi_swapchain_from_handle(pCreateInfo->oldSwapchain);
+-   VkResult result = videoout_register_locked(target, &set);
++   VkResult result = videoout_register_locked(target, hdr, &set);
+    if (result == VK_SUCCESS && !videoout_display_free_locked(old))
+       result = VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+    mtx_unlock(&out->lock);
     if (result != VK_SUCCESS)
        return result;
  

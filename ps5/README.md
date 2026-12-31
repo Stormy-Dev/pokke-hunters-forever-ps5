@@ -109,6 +109,13 @@ In the in-game menu (right side of the touchpad), **Video** starts with **Graphi
 per second, widescreen, shadows, every effect and your texture pack), **Classic HD** (the original look, sharp and smooth) or **Original**
 (as on the PSP). Every setting below can still be changed on its own; the preset then says **Custom**. The choice stays for the next start.
 
+## HDR
+
+On a TV that takes HDR, fires and effects can be shown brighter than white. It is off unless you turn it on: in the setup, which asks once
+(again with L1 held at the start), or in the menu under **Video** > **HDR**, then from the next start on. The first time the game is
+shown in HDR a page opens with a test picture for each of three settings: the peak (600 nits unless changed), the picture's white (203)
+and the glow of effects (400). It is in the menu under **Video** > **HDR brightness** as well. Without HDR nothing changes.
+
 ## Playing together (split screen)
 
 - The user who starts the game is player 1. Any other signed-in PS5 user (guests too) joins with Cross: the first time,

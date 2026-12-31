@@ -7,6 +7,7 @@
 // Extra arguments, one per line, come from /data/mhforever/args.txt (diagnosis without a rebuild: --software for the
 // CPU renderer, --scale N, --trace, --dump-frames <dir>, --seconds N, --fps N, --logic-fps N, ...). The GPU renderer is
 // MHForever's Vulkan one; without --fps or --logic-fps in args.txt, --fps 120.
+#include "../host/vk_presenter.hpp"
 #include "../../mhforever/platforms/psp/gpu/backend.hpp"
 #include "../host/pad_map.hpp"
 #include "title_code.hpp"
@@ -199,6 +200,10 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
     const auto setup_started = std::chrono::steady_clock::now();
     const char *asked = std::getenv("MHF_DISC"), *afresh = std::getenv("MHF_SETUP");
     mhf::ps5::SetupOptions options;
+    options.hdr = [] { // the setup's picture opens next to the search: its driver knows
+        for (int i = 0; i < 300 && mhf::ps5::display_takes_hdr < 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return mhf::ps5::display_takes_hdr == 1;
+    };
     options.data = data;
     options.package_data = std::filesystem::path(title_dir) / "GameData";
     options.discs.assign(std::begin(mhf::ps5::kGames), std::end(mhf::ps5::kGames));
@@ -338,21 +343,30 @@ extern "C" int mhf_title_main(const char *data_dir, const char *title_dir) {
                                      "--graphics-presets"};
     // What the player chose in the game's menu last time (the launcher's job on a PC), and where the menu saves it.
     const auto settings = data / "game_controls.txt";
+    const auto keep_settings = [&](const std::string &kept) {
+        const auto fresh = data / "game_controls.txt.new"; // never half a file
+        bool whole = false;
+        {
+            std::ofstream out(fresh, std::ios::binary);
+            out << kept;
+            out.close();
+            whole = !out.fail();
+        }
+        if (whole) std::filesystem::rename(fresh, settings, ec);
+        else std::filesystem::remove(fresh, ec);
+    };
+    if (ready.hdr) {
+        std::ifstream saved(settings, std::ios::binary); // may be missing: the first start
+        const std::string kept = mhf::ps5::with_hdr_choice(saved, *ready.hdr);
+        saved.close();
+        keep_settings(kept);
+    }
     if (ready.textures_asked) { // what was chosen before the game counts, also over the menu
         std::ifstream saved(settings, std::ios::binary);
         if (saved) {
             const std::string kept = mhf::ps5::without_texture_choice(saved);
             saved.close();
-            const auto fresh = data / "game_controls.txt.new"; // never half a file
-            bool whole = false;
-            {
-                std::ofstream out(fresh, std::ios::binary);
-                out << kept;
-                out.close();
-                whole = !out.fail();
-            }
-            if (whole) std::filesystem::rename(fresh, settings, ec);
-            else std::filesystem::remove(fresh, ec);
+            keep_settings(kept);
         }
     }
     { // without the file too: what is on by default

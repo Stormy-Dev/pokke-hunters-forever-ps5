@@ -25,6 +25,8 @@ struct PackChoice {
 [[nodiscard]] std::vector<std::string> texture_pack_args(const std::vector<PackChoice> &packs, const std::string &used, const std::string &started);
 // The saved file without the menu's say in the texture packs: the player has just chosen anew, before the game.
 [[nodiscard]] std::string without_texture_choice(std::istream &in);
+// The settings with HDR as the setup's answer has it.
+[[nodiscard]] std::string with_hdr_choice(std::istream &in, bool on);
 
 // Adds the player's own arguments (args.txt, one per line, # for a comment) after everything else, so that they win, and then
 // the console's frame rate when none was chosen. The experimental --logic-fps runs alone: with it in args.txt the saved frame

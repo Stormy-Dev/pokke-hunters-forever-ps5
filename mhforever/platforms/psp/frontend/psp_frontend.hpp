@@ -46,6 +46,8 @@ public:
     // HDR10 on a display that offers it (Vulkan only, off by default): the picture as it is, white at 203 nits, and the flames
     // brighter. Before open(). Without such a display nothing changes.
     void set_hdr(bool on);
+    void set_hdr_adjust(); // the menu opens at its HDR page once, when the game is shown in HDR
+    void set_hdr_levels(int white, int peak, int effects); // nits; the menu changes them (hdr_color.hpp)
 
     // Opens the window (hidden = no visible window, for tests). Returns false when no display is available.
     // With `gpu`, the GE draws through OpenGL at `render_scale` times the PSP resolution (software rendering is the

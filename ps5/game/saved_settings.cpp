@@ -108,6 +108,13 @@ std::vector<std::string> saved_settings_args(std::istream &in) {
     if (value("option.shadowQuality") == nullptr) args.insert(args.end(), {"--shadow-quality", "2"});
     number("option.shadowQuality", "--shadow-quality", "0");
     number("option.shadowDarkness", "--shadow-darkness", "50");
+    if (on("option.hdr")) {
+        args.insert(args.end(), {"--hdr", "1"});
+        if (!on("option.hdrAdjusted")) args.push_back("--hdr-adjust"); // the first time: the game opens the page for it
+    }
+    number("option.hdrWhite", "--hdr-white", "203");
+    number("option.hdrPeak", "--hdr-peak", "600");
+    number("option.hdrEffects", "--hdr-effects", "400");
 
     // The game's enhancements (games/mhfu/host/main.cpp add_game_option).
     if (on("option.gatheringAssistance")) args.insert(args.end(), {"--gathering-indicators", "--auto-gathering-tools"});
@@ -177,6 +184,14 @@ std::vector<std::string> texture_pack_args(const std::vector<PackChoice> &packs,
     if (one != nullptr) args.insert(args.end(), {"--use-texture-pack", one->name});
     if (one == nullptr || (used.empty() && started.empty())) args.push_back("--texture-pack-off"); // the original textures
     return args;
+}
+
+std::string with_hdr_choice(std::istream &in, bool on) {
+    std::string kept;
+    for (std::string line; std::getline(in, line);) {
+        if (!line.starts_with("option.hdr=")) kept += line + "\n";
+    }
+    return kept + "option.hdr=" + (on ? "true" : "false") + "\n";
 }
 
 std::string without_texture_choice(std::istream &in) {

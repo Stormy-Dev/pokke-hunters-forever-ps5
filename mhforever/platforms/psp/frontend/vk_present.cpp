@@ -23,6 +23,7 @@ struct PresentConstants {
 struct HdrConstants {
     float present[4];
     float white, brightest, gamma, pq;
+    float effects, pattern, unused[2];
 };
 
 // The window's image is cleared, drawn and handed to the presentation engine. A capture copies it out afterwards, which the
@@ -166,7 +167,7 @@ bool Presenter::init() {
     if (!c_.create_swapchain(false, window_extent())) return false;
     if (c_.hdr) {
         if (!pass_.init(c_, kPictureFormat, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kCanvasDependencies.data(), 2)) return false;
-        hdr_.levels = hdr::levels_from_environment();
+        hdr_.levels = hdr::levels_now();
         if (!hdr_.init(c_, c_.swapchain_format.format, c_.hdr10(), pass_.set_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                        kWindowDependencies.data(), 2)) return false;
     } else if (!pass_.init(c_, c_.swapchain_format.format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, kWindowDependencies.data(), 2)) {
@@ -178,6 +179,7 @@ bool Presenter::init() {
                                                                           : "fifo";
     std::fprintf(stderr, "[vulkan] swapchain %ux%u, %zu images, %s\n", c_.swapchain_extent.width, c_.swapchain_extent.height,
                  c_.swapchain_images.size(), mode);
+    hdr::display.active = c_.hdr10();
     if (c_.hdr10()) {
         std::fprintf(stderr, "[vulkan] HDR10: white at %.0f nits, flames up to %.0f, effects up to %.0f\n", static_cast<double>(hdr_.levels.white),
                      static_cast<double>(hdr_.levels.brightest), static_cast<double>(hdr_.levels.effects));
@@ -314,7 +316,8 @@ void HdrPass::record(VkCommandBuffer cmd, VkFramebuffer framebuffer, VkExtent2D 
     api_->vkCmdSetScissor(cmd, 0, 1, &whole);
     api_->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
     api_->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &picture, 0, nullptr);
-    const HdrConstants k{{1.0f, 1.0f, -1.0f, 0.0f}, levels.white, levels.brightest, levels.gamma, pq_ ? 1.0f : 0.0f};
+    const HdrConstants k{{1.0f, 1.0f, -1.0f, 0.0f}, levels.white, levels.brightest, levels.gamma, pq_ ? 1.0f : 0.0f,
+                         levels.effects, static_cast<float>(pattern), {}};
     api_->vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof k, &k);
     api_->vkCmdDraw(cmd, 4, 1, 0, 0);
     api_->vkCmdEndRenderPass(cmd);
@@ -408,6 +411,7 @@ bool Presenter::recreate_swapchain() {
             if (!c_.hdr) return false;
             // The display's HDR was turned off or on: only the last pass is made for the window's format.
             format = c_.swapchain_format;
+            hdr::display.active = c_.hdr10();
             hdr_.destroy();
             if (!hdr_.init(c_, format.format, c_.hdr10(), pass_.set_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, kWindowDependencies.data(), 2)) return false;
         }
@@ -533,6 +537,8 @@ void PicturePass::record(VkCommandBuffer cmd, VkFramebuffer framebuffer, VkExten
 void Presenter::record(VkCommandBuffer cmd, std::uint32_t index, const Layer *layers, std::size_t count) {
     if (c_.hdr) {
         pass_.record(cmd, canvas_.framebuffer, c_.swapchain_extent, layers, count);
+        hdr_.levels = hdr::levels_now();
+        hdr_.pattern = hdr::display.pattern.load(std::memory_order_relaxed);
         hdr_.record(cmd, framebuffers_[index], c_.swapchain_extent, canvas_set_);
     } else {
         pass_.record(cmd, framebuffers_[index], c_.swapchain_extent, layers, count);

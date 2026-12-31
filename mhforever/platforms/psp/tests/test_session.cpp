@@ -1,6 +1,7 @@
 // A player's session of the frontend (session.hpp) driven headless through a SessionIO of the test's own: the runtime's
 // host hook polls it, shows the software renderer's picture and feeds the sound through it, and the in-game menu opens
 // and closes with its input. Two sessions side by side each keep to their own SessionIO, as split screen runs them.
+#include "hdr_color.hpp"
 #include "kernel.hpp"
 #include "session.hpp"
 #include "texture_making.hpp"
@@ -23,6 +24,7 @@
 #include <sys/resource.h>
 #endif
 
+namespace hdr = mhf::psp::hdr;
 namespace {
 
 using namespace mhf;
@@ -354,6 +356,67 @@ void check_graphics_presets() {
     session.live.shadow_strength = 0.5f;
     session.live.texture_pack = false;
     MHF_CHECK(again() == "Custom");
+
+    // HDR: offered where the display takes it, for the next start; its page only while the window is shown so.
+    const auto find = [&](const std::string &label) {
+        const auto &rows = session.menu.view().page()->rows;
+        return static_cast<std::size_t>(std::find_if(rows.begin(), rows.end(), [&](const auto &r) { return r.label == label; }) - rows.begin());
+    };
+    const auto has = [&](const std::string &label) { return find(label) < session.menu.view().page()->rows.size(); };
+    MHF_CHECK(!has("HDR") && !saved("option.hdr=false"));
+    hdr::display.offered = true;
+    again();
+    MHF_CHECK(has("HDR") && !has("HDR brightness"));
+    pick(rt, io, session, find("HDR"), 1);
+    MHF_CHECK(hdr::display.wanted && saved("option.hdr=true") && saved("option.hdrPeak=600") && saved("option.hdrWhite=203") && saved("option.hdrEffects=400"));
+    hdr::display.active = true;
+    again();
+    pick(rt, io, session, find("HDR brightness"), 0);
+    MHF_CHECK(hdr::display.pattern == hdr::kPeakPattern && session.menu.view().page()->rows.size() == 3 && row().label == "Peak brightness");
+    {
+        // The page's rows end above the test picture (hdr_out.frag's kPattern), at the window's sizes.
+        const overlay::MenuLayout layout = session.menu_layouter->layout(session.menu.view());
+        float bottom = 0.0f;
+        for (const auto &s : layout.spots) {
+            if (s.id >= row().id && s.id <= row().id + 5) bottom = std::max(bottom, s.rect.y + s.rect.h);
+        }
+        std::printf("the HDR page's rows end at %.1f of 272\n", static_cast<double>(bottom));
+        MHF_CHECK(bottom > 0.0f && bottom < 0.56f * 272.0f);
+        if (const char *file = std::getenv("MHF_TEST_MENU_PICTURE"); file != nullptr) { // 1280x720, RGBA
+            std::vector<std::uint32_t> pixels;
+            MHF_CHECK(session.menu_layouter->render(session.menu.view(), 1280, 720, pixels));
+            std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char *>(pixels.data()), static_cast<std::streamsize>(pixels.size() * 4u));
+        }
+    }
+    MHF_CHECK(session.menu.view().page_id == row().id); // on the slider: Cross again resets nothing
+    press(rt, io, &host::GamepadState::right);
+    MHF_CHECK(hdr::display.brightest == 650.0f && saved("option.hdrPeak=650"));
+    pick(rt, io, session, 1, 0);
+    MHF_CHECK(hdr::display.pattern == hdr::kWhitePattern && row().label == "Picture brightness");
+    pick(rt, io, session, 1, 0);
+    MHF_CHECK(hdr::display.pattern == hdr::kEffectsPattern && row().label == "Glow of effects");
+    pick(rt, io, session, 2, 0); // Reset
+    MHF_CHECK(hdr::display.brightest == 600.0f && saved("option.hdrPeak=600"));
+    pick(rt, io, session, 1, 0); // Done
+    MHF_CHECK(hdr::display.pattern == hdr::kNoPattern && has("HDR brightness"));
+    MHF_CHECK(session.menu.view().page_id == session.menu.view().page()->rows[find("HDR brightness")].id);
+    pick(rt, io, session, find("HDR brightness"), 0);
+    again(); // closing the menu takes the test picture away
+    MHF_CHECK(hdr::display.pattern == hdr::kNoPattern && has("HDR brightness"));
+    // The first start in HDR: the page opens by itself, once.
+    press(rt, io, &host::GamepadState::guide);
+    MHF_CHECK(!session.menu_open && saved("option.hdrAdjusted=true"));
+    hdr::display.adjusted = false;
+    session.hdr_page_due = std::chrono::steady_clock::now();
+    poll_a_while(rt);
+    MHF_CHECK(session.menu_open && hdr::display.pattern == hdr::kPeakPattern && hdr::display.adjusted);
+    MHF_CHECK(row().label == "Peak brightness" && session.menu.view().page_id == row().id && saved("option.hdrAdjusted=true"));
+    press(rt, io, &host::GamepadState::guide);
+    poll_a_while(rt);
+    MHF_CHECK(!session.menu_open && hdr::display.pattern == hdr::kNoPattern);
+    press(rt, io, &host::GamepadState::guide);
+    hdr::display.offered = hdr::display.active = hdr::display.wanted = false;
+    again();
 
     // Two packs: the switch is a choice, and which one it was is kept while they are off.
     session.live.other_texture_packs = {"another"};

@@ -57,6 +57,7 @@ std::vector<SetupPage> setup_pages() {
         {"stop-sharpening", [](SetupModel &m, const Pass &pass) { sharpen_until(m, pass, 34), m.press(SetupButton::cancel); }, true},
         {"icon", [](SetupModel &m, const Pass &) { m.ask({Question::icon, {}, 0, 0}); }},
         {"icon-ticked", [](SetupModel &m, const Pass &) { m.ask({Question::icon, {}, 0, 1}); }},
+        {"hdr", [](SetupModel &m, const Pass &) { m.ask({Question::hdr, {}, 0, 1}); }},
         {"set-up-again", [](SetupModel &m, const Pass &) { m.ask({Question::anew, {}, 0, 0}); }},
         {"checking", [](SetupModel &m, const Pass &pass) { m.begin(false), work_until(m, pass, SetupStep::check_disc, 40, 1.0); }},
         {"decrypting", [](SetupModel &m, const Pass &pass) { m.begin(false), work_until(m, pass, SetupStep::decrypt, 50, 1.0); }},

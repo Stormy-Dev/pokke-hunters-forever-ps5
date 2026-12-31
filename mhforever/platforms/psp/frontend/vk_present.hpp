@@ -99,6 +99,7 @@ public:
 
     VkRenderPass pass{};
     hdr::Levels levels;
+    int pattern{}; // hdr::Pattern, the menu's test picture
 
 private:
     const Api *api_{};

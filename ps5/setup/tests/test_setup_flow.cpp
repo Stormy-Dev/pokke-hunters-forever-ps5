@@ -244,6 +244,36 @@ void one_disc() {
     CHECK(moved && moved->image == w.root / "data/moved.iso" && w.code.made == 2);
 }
 
+// HDR: asked once where the display takes it, again with L1; the answer goes to the game only in the run it was given.
+void hdr_or_not() {
+    World w;
+    write(w.data / "games/x.iso", disc("ULUS10391"));
+    int pages = 0;
+    bool takes = false, tick = true;
+    w.options.hdr = [&] { return takes; };
+    const auto answer = [&](SetupModel &m, const SetupView &v) {
+        if (!is(v, SetupText::hdr_title)) return;
+        ++pages;
+        if (tick) m.press(SetupButton::up), m.press(SetupButton::confirm), m.press(SetupButton::down);
+        m.press(SetupButton::confirm);
+    };
+    auto game = w.run(answer);
+    CHECK(game && !game->hdr && pages == 0); // the display takes none
+    takes = true;
+    CHECK(!w.quick()->hdr);
+    game = w.run(answer, true);
+    CHECK(game && game->hdr == true && pages == 1);
+    CHECK(!w.quick()->hdr); // the menu's own from now on
+    fs::remove(w.data / "games/ULUS10391/code");
+    game = w.run(answer);
+    CHECK(game && !game->hdr && pages == 1);
+    game = w.run(answer, true); // ticked already: this takes it away
+    CHECK(game && game->hdr == false && pages == 2);
+    tick = false;
+    game = w.run(answer, true);
+    CHECK(game && game->hdr == false && pages == 3);
+}
+
 // The tile's icon: the app's own unless the player ticks the game's original one, asked once, and again with L1; and only when the
 // texture pack has it.
 void which_icon() {
@@ -751,6 +781,7 @@ void a_real_disc_translated(const char *iso) {
 int main() {
     one_disc();
     which_icon();
+    hdr_or_not();
     nothing_there_yet();
     wrong_files();
     two_discs();

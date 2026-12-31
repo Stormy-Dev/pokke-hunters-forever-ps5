@@ -371,6 +371,7 @@ struct VkPresenter::Impl {
         f.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &n, nullptr);
         std::vector<VkSurfaceFormatKHR> formats(n);
         f.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &n, formats.data());
+        display_takes_hdr = std::any_of(formats.begin(), formats.end(), [](const VkSurfaceFormatKHR &s) { return s.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT; }) ? 1 : 0;
         if (formats.empty()) {
             say("[vk] the surface has no formats");
             return false;

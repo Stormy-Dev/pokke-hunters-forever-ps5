@@ -415,6 +415,10 @@ void Menu::find_spot() {
             distance = d;
         }
     }
+    if (view_.next_row != 0) { // the owner says where it goes instead
+        const auto next = std::find_if(layout.spots.begin(), layout.spots.end(), [&](const auto &s) { return s.id == view_.next_row; });
+        if (next != layout.spots.end()) best = &*next;
+    }
     if (best == nullptr) return;
     view_.page_id = best->id;
     view_.page_value = best->value;

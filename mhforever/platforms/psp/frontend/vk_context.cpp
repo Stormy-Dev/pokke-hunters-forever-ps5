@@ -1,4 +1,5 @@
 #include "vk_context.hpp"
+#include "hdr_color.hpp"
 #include "mhf/psp/late_flips.hpp"
 #include "pipeline_cache_file.hpp"
 
@@ -402,6 +403,7 @@ bool Context::create_swapchain(bool vsync, VkExtent2D wanted) {
     api.vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &n, formats.data());
     if (formats.empty()) return false;
     const VkSurfaceFormatKHR format = choose_surface_format(formats, hdr_wanted_);
+    hdr::display.offered = choose_surface_format(formats, true).colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
     const bool hdr_format = format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
     api.vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, &n, nullptr);
     std::vector<VkPresentModeKHR> modes(n);

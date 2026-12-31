@@ -92,6 +92,7 @@ struct Session {
     // By the pack's place:
     std::array<bool, textures::kMostPacks> textures_awaited{}; // they were not there at the last look: once they are, they are used
     std::array<int, textures::kMostPacks> textures_shown{};    // how far the menu said they are, and one more; 0: not looked yet
+    std::chrono::steady_clock::time_point hdr_page_due{}; // show_hdr_page
     std::unique_ptr<overlay::MenuRenderer> menu_layouter; // the mouse needs to know where everything is drawn
     bool menu_requested{};
     bool guide_down{};

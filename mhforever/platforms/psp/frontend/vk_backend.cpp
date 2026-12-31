@@ -2113,6 +2113,8 @@ VkDescriptorSet VulkanBackend::descriptor_for(VkImageView view, VkSampler sample
 // ---------------------------------------------------------------- command recording
 
 bool VulkanBackend::begin_frame() {
+    // The menu's HDR page changes it while the game runs.
+    if (glow_ready_ && light_pipeline_ != VK_NULL_HANDLE) effects_share_ = hdr::effects_share(hdr::levels_now());
     const TimedScope timed_step(step_times_, kFrameStart);
     Frame &f = frames_[static_cast<std::size_t>(current_frame_)];
     if (f.submitted) {
@@ -3573,7 +3575,7 @@ bool VulkanBackend::glow_setup() {
     cover_pipeline_ = make_pipeline(PipelineKey{}, 3);
     light_pipeline_ = make_pipeline(PipelineKey{}, 4);
     glow_ready_ = cover_pipeline_ != VK_NULL_HANDLE;
-    if (glow_ready_ && light_pipeline_ != VK_NULL_HANDLE) effects_share_ = hdr::effects_share(hdr::levels_from_environment());
+    if (glow_ready_ && light_pipeline_ != VK_NULL_HANDLE) effects_share_ = hdr::effects_share(hdr::levels_now());
     return glow_ready_;
 }
 

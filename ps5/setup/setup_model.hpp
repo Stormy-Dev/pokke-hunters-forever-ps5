@@ -38,6 +38,7 @@ struct SetupQuestion {
         textures, // `names`: the packs; the answer is the place in it; after them come those of `offers`, and none is the last
         make,     // the sharpened ones are not made yet. 0 `sharp` (they were chosen): now, else not at all; 1 while the game plays
         icon,     // a box to tick, `selected` 1: it is ticked already. The answer: 1 the game's own icon, 0 this app's
+        hdr,      // a box to tick, as `icon`: the display takes HDR. 1 on, 0 off
         anew      // the game did not start properly, twice: 0 set it up again, 1 start it all the same
     } kind{};
     std::vector<std::string> names{};

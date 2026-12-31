@@ -86,6 +86,15 @@ int main() {
         EXPECT((mhf::ps5::saved_settings_args(old) == std::vector<std::string>{"--widescreen", "--pack-mipmaps", "--projected-shadows", "--fire", "enhanced", "--shadow-quality", "1",
                                                                                 "--shadow-darkness", "100", "--village-draw-distance", "250", "--smooth-music-changes", "--rumble", "2", "--light-bar", "1", "--analog-camera"}));
     }
+    EXPECT(joined("option.hdr=true\noption.hdrWhite=250\noption.hdrPeak=1400\noption.hdrEffects=0\n") ==
+           "--hdr 1 --hdr-adjust --hdr-white 250 --hdr-peak 1400 --hdr-effects 0 ");
+    EXPECT(joined("option.hdr=true\noption.hdrAdjusted=true\n") == "--hdr 1 ");
+    {
+        std::istringstream none(""), off("sfx-volume=50\noption.hdr=false\noption.hdrPeak=1400\n");
+        EXPECT(mhf::ps5::with_hdr_choice(none, false) == "option.hdr=false\n");
+        EXPECT(mhf::ps5::with_hdr_choice(off, true) == "sfx-volume=50\noption.hdrPeak=1400\noption.hdr=true\n");
+    }
+    EXPECT(joined("option.hdr=false\noption.hdrWhite=203\noption.hdrPeak=600\noption.hdrEffects=400\n").empty());
     // args.txt comes last and wins (the last one of an argument counts); the console's 120 only when nobody chose.
     const auto with = [](std::vector<std::string> args, const std::string &extra) {
         std::istringstream in(extra);

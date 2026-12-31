@@ -7,6 +7,7 @@
 //
 // Plain Vulkan 1.1 with transfer commands only: no shaders, no pipelines, nothing to compile on the console.
 
+#include <atomic>
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
@@ -32,6 +33,9 @@ struct ModeInfo {
 };
 // The mode whose refresh is nearest to want_mhz (59.94 Hz by default), then the size nearest to want_w x want_h.
 [[nodiscard]] int choose_mode(const std::vector<ModeInfo> &modes, int want_w, int want_h, std::uint32_t want_mhz = 59940);
+
+// Whether the display takes HDR10, as the driver says once the first presenter is open; -1 before that.
+inline std::atomic<int> display_takes_hdr{-1};
 
 class VkPresenter {
 public:

@@ -3603,6 +3603,8 @@ struct GameSetup {
     bool key_quests = false; // --key-quests: a label on the key quests at the quest counters
     bool fast_transitions = false; // --fast-transitions: no waiting between frames on the black and loading screens
     bool hall_chat = false; // --hall-chat: the players of a hall write to each other (T key), over the ad hoc server
+    int hdr_white = 203, hdr_peak = 600, hdr_effects = 400; // --hdr-white, --hdr-peak, --hdr-effects <nits>
+    bool hdr_adjust = false;           // --hdr-adjust: the menu opens at its HDR page, once
     bool hdr = false;                  // --hdr <0|1>: HDR10 where the display and its driver offer it (Vulkan)
     int rumble = 0;                    // --rumble <1-3>: the controller vibrates with the hunt, soft to strong (rumble_logic.hpp)
     int light_bar = 0;                 // --light-bar <1-2>, embers or jade: the controller's light shows the hunter's health (light_logic.hpp)
@@ -3764,6 +3766,10 @@ GameSetup parse_args(int argc, char **argv) {
         else if (a == "--sharpness-gauge") s.sharpness_gauge = true; // enhancement, off by default
         else if (a == "--monster-health") s.monster_health = true; // enhancement, off by default
         else if (a == "--monster-health-numbers") s.monster_health_numbers = true;
+        else if (a == "--hdr-adjust") s.hdr_adjust = true;
+        else if (a == "--hdr-white" && i + 1 < argc) s.hdr_white = std::stoi(argv[++i]);
+        else if (a == "--hdr-peak" && i + 1 < argc) s.hdr_peak = std::stoi(argv[++i]);
+        else if (a == "--hdr-effects" && i + 1 < argc) s.hdr_effects = std::stoi(argv[++i]);
         else if (a == "--hdr" && i + 1 < argc) s.hdr = std::string_view(argv[++i]) != "0"; // enhancement, off by default
         else if (a == "--rumble" && i + 1 < argc) s.rumble = std::clamp(std::stoi(argv[++i]), 0, 3); // enhancement, off by default
         else if (a == "--light-bar" && i + 1 < argc) s.light_bar = std::clamp(std::stoi(argv[++i]), 0, 2); // enhancement, off by default
@@ -4353,6 +4359,8 @@ int run_session(const GameSetup &setup, SharedGame &shared, Runtime &runtime, in
     bool shown = shared.split_open;
     if (!shown) {
         frontend.set_hdr(setup.hdr);
+        frontend.set_hdr_levels(setup.hdr_white, setup.hdr_peak, setup.hdr_effects);
+        if (setup.hdr_adjust) frontend.set_hdr_adjust();
         if (!frontend.set_renderer(setup.renderer)) {
             std::fprintf(stderr, "[mhfu] --renderer %s: not a renderer (gl, vulkan)\n", setup.renderer.c_str());
             return 2;
@@ -4653,6 +4661,8 @@ int run_game(const GameSetup &setup) {
         mhf::psp::Frontend &frontend = *shared.frontend;
         const std::string title = window_title(setup.options.disc_image);
         frontend.set_hdr(setup.hdr);
+        frontend.set_hdr_levels(setup.hdr_white, setup.hdr_peak, setup.hdr_effects);
+        if (setup.hdr_adjust) frontend.set_hdr_adjust();
         const bool opened =
             frontend.set_renderer(setup.renderer) &&
             (setup.drop_in ? frontend.open_drop_in(setup.players, title.c_str(), false, 2, setup.render_scale, setup.fullscreen,

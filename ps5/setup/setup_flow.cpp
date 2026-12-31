@@ -274,6 +274,7 @@ ReadyGame SetupFlow::game_of(const Chosen &chosen, const Findings &found) {
     game.original_icon = icon != remembered_.values.end() && icon->second == "original";
     take_pack(chosen.disc, found, game);
     both_packs(chosen.disc, found, game);
+    game.hdr = hdr_;
     game.textures_asked = asked_pack_ || sharpened_;
     return game;
 }
@@ -460,6 +461,19 @@ SetupFlow::Outcome SetupFlow::copy_from_usb(SetupModel &model, Chosen &chosen) {
     }
 }
 
+// Asked once where the display takes HDR, and again with L1. The menu can turn it on and off as well: what it was left at is not
+// known here, so the box starts at the last answer.
+SetupFlow::Outcome SetupFlow::choose_hdr(SetupModel &model, bool choose) {
+    const auto known = remembered_.values.find("hdr");
+    if (hdr_ || !options_.hdr || (!choose && known != remembered_.values.end()) || !options_.hdr()) return Outcome::done;
+    const int answer = model.ask({SetupQuestion::Kind::hdr, {}, 0, known != remembered_.values.end() && known->second == "on" ? 1 : 0});
+    if (answer < 0) return Outcome::stopped;
+    hdr_ = answer == 1;
+    remembered_.values["hdr"] = *hdr_ ? "on" : "off";
+    log(*hdr_ ? "setup: HDR on" : "setup: HDR off");
+    return Outcome::done;
+}
+
 SetupFlow::Outcome SetupFlow::choose_icon(SetupModel &model, const Findings &found, bool choose, const std::string &disc) {
     const auto known = remembered_.values.find("icon");
     // Who has the app set up already and was never asked keeps its own icon.
@@ -571,6 +585,7 @@ bool SetupFlow::run(SetupModel &model, SetupArtBox &art, bool choose, ReadyGame 
             // Everything there is to ask comes before the long part: the player may walk away then.
             if (outcome = choose_pack(model, found, choose, chosen.disc); outcome == Outcome::stopped) return false;
             if (outcome = choose_icon(model, found, choose, chosen.disc); outcome == Outcome::stopped) return false;
+            if (outcome = choose_hdr(model, choose); outcome == Outcome::stopped) return false;
             if (const fs::path folder = options_.data / "games" / chosen.disc; code_.can_be_made_again() && failed_starts(folder) >= kFailedStarts) {
                 const int answer = model.ask({SetupQuestion::Kind::anew, {}, 0, 0});
                 if (answer < 0) return false;

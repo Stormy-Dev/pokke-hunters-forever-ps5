@@ -196,7 +196,7 @@ int SetupModel::ask(SetupQuestion question) {
     answer_.reset();
     set(State::question);
     selected_ = std::clamp(question_.selected, 0, std::max(0, option_count() - 1));
-    if (question_.kind == SetupQuestion::Kind::icon) ticked_ = question_.selected == 1, selected_ = 1; // on "Continue"
+    if (question_.kind == SetupQuestion::Kind::icon || question_.kind == SetupQuestion::Kind::hdr) ticked_ = question_.selected == 1, selected_ = 1; // on "Continue"
     answered_.wait(lock, [this] { return answer_.has_value() || stopped_; });
     set(State::searching);
     return stopped_ ? -1 : *answer_;
@@ -239,6 +239,7 @@ int SetupModel::option_count() const {
     case SetupQuestion::Kind::usb_copy:
     case SetupQuestion::Kind::make:
     case SetupQuestion::Kind::icon:
+    case SetupQuestion::Kind::hdr:
     case SetupQuestion::Kind::anew: return 2;
     case SetupQuestion::Kind::textures: return static_cast<int>(question_.names.size() + question_.offers.size()) + 1;
     }
@@ -280,7 +281,7 @@ void SetupModel::press(SetupButton button) {
         if (answer_ || count == 0) return;
         if (button == SetupButton::up) selected_ = (selected_ + count - 1) % count;
         else if (button == SetupButton::down) selected_ = (selected_ + 1) % count;
-        else if (button == SetupButton::confirm && question_.kind == SetupQuestion::Kind::icon) {
+        else if (button == SetupButton::confirm && (question_.kind == SetupQuestion::Kind::icon || question_.kind == SetupQuestion::Kind::hdr)) {
             if (selected_ == 0) ticked_ = !ticked_;
             else answer(ticked_ ? 1 : 0);
         } else if (button == SetupButton::confirm) answer(selected_);
@@ -337,6 +338,13 @@ void SetupModel::show_question(SetupView &v) const {
         v.title = say(SetupText::anew);
         v.lines = {{Style::body, say(anew_body)}};
         v.options = {{say(anew_yes), say(anew_yes_detail)}, {say(anew_no), say(anew_no_detail)}};
+        break;
+    case SetupQuestion::Kind::hdr:
+        v.icon = Icon::question;
+        v.title = say(hdr_title);
+        v.lines = {{Style::body, say(hdr_body)}};
+        v.options = {{say(hdr_use), say(hdr_use_detail), ticked_ ? SetupView::Option::Box::ticked : SetupView::Option::Box::empty}, {say(icon_go_on), ""}};
+        v.note = say(choose_disc_later);
         break;
     case SetupQuestion::Kind::icon:
         v.icon = Icon::disc;

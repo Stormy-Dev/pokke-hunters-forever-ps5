@@ -649,8 +649,8 @@ void exercise_effects(mhf::psp::vk::Context &context) {
                             glowing(p, 0, 150), glowing(p, 240, 480), p[150u * 480u + 175u] >> 24u);
                 MHF_CHECK(glowing(p, 0, 150) == 0 && glowing(p, 240, 480) == 0);
                 MHF_CHECK(hdr ? glowing(p, 150, 240) > 4500 : glowing(p, 150, 240) == 0);
-                // As far as an effect may (600 of 800 nits: two thirds of the way from white).
-                if (hdr) MHF_CHECK((p[150u * 480u + 175u] >> 24u) >= 83u && (p[150u * 480u + 175u] >> 24u) <= 88u);
+                // As far as an effect may (400 of 600 nits: half of the way from white).
+                if (hdr) MHF_CHECK((p[150u * 480u + 175u] >> 24u) >= 126u && (p[150u * 480u + 175u] >> 24u) <= 131u);
                 pictures[hdr ? 1 : 0].insert(pictures[hdr ? 1 : 0].end(), p.begin(), p.end());
             });
             for (int i = 0; i < 3; ++i) flip(What::Hidden);

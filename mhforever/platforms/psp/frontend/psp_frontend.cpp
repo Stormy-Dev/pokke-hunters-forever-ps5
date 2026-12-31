@@ -1,3 +1,4 @@
+#include "hdr_color.hpp"
 #include "psp_frontend.hpp"
 
 #include "texture_making.hpp"
@@ -21,7 +22,14 @@ Frontend::~Frontend() = default;
 Session &Frontend::session() const { return shell_->session(static_cast<std::size_t>(index_)); }
 
 bool Frontend::set_renderer(const std::string &name) { return shell_->set_renderer(name); }
-void Frontend::set_hdr(bool on) { shell_->set_hdr(on); }
+void Frontend::set_hdr(bool on) {
+    shell_->set_hdr(on);
+    hdr::display.wanted = on;
+}
+void Frontend::set_hdr_adjust() { hdr::display.adjusted = false; }
+void Frontend::set_hdr_levels(int white, int peak, int effects) {
+    hdr::set_levels(static_cast<float>(white), static_cast<float>(peak), static_cast<float>(effects));
+}
 
 bool Frontend::open(const char *title, bool hidden, int scale, bool gpu, int render_scale, bool fullscreen,
                     TextureFilter texture_filter, int target_fps) {
