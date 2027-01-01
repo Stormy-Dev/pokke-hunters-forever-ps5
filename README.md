@@ -1,5 +1,7 @@
 # Pokke Hunters Forever
 
+[![Get it on RecompStore](https://recompstore.com/assets/press/badge-dark.svg)](https://recompstore.com/game/PPSA91213)
+
 An unofficial fork of [MHForever](https://github.com/Mango77x/MHForever) for a jailbroken PS5. It plays Monster Hunter
 Freedom Unite from your own disc image (Europe `ULES01213` or North America `ULUS10391`): put the `.iso` on the console and start the
 app; the PS5 translates the game itself.
